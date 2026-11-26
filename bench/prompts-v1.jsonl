@@ -1,0 +1,32 @@
+{"id": 0, "kind": "code", "text": "Write a Python function `merge_intervals(intervals)` that merges overlapping closed intervals and returns them sorted. Include a docstring and three doctests.\n\n```python\n"}
+{"id": 1, "kind": "code", "text": "Explain what this C function does and point out the bug:\n\n```c\nint sum(int *a, int n) {\n    int s;\n    for (int i = 0; i <= n; i++) s += a[i];\n    return s;\n}\n```\n\nAnswer:"}
+{"id": 2, "kind": "code", "text": "Implement a thread-safe LRU cache in Go with Get and Put methods and a fixed capacity.\n\n```go\npackage lru\n"}
+{"id": 3, "kind": "code", "text": "Write a SQL query that returns, for each customer, their three most recent orders, using a window function. Tables: customers(id, name), orders(id, customer_id, created_at, total).\n\n```sql\n"}
+{"id": 4, "kind": "code", "text": "Here is a Rust snippet that fails to compile:\n\n```rust\nfn longest(a: &str, b: &str) -> &str { if a.len() > b.len() { a } else { b } }\n```\n\nExplain the error and give a fixed version.\n"}
+{"id": 5, "kind": "code", "text": "Write a Bash script that finds the ten largest files under a directory given as the first argument, printing size and path, and exits with an error if the argument is missing.\n\n```bash\n#!/usr/bin/env bash\n"}
+{"id": 6, "kind": "code", "text": "Convert this recursive Fibonacci function to an iterative one in JavaScript and explain the complexity change.\n\n```js\nfunction fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\n```\n"}
+{"id": 7, "kind": "code", "text": "Write a C++17 function template `clamp_all` that clamps every element of a std::vector<T> into [lo, hi] in place, and a short main() that tests it.\n\n```cpp\n#include <vector>\n"}
+{"id": 8, "kind": "code", "text": "Review this Python code for performance problems and rewrite it:\n\n```python\ndef dedupe(items):\n    out = []\n    for x in items:\n        if x not in out:\n            out.append(x)\n    return out\n```\n"}
+{"id": 9, "kind": "code", "text": "Write a Makefile for a small C project with sources in src/, headers in include/, objects in build/, and targets all, clean and test.\n\n```make\n"}
+{"id": 10, "kind": "code", "text": "Explain the difference between a mutex and a semaphore, then show a minimal producer-consumer example in Python using threading.\n"}
+{"id": 11, "kind": "tool", "text": "You can call tools by answering with JSON {\"tool\": name, \"arguments\": {...}}. Tools: get_weather(city: string, unit: \"C\"|\"F\"). User: What is the weather in Toronto in Celsius?\nAssistant:"}
+{"id": 12, "kind": "tool", "text": "Available tools: search_flights(origin, destination, date), book_flight(flight_id, passenger_name). Reply with one JSON tool call per line. User: Find flights from YYZ to SFO on 2026-12-14.\nAssistant:"}
+{"id": 13, "kind": "tool", "text": "Tools: read_file(path), write_file(path, content), run(command). Respond only with a JSON array of tool calls. Task: create hello.txt containing \"hi\" and then print it.\nAssistant:"}
+{"id": 14, "kind": "tool", "text": "You are an agent with a calculator tool: {\"name\": \"calc\", \"parameters\": {\"expression\": \"string\"}}. Question: what is 17.5% of 2,340, rounded to two decimals? Emit the tool call as JSON, then the final answer after the tool result.\nAssistant:"}
+{"id": 15, "kind": "tool", "text": "Function schema: {\"name\": \"create_event\", \"parameters\": {\"title\": \"string\", \"start\": \"ISO-8601\", \"duration_minutes\": \"integer\", \"attendees\": [\"email\"]}}. User: Set up a 30 minute sync called \"Kernel review\" tomorrow at 10:00 with ana@example.com and raj@example.com. Today is 2026-11-26.\nCall:"}
+{"id": 16, "kind": "tool", "text": "Tools: list_issues(repo, state), get_issue(repo, number), add_label(repo, number, label). User: Label every open issue in example/app that mentions \"crash\" with \"bug\". Plan the tool calls as JSON, one per line.\nAssistant:"}
+{"id": 17, "kind": "tool", "text": "You have a SQL tool: query(sql: string) -> rows. The database has a table sales(region, month, revenue). User: Which region had the highest total revenue in 2025? Write the tool call as JSON.\nAssistant:"}
+{"id": 18, "kind": "tool", "text": "Tool result: {\"status\": 404, \"error\": \"user not found\", \"user_id\": 4812}. The user asked: \"Show me the profile for user 4812.\" Write the reply to the user, and if a retry makes sense, the next tool call as JSON.\nAssistant:"}
+{"id": 19, "kind": "tool", "text": "Tools: http_get(url), extract_text(html). User: Summarize the page at https://example.com/changelog. First emit the tool calls you would make, as JSON objects, one per line.\nAssistant:"}
+{"id": 20, "kind": "tool", "text": "You control a smart home with tools set_light(room, on: bool, brightness: 0-100) and set_thermostat(celsius). User: Dim the living room to 30 percent, turn off the kitchen light, and set the heat to 21.\nTool calls (JSON lines):"}
+{"id": 21, "kind": "prose", "text": "Write a short story, about 200 words, about a lighthouse keeper who discovers that the light has been signalling to someone."}
+{"id": 22, "kind": "prose", "text": "Explain to a high-school student why the sky is blue and why sunsets are red."}
+{"id": 23, "kind": "prose", "text": "Summarize the main causes of the French Revolution in five bullet points."}
+{"id": 24, "kind": "prose", "text": "Write a polite email to a landlord asking for a broken heater to be repaired before the weekend."}
+{"id": 25, "kind": "prose", "text": "Compare renting and buying a home, listing three advantages of each."}
+{"id": 26, "kind": "prose", "text": "Describe how a bill becomes a law in a parliamentary system, step by step."}
+{"id": 27, "kind": "prose", "text": "Write a haiku sequence of four stanzas about the first snow of winter in a city."}
+{"id": 28, "kind": "prose", "text": "What are the trade-offs between nuclear power and solar power for a country's electricity grid?"}
+{"id": 29, "kind": "prose", "text": "Explain the idea of opportunity cost with two everyday examples."}
+{"id": 30, "kind": "prose", "text": "Write the opening paragraph of a mystery novel set on a night train across the Canadian prairies."}
+{"id": 31, "kind": "prose", "text": "Give practical advice for someone preparing for their first marathon, in about 150 words."}

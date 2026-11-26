@@ -1,0 +1,7 @@
+build*/
+*.gguf
+*.bin
+*.data
+*.data.old
+results/**/scratch/
+__pycache__/

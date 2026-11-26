@@ -1,0 +1,10 @@
+# Pinned commits (2026-11-26). Re-pin only between milestones, by merge, with a remeasure.
+STOCK_REPO=https://github.com/ggml-org/llama.cpp
+STOCK_SHA=e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1
+FORK_REPO=https://github.com/PrismML-Eng/llama.cpp
+FORK_SHA=af30f919719e24a23334be39792e17d6cc9ac2b4
+MODEL_REPO=prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+MODEL_REV=28a7093cc25bc151cc2b284c5570f12ce343fdcf
+# Spec: v1 public copy in docs/spec, cut from source revision 620a11d8 (source file sha256 below)
+SPEC_SRC_REV=620a11d88ea14e10e5ebe6907999783573cdb05c
+SPEC_SRC_SHA256=3367a05cb78ebe771c3d5349fc9d7f76da062655e5d58ea6640e541f3449979c
