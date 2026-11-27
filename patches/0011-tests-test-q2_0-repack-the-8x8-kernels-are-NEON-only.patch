@@ -1,0 +1,67 @@
+From baff7c96b6fed1ab04bf48fba0e0d69fd9c79250 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:16:24 -0500
+Subject: [PATCH] tests : test-q2_0-repack: the 8x8 kernels are NEON only with
+ i8mm
+
+On an Arm dotprod build without i8mm, ggml_gemv/gemm_q2_0_8x8_q8_0 are
+the generic C (unfused) and the layout is never registered; compare them
+with the unfused model, not with stock, which clang contracts to fmla.
+---
+ tests/test-q2_0-repack.cpp | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+index 590656b7..6e897cf5 100644
+--- a/tests/test-q2_0-repack.cpp
++++ b/tests/test-q2_0-repack.cpp
+@@ -224,14 +224,23 @@ struct q2_layout {
+     q2_0_kernel_t  gemv_generic;
+     q2_0_kernel_t  gemm_generic;
+     quantize_mat_t quantize_mat;
++    bool (*neon)(); // the default gemv/gemm are the NEON kernels in this build, not the generic C
+ };
+ 
++static bool has_neon_dotprod() {
++    return ggml_cpu_has_neon() && ggml_cpu_has_dotprod();
++}
++
++static bool has_neon_i8mm() {
++    return ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8();
++}
++
+ static const q2_layout layout_4x4 = { "4x4", 4, 4, pos_q2_0x4, ggml_gemv_q2_0_4x4_q8_0, ggml_gemm_q2_0_4x4_q8_0,
+                                       Q2_0_GENERIC(ggml_gemv_q2_0_4x4_q8_0), Q2_0_GENERIC(ggml_gemm_q2_0_4x4_q8_0),
+-                                      ggml_quantize_mat_q8_0_4x4 };
++                                      ggml_quantize_mat_q8_0_4x4, has_neon_dotprod };
+ static const q2_layout layout_8x8 = { "8x8", 8, 8, pos_q2_0x8, ggml_gemv_q2_0_8x8_q8_0, ggml_gemm_q2_0_8x8_q8_0,
+                                       Q2_0_GENERIC(ggml_gemv_q2_0_8x8_q8_0), Q2_0_GENERIC(ggml_gemm_q2_0_8x8_q8_0),
+-                                      ggml_quantize_mat_q8_0_4x8 };
++                                      ggml_quantize_mat_q8_0_4x8, has_neon_i8mm };
+ 
+ struct rng_t {
+     std::mt19937 gen;
+@@ -425,8 +434,9 @@ static void test_kernels(const q2_layout & lay, rng_t & rng, int k, int nrows, i
+         }
+     }
+ 
+-    // the default kernels are the NEON ones where stock is the Arm dotprod dot (checked against stock and the
+-    // model in stock's order), else the generic C (checked against the model)
++    // where stock is the Arm dotprod dot and the default kernels are the NEON ones (4x4: dotprod, 8x8: i8mm),
++    // they are checked against stock and the model in stock's order; otherwise the default kernels are the
++    // generic C, checked against the (unfused) model
+     struct impl {
+         const char *               name;
+         q2_0_kernel_t              gemv;
+@@ -434,8 +444,9 @@ static void test_kernels(const q2_layout & lay, rng_t & rng, int k, int nrows, i
+         const std::vector<float> & ref;
+     };
+     const std::vector<float> & model_stock = stock_order == STOCK_ORDER_FUSED ? model_fused : model;
+-    std::vector<impl> impls = { { "default", lay.gemv, lay.gemm, stock_is_arm_dotprod() ? stock : model } };
+-    if (stock_is_arm_dotprod()) {
++    const bool neon_vs_stock = stock_is_arm_dotprod() && lay.neon();
++    std::vector<impl> impls = { { "default", lay.gemv, lay.gemm, neon_vs_stock ? stock : model } };
++    if (neon_vs_stock) {
+         impls.push_back({ "default vs model", lay.gemv, lay.gemm, model_stock });
+     }
+     if (lay.gemv_generic && lay.gemm_generic) {

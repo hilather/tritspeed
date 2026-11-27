@@ -1,0 +1,42 @@
+From 2f67a7d7a05930270c589d96be5b5a16d5bd21a0 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:02:47 -0500
+Subject: [PATCH] ggml-cpu : repack: prefer Q2_0 8x8 on Arm i8mm
+
+Q2_0 weights with ne[1] % 8 == 0 and ne[0] % 64 == 0 use the 8x8 SMMLA
+kernels when the build has NEON, dotprod and i8mm; otherwise the 4x4
+dotprod kernels as before (ne[1] % 4 == 0), otherwise the stock path.
+
+dotprod is required for 8x8 too: without it stock groups the float lanes
+of ggml_vec_dot_q2_0_q8_0 differently (emulated ggml_vdotq_s32), and the
+repacked kernels reproduce the dotprod order only.
+---
+ ggml/src/ggml-cpu/repack.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 449e254b..88312e5c 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5356,6 +5356,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+ 
+     // instance for Q2_0
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 4, 4, GGML_TYPE_Q8_0> q2_0_4x4_q8_0;
++    static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 8, GGML_TYPE_Q8_0> q2_0_8x8_q8_0;
+ 
+     // instance for Q4
+     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
+@@ -5584,6 +5585,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+             }
+         }
+     } else if (cur->type == GGML_TYPE_Q2_0) {
++        // both kernels match the dotprod stock ggml_vec_dot_q2_0_q8_0 bit for bit; without dotprod stock
++        // groups its float lanes differently, so Q2_0 stays on the stock path there
++        if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod() && ggml_cpu_has_matmul_int8()) {
++            if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK2_0 == 0) {
++                return &q2_0_8x8_q8_0;
++            }
++        }
+         if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
+             if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
+                 return &q2_0_4x4_q8_0;
