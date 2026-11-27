@@ -15,6 +15,7 @@ The spec is [`docs/spec/ternary-cpu-kernel-spec-v1.md`](docs/spec/ternary-cpu-ke
 |---|---|
 | `upstream/PIN` | pinned llama.cpp (stock) and PrismML fork commits, model revision |
 | `patches/` | our llama.cpp changes as a `git format-patch` series against the stock pin (from M1) |
+| `scripts/apply.sh` | clones the stock pin, applies `patches/` with `git am`, prints the tree and the receipt |
 | `scripts/fetch-models.sh` | downloads the pinned GGUFs and verifies them against digests from spec §2 |
 | `bench/run.sh` | spec §6 benchmark; thread counts derived from the host (`bench/threads.sh`) |
 | `tools/` | §5 harness: `ts-logits` (logits/greedy dumps), `q2stats.py` (code-11 and scale-pair counts) |

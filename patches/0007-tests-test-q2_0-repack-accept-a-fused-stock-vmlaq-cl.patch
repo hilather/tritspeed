@@ -1,0 +1,161 @@
+From 19173d16b660e0e81fb3c1733da58e2e2dfa58b5 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 08:53:55 -0500
+Subject: [PATCH] tests : test-q2_0-repack: accept a fused stock vmlaq (clang)
+
+clang 18 contracts the a + b * c of arm_neon.h's vmlaq_n_f32/vmlaq_f32
+into fmla, in the stock ggml_vec_dot_q2_0_q8_0 and in the NEON Q2_0
+kernels alike, so those two still agree bit for bit; gcc 13 keeps them
+unfused. The test assumed the unfused order for stock.
+
+The stock dot is now checked against the unfused or the fused (fmaf)
+model, the same one for the whole build (printed). The NEON kernels are
+checked against stock, the _generic ones against the unfused model,
+which they implement on every compiler.
+---
+ tests/test-q2_0-repack.cpp | 69 +++++++++++++++++++++++++++-----------
+ 1 file changed, 50 insertions(+), 19 deletions(-)
+
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+index 22a8c42d..9ea441cf 100644
+--- a/tests/test-q2_0-repack.cpp
++++ b/tests/test-q2_0-repack.cpp
+@@ -2,9 +2,13 @@
+ //
+ // The repacked kernels keep the float order of the Arm dotprod ggml_vec_dot_q2_0_q8_0. Checks:
+ //  - repack layout round trip (repack, then un-repack, gives the original bytes)
+-//  - ggml_gemv/gemm_q2_0_4x4_q8_0 (and the _generic versions when they are separate symbols) against
+-//    a scalar model of the Arm dotprod dot, and against the stock vec_dot when that is the Arm dotprod
+-//    one; elsewhere the stock vec_dot is only a sanity check (it accumulates in another order)
++//  - ggml_gemv/gemm_q2_0_4x4_q8_0 against the stock vec_dot when that is the Arm dotprod one, else
++//    against a scalar model of the Arm dotprod dot; the _generic versions (when they are separate
++//    symbols) against the model; elsewhere the stock vec_dot is only a sanity check (it accumulates in
++//    another order)
++//  - the Arm dotprod stock vec_dot against the model: vmlaq_n_f32 unfused (gcc) or contracted to fmla
++//    (clang), one of the two for the whole build; the NEON kernels use the same intrinsics as stock and
++//    follow the compiler the same way, the _generic versions are always unfused
+ //  - when the CPU backend repacks Q2_0 (Arm dotprod builds, where it must): MUL_MAT and MUL_MAT_ID with the
+ //    weight in the CPU_REPACK buffer against the same op with the weight in a plain CPU buffer, at several
+ //    thread counts; on every build, the plain MUL_MAT_ID against a per-row stock vec_dot
+@@ -79,9 +83,10 @@ static bool same_bits(float a, float b) {
+ }
+ 
+ // Scalar model of the Arm dotprod ggml_vec_dot_q2_0_q8_0: per q8_0 block, lane j gets the integer sum over
+-// elements {4j..4j+3, 16+4j..16+4j+3}, then acc[j] += isum * (d_w * d_x) as vmlaq_n_f32 (product rounded,
+-// then added, not fused); vaddvq_f32 = (l0 + l1) + (l2 + l3) at the end.
+-static float ref_dot_arm_dotprod(int n, const uint8_t * w, const uint8_t * a) {
++// elements {4j..4j+3, 16+4j..16+4j+3}, then acc[j] += isum * (d_w * d_x) as vmlaq_n_f32: product rounded,
++// then added (ACLE, gcc), or fused (fused = true, clang contracts vmlaq to fmla); vaddvq_f32 =
++// (l0 + l1) + (l2 + l3) at the end.
++static float ref_dot_arm_dotprod(int n, const uint8_t * w, const uint8_t * a, bool fused = false) {
+     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+     for (int i = 0; i < n / QK2; i++) {
+         const uint8_t * wb = w + i * B_Q2;
+@@ -97,9 +102,13 @@ static float ref_dot_arm_dotprod(int n, const uint8_t * w, const uint8_t * a) {
+                         isum += (q2_code(wb, QK8 * k + e) - 1) * (int8_t) ab[2 + e];
+                     }
+                 }
+-                // volatile keeps the compiler from contracting the product into an fma
+-                volatile float prod = (float) isum * (d0 * d1);
+-                acc[lane] = acc[lane] + prod;
++                if (fused) {
++                    acc[lane] = std::fma((float) isum, d0 * d1, acc[lane]);
++                } else {
++                    // volatile keeps the compiler from contracting the product into an fma
++                    volatile float prod = (float) isum * (d0 * d1);
++                    acc[lane] = acc[lane] + prod;
++                }
+             }
+         }
+     }
+@@ -258,6 +267,24 @@ static bool stock_is_arm_dotprod() {
+     return ggml_cpu_has_neon() && ggml_cpu_has_dotprod();
+ }
+ 
++// how the compiler built the stock vmlaq_n_f32, found from the first dot where the two models differ
++enum stock_order_t { STOCK_ORDER_UNKNOWN, STOCK_ORDER_UNFUSED, STOCK_ORDER_FUSED };
++static stock_order_t stock_order = STOCK_ORDER_UNKNOWN;
++
++static bool stock_matches_model(float stock, float unfused, float fused) {
++    const bool u = same_bits(stock, unfused);
++    const bool f = same_bits(stock, fused);
++    if (u && !f && stock_order != STOCK_ORDER_FUSED) {
++        stock_order = STOCK_ORDER_UNFUSED;
++        return true;
++    }
++    if (f && !u && stock_order != STOCK_ORDER_UNFUSED) {
++        stock_order = STOCK_ORDER_FUSED;
++        return true;
++    }
++    return u && f;
++}
++
+ static void test_kernels(rng_t & rng, int k, int nrows, int nact, code_mode mode, int64_t & n11) {
+     const int nb   = k / QK2;
+     const int nblk = k / QK8;
+@@ -290,7 +317,8 @@ static void test_kernels(rng_t & rng, int k, int nrows, int nact, code_mode mode
+             model[m * nrows + r] = ref_dot_arm_dotprod(k, wrow, arow);
+ 
+             if (stock_is_arm_dotprod()) {
+-                check(same_bits(stock[m * nrows + r], model[m * nrows + r]), "model vs stock vec_dot", shape);
++                const float fused = ref_dot_arm_dotprod(k, wrow, arow, true);
++                check(stock_matches_model(stock[m * nrows + r], model[m * nrows + r], fused), "model vs stock vec_dot", shape);
+             } else {
+                 const double bound = 1e-5 * dot_abs_scale(k, wrow, arow) + 1e-30;
+                 check(std::fabs((double) stock[m * nrows + r] - model[m * nrows + r]) <= bound,
+@@ -299,20 +327,21 @@ static void test_kernels(rng_t & rng, int k, int nrows, int nact, code_mode mode
+         }
+     }
+ 
++    // the default kernels are the NEON ones where stock is the Arm dotprod dot, else the generic C
+     struct impl {
+-        const char *  name;
+-        q2_0_kernel_t gemv;
+-        q2_0_kernel_t gemm;
++        const char *               name;
++        q2_0_kernel_t              gemv;
++        q2_0_kernel_t              gemm;
++        const std::vector<float> & ref;
+     };
+-    std::vector<impl> impls = { { "default", ggml_gemv_q2_0_4x4_q8_0, ggml_gemm_q2_0_4x4_q8_0 } };
++    std::vector<impl> impls = { { "default", ggml_gemv_q2_0_4x4_q8_0, ggml_gemm_q2_0_4x4_q8_0, stock_is_arm_dotprod() ? stock : model } };
+     if (gemv_generic && gemm_generic) {
+-        impls.push_back({ "generic", gemv_generic, gemm_generic });
++        impls.push_back({ "generic", gemv_generic, gemm_generic, model });
+     }
+ 
+-    const std::vector<float> & ref = stock_is_arm_dotprod() ? stock : model;
+-
+     for (const impl & im : impls) {
+         const std::string where = std::string(im.name) + " " + shape;
++        const std::vector<float> & ref = im.ref;
+ 
+         // gemv, one activation row at a time
+         std::vector<float> out(nrows);
+@@ -320,7 +349,6 @@ static void test_kernels(rng_t & rng, int k, int nrows, int nact, code_mode mode
+             im.gemv(k, out.data(), nrows, wr.data(), xq.data() + m * row_q8, 1, nrows);
+             for (int r = 0; r < nrows; r++) {
+                 check(same_bits(out[r], ref[m * nrows + r]), "gemv", where + " m=" + std::to_string(m) + " r=" + std::to_string(r));
+-                check(same_bits(out[r], model[m * nrows + r]), "gemv vs model", where);
+             }
+         }
+ 
+@@ -337,7 +365,6 @@ static void test_kernels(rng_t & rng, int k, int nrows, int nact, code_mode mode
+             for (int m = 0; m < nr4; m++) {
+                 for (int r = 0; r < nrows; r++) {
+                     check(same_bits(outm[m * bs + r], ref[m * nrows + r]), "gemm", where + " m=" + std::to_string(m) + " r=" + std::to_string(r));
+-                    check(same_bits(outm[m * bs + r], model[m * nrows + r]), "gemm vs model", where);
+                 }
+             }
+         }
+@@ -610,6 +637,10 @@ int main(int argc, char ** argv) {
+     test_kernels(rng, 1024, 8, 8, CODES_ALL_11, n11);
+     test_kernels(rng, 64, 4, 4, CODES_ALL_11, n11);
+     printf("  kernels: %d checks, %d failed\n", n_checks, n_failed);
++    if (stock_is_arm_dotprod()) {
++        printf("  stock vmlaq_n_f32 in this build: %s\n", stock_order == STOCK_ORDER_FUSED ? "fused (fmla)" :
++               stock_order == STOCK_ORDER_UNFUSED ? "unfused (fmul + fadd)" : "not determined");
++    }
+ 
+     // backend MUL_MAT and MUL_MAT_ID, plain vs repacked weight buffer
+     ggml_backend_t backend = ggml_backend_cpu_init();

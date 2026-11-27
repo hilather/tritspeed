@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Apply the tritspeed patch series to the pinned stock llama.cpp and print the receipt.
+# usage: scripts/apply.sh [dest-dir]   (default: ./llama.cpp-tritspeed)
+# LLAMA_SRC overrides the clone source (default: STOCK_REPO from upstream/PIN).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+dest=${1:-llama.cpp-tritspeed}
+pin=$(sed -n 's/^STOCK_SHA=//p' "$root/upstream/PIN")
+repo=$(sed -n 's/^STOCK_REPO=//p' "$root/upstream/PIN")
+src=${LLAMA_SRC:-$repo}
+[ -n "$pin" ] || { echo "no STOCK_SHA in upstream/PIN" >&2; exit 1; }
+[ -e "$dest" ] && { echo "$dest exists" >&2; exit 1; }
+git clone --quiet --no-checkout "$src" "$dest"
+cd "$dest"
+git -c advice.detachedHead=false checkout --quiet "$pin"
+GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-tritspeed-apply} \
+GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-tritspeed-apply@localhost} \
+    git -c commit.gpgSign=false am --quiet "$root"/patches/*.patch
+# Receipt: sha256 of the diff pin..HEAD with the known git config and attribute knobs pinned, so the usual
+# local settings cannot change it; an unusual local config still can. The printed tree is authoritative.
+tree=$(git rev-parse 'HEAD^{tree}')
+unset GIT_DIFF_OPTS GIT_EXTERNAL_DIFF
+if ! diff=$(GIT_ATTR_NOSYSTEM=1 git -c core.attributesFile=/dev/null -c diff.algorithm=histogram \
+        -c diff.context=3 -c diff.interHunkContext=0 -c diff.relative=false -c diff.indentHeuristic=true \
+        -c diff.suppressBlankEmpty=false -c core.quotePath=true \
+        diff --no-color --no-ext-diff --no-textconv -O/dev/null --abbrev=8 --src-prefix=i/ --dst-prefix=w/ "$pin" HEAD); then
+    echo "git diff failed; no receipt" >&2
+    exit 1
+fi
+receipt=$(printf '%s\n' "$diff" | sha256sum | cut -d' ' -f1)
+echo "pin $pin"
+echo "head tree $tree"
+echo "receipt $receipt"
