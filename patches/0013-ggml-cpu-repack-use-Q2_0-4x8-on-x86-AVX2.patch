@@ -1,0 +1,41 @@
+From 2e7690c040413c59fba82783c6e4e37043ac768f Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:04:09 -0500
+Subject: [PATCH] ggml-cpu : repack: use Q2_0 4x8 on x86 AVX2
+
+Q2_0 weights with ne[1] % 4 == 0 and ne[0] % 64 == 0 take the 4x8 traits
+when ggml_cpu_has_avx2() (compile-time __AVX2__, the same macro that
+compiles the AVX2 kernels and the AVX2 stock dot they match); MUL_MAT and
+MUL_MAT_ID both go through these traits. Without AVX2 the stock dot is the
+generic C, a different float order, so Q2_0 stays on the stock path there.
+The Arm checks come first and are unchanged (ggml_cpu_has_avx2() is 0 on
+Arm, ggml_cpu_has_neon() is 0 on x86).
+---
+ ggml/src/ggml-cpu/repack.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index e5872a96..c49fea90 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5551,6 +5551,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+     // instance for Q2_0
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 4, 4, GGML_TYPE_Q8_0> q2_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 8, GGML_TYPE_Q8_0> q2_0_8x8_q8_0;
++    static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 4, GGML_TYPE_Q8_0> q2_0_4x8_q8_0;
+ 
+     // instance for Q4
+     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
+@@ -5791,6 +5792,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+                 return &q2_0_4x4_q8_0;
+             }
+         }
++        // 4x8 matches the x86 AVX2 stock dot bit for bit; without AVX2 stock is the generic C, another order
++        if (ggml_cpu_has_avx2()) {
++            if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
++                return &q2_0_4x8_q8_0;
++            }
++        }
+     }
+ 
+     return nullptr;
