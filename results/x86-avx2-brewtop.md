@@ -10,13 +10,13 @@
 - **Memory:** `62 GiB` DDR4, measured STREAM 5.10 Copy = **`28.8 GB/s`**, Triad = **`21.3 GB/s`** (`~30–32 GB/s` quiet read-only ceiling)
 - **Compiler & Flags:** GCC 16.2.1, `-O3 -march=native` (`-DGGML_NATIVE=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF`)
 - **Pinning:** `OMP_PROC_BIND=close OMP_PLACES=cores taskset -c 0-5 -t 6` (SMT `-t 12` degraded `tg64` by ~10× on this CPU)
-- **Apply Receipt (`scripts/apply.sh` on stock pin `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1`, patches `0001–0023`):**
-  - `head tree`: `58cb8453a6b6e4c2ebeefab96ffe35c4ae177df3`
-  - `receipt`: `20eb7936bb5076f0561585b3d0c0299f5abb1e5dbeb6b55e9b9f588a40e1ae20`
+- **Apply Receipt (`scripts/apply.sh` on stock pin `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1`, patches `0001–0028`):**
+  - `head tree`: `56b784e69789ba84bff4c719bdbbda8e9615513a`
+  - `receipt`: `cd71bbf9e72d3df2808031a1fb0cb6eb52f5a26a4ff0dce5b9a310138caad6a6`
 
 ---
 
-## Patch Series Summary (`0018–0023`)
+## Patch Series Summary (`0018–0028`)
 
 | Patch | Mode | Description |
 |---|---|---|
@@ -25,7 +25,12 @@
 | `0020` | `TRITSPEED_FAST=1, 3` | Spill-free 4-row `Fast=1` GEMV (`46` vs `116` stack ops) + **Tier 2c (`Fast=3`):** `TL1` `g=2` zero-sign-bit L1 K-tiled `vpshufb` LUT (`2.125 bpw`, `[-63, +63]`). |
 | `0021` | `TRITSPEED_FAST=4` | **Breakthrough A (`Fast=4`):** Branchless Method of Four Russians / Mailman `g=5` (`1.750 bpw`, `block_q2_0_m5x128`, 100% coverage of all 402 `Q2_0` tensors, full `[-127,+127]` activations). |
 | `0022` | `TRITSPEED_FAST=4` | Shared L1 `M=1` Mailman tables + L2-table GEMM experiment (demonstrated that keeping tables inside `32 KB` L1d is strictly faster than `195 KB` L2 tables on Coffee Lake). |
-| `0023` | **`TRITSPEED_FAST=5`** | **Breakthrough B (`Fast=5`, Champion):** Unified `block_q2_0_nib4x128` (`2.125 bpw`) combining AVX2 `TL1` `vpshufb` (`M=1..4`), L1d Direct Nibble-Mailman `g=4` `int16` (`M=5..16`, `[-127,+127]`, `1024`-row amortization), L1d `M=32` `int8` (`[-31,+31]`) `unpack+vpmaddubsw` Mailman (`M≥17`), AVX2-vectorized `ggml_tl1_build_lut`, and 2D `(N_tile × M_strip)` dynamic work-stealing. |
+| `0023` | **`TRITSPEED_FAST=5`** | **Breakthrough B (`Fast=5`, Champion `pp`):** Unified `block_q2_0_nib4x128` (`2.125 bpw`) combining AVX2 `TL1` `vpshufb` (`M=1..4`), L1d Direct Nibble-Mailman `g=4` `int16` (`M=5..16`, `[-127,+127]`, `1024`-row amortization), L1d `M=32` `int8` (`[-31,+31]`) `unpack+vpmaddubsw` Mailman (`M≥17`), AVX2-vectorized `ggml_tl1_build_lut`, and 2D `(N_tile × M_strip)` dynamic work-stealing. |
+| `0024` | **`TRITSPEED_FAST=6`** | **Base-9 Packed Ternary (`q2_0_ptq1a`, `1.60 bpw`):** 10-trit/`u16` base-9 AVX2 repack + GEMV/GEMM kernel (`arch/x86/q2_0_ptq1a.h`), zero heap gather (`float blk[32]`), and `no_alloc` sizing trait support. |
+| `0025` | All modes | **Fused GQA Attention + `Q8_K` KV + `K6`/`GGML_ROWSPLIT`:** `attn-fast.inc` (AVX2+FMA+F16C and AVX-512 online-softmax GQA, `params->wdata`-backed scratch with `ggml_attnf_work_size()`), `GGML_TYPE_Q8_K` KV cache + `ggml_quantize_chunk(Q8_K)`, `GGML_ROWSPLIT` work partitioning, `K6` fusion, `X1` AVX2 `PAD`/`FILL`, and exact CPU graph-plan workspace accounting (`ggml_backend_cpu_node_work_size` / `ggml_backend_cpu_get_work_size`). |
+| `0026` | MTP / KV / `no_alloc` | **`X1` MTP Vocab Shortlist + Q8_K KV Validation + Workspace Accounting:** `X1_DRAFT_VOCAB` shortlist (`x1_dh.{weight,ids,src}`) with `USAGE_WEIGHTS` `no_alloc` accounting, `X1_MTP_ANCHOR_ONLY`, `Q8_K` KV checks, cached `cpu_ws_probe_nodes`, `init_full_single()` multi-slot `--no-kv-unified` reserve, and `visit_shift_graphs()` K-shift buffer sizing. |
+| `0027` | CLI / Server / Bench | **CLI, Server & Adaptive Speculative Decoding:** `-ctk q8_K` / `q8_k` CLI support, `common/fit.cpp` host-bucket accounting for `CPU_REPACK`/`AMX`, `X1` fallback, and `LLAMA_SPEC_ADAPT=1` adaptive draft length in `llama-server`. |
+| `0028` | Tests / Licences | **Verification & Attribution:** `licenses/LICENSE-openset-llm` (MIT, `Copyright (c) 2026 Open Set Labs`) and `tests/test-openset-opt.cpp` (`81,976` checks including multi-chunk NaN-poisoned `attn-fast` F16/`Q8_K` and two-slot `--no-kv-unified` context init/decode tests, plus `test-openset-opt-fast6` CTest). |
 
 ---
 
@@ -69,6 +74,7 @@ Measured on `5120 × 17408` (Bonsai 2.5 `ffn_gate`/`ffn_up`) and `17408 × 5120`
 ## Accuracy & Wikitext-2 Perplexity Verification
 
 - **Default `TRITSPEED_FAST=0`:** `test-q2_0-repack` passed **`138,533 / 138,533`** checks (`0 failed`, `cos = 1.000000`, `max_abs = 0.0000`).
+- **Patches `0024–0028` unit & integration suite:** `test-openset-opt` passed **`81,976 / 81,976`** checks (`0 failed`), covering `q2_0_ptq1a` (`FAST=6`), multi-chunk (`n_kv=1100`, NaN-poisoned, `ggml_quantize_chunk(Q8_K)`) fused GQA attention (`F16` + `Q8_K`), `GGML_ROWSPLIT`/`K6`/`X1` AVX2 `PAD`/`FILL`, and two-slot `--no-kv-unified` context init/decode/workspace accounting; `test-openset-opt-fast6` also passed (`3/3` CTests green on clean `scripts/apply.sh` build).
 - **`TRITSPEED_FAST=5` unit accuracy (`verify_fast`, 12 shapes up to `K=5120, N=1280`):**
   - `M=1..4` (`TL1`, `[-63,+63]`): `cos = 0.999882–0.999909`, `rel_l2 = 0.0135–0.0154`
   - `M=8..16` (Mailman `int16`, `[-127,+127]`): `cos = 0.999975–0.999976`, `rel_l2 = 0.0070–0.0071`
@@ -94,6 +100,30 @@ Python code-refactoring prompt (`-n 160 --temp 0 --reasoning-budget 0 -st`), mea
 | `--spec-type ngram-mod --spec-ngram-mod-n-max 16` | 7.6 | 1.8 | `1.20×` |
 | **`--spec-type ngram-mod --spec-ngram-mod-n-max 32`** | **12.5** | **2.2** | **`1.47×`** |
 | `--spec-type ngram-simple -n 4 -m 16` | **14.4** | 1.4 | `0.93×` |
+
+---
+
+## Patches `0024–0028`: `TRITSPEED_FAST=6`, `K6`/`ROWSPLIT`, and MTP Speculative Decoding
+
+Ported and adapted from [opensetlabs/openset-llm](https://github.com/opensetlabs/openset-llm) (MIT License, `Copyright (c) 2026 Open Set Labs`):
+
+### Kernel & Runtime Decode Gains (`tg64`, 6 physical cores)
+
+| Optimization | `tg64` (t/s) | Gain | Notes |
+|---|---:|---:|---|
+| `TRITSPEED_FAST=5` vs **`TRITSPEED_FAST=6`** (`1.60 bpw` base-9 `q2_0_ptq1a`) | `2.21 → 2.43` | **`+10.0%`** | Measured under host load `~6` |
+| `GGML_ROWSPLIT` + `K6` + `X1` AVX2 `PAD`/`FILL` (on `FAST=6`) | `3.06 → 3.26` | **`+6.5%`** | Byte-exact vs unfused baseline |
+| `X1_DRAFT_VOCAB=65536` shortlist (`d=2` MTP step latency) | `990 → 679 ms` | **`-31%` latency** | `USAGE_WEIGHTS` `no_alloc` accounted |
+
+### End-to-End `llama-server` with Grafted Qwen3.5-27B MTP Head (`host load 5.5–9.0`)
+
+Configuration: `X1_DRAFT_VOCAB=65536` + `X1_MTP_ANCHOR_ONLY=1` + `LLAMA_SPEC_ADAPT=1` (+ fused GQA attention & `Q8_K` KV cache support):
+
+| Workload | Baseline (t/s) | With MTP + Adaptive Spec (t/s) | Speedup | Accept Rate | Exact Token Match |
+|---|---:|---:|---:|---:|---:|
+| Code | 2.66 | **3.15** (peak **4.16**) | **`+18.4%`** | `73.9%` | `635 / 635` (100%) |
+| JSON | 2.31 | **3.43** | **`+48.5%`** | `75.0%` | `343 / 343` (100%) |
+| Math | 2.68 | **2.98** | **`+11.2%`** | `57.5%` | `608 / 608` (100%) |
 
 ---
 
