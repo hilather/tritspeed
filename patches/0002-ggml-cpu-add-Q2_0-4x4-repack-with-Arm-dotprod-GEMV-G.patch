@@ -1,0 +1,697 @@
+From 50d292b51ff4138f19638d639f5ff8e6af0f6478 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:34:50 -0500
+Subject: [PATCH] ggml-cpu : add Q2_0 4x4 repack with Arm dotprod GEMV/GEMM
+
+block_q2_0x4 interleaves 4 rows of one 64-weight Q2_0 block step. Codes
+stay 2-bit: each row's 16 code bytes are bit-permuted so that one 16-byte
+load plus shift/mask gives the four 16-code vectors in weight order.
+Scales stay fp16, one 4-vector per step.
+
+Registered (tensor_traits<block_q2_0, 4, 4, GGML_TYPE_Q8_0>) when the CPU
+has NEON and dotprod, ne[1] % 4 == 0 and ne[0] % 64 == 0; other tensors
+keep the stock path.
+
+ggml_gemv_q2_0_4x4_q8_0 and ggml_gemm_q2_0_4x4_q8_0 keep the float order
+of the Arm dotprod ggml_vec_dot_q2_0_q8_0, so outputs are bit-identical
+to it: per (weight row, activation row) four float lanes with the
+vdotq_s32 lane grouping, one vmlaq by d_w * d_x per Q8_0 block and
+vaddvq_f32 at the end. The integer part is sum(c * y) - sum(y) with
+c in {0..3}, so code 11 (+2) is exact; sum(y) is shared by the 4 rows.
+The _generic versions follow the same order (unfused, as vmlaq).
+---
+ ggml/src/ggml-cpu/arch-fallback.h     |  14 ++
+ ggml/src/ggml-cpu/arch/arm/repack.cpp | 199 +++++++++++++++++++++++
+ ggml/src/ggml-cpu/repack.cpp          | 217 ++++++++++++++++++++++++++
+ ggml/src/ggml-cpu/repack.h            |   9 ++
+ 4 files changed, 439 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/arch-fallback.h b/ggml/src/ggml-cpu/arch-fallback.h
+index 4e59d0ae..6de6761f 100644
+--- a/ggml/src/ggml-cpu/arch-fallback.h
++++ b/ggml/src/ggml-cpu/arch-fallback.h
+@@ -41,6 +41,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_0_8x8_q8_0_generic ggml_gemv_q4_0_8x8_q8_0
+@@ -59,6 +60,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_0_8x8_q8_0_generic ggml_gemm_q4_0_8x8_q8_0
+@@ -91,6 +93,7 @@
+ #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_K_8x4_q8_K_generic ggml_gemv_q4_K_8x4_q8_K
+@@ -104,6 +107,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_K_8x4_q8_K_generic ggml_gemm_q4_K_8x4_q8_K
+@@ -132,6 +136,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_0_8x8_q8_0_generic ggml_gemv_q4_0_8x8_q8_0
+@@ -150,6 +155,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_0_8x8_q8_0_generic ggml_gemm_q4_0_8x8_q8_0
+@@ -183,6 +189,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_0_8x8_q8_0_generic ggml_gemv_q4_0_8x8_q8_0
+@@ -201,6 +208,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_0_8x8_q8_0_generic ggml_gemm_q4_0_8x8_q8_0
+@@ -229,6 +237,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q2_K_8x8_q8_K_generic ggml_gemv_q2_K_8x8_q8_K
+@@ -246,6 +255,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
+@@ -282,6 +292,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_0_8x8_q8_0_generic ggml_gemv_q4_0_8x8_q8_0
+ #define ggml_gemv_q2_K_8x8_q8_K_generic ggml_gemv_q2_K_8x8_q8_K
+@@ -299,6 +310,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_0_8x8_q8_0_generic ggml_gemm_q4_0_8x8_q8_0
+ #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
+@@ -338,6 +350,7 @@
+ #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
+ #define ggml_gemv_q1_0_4x4_q8_0_generic ggml_gemv_q1_0_4x4_q8_0
+ #define ggml_gemv_q1_0_4x8_q8_0_generic ggml_gemv_q1_0_4x8_q8_0
++#define ggml_gemv_q2_0_4x4_q8_0_generic ggml_gemv_q2_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x4_q8_0_generic ggml_gemv_q4_0_4x4_q8_0
+ #define ggml_gemv_q4_0_4x8_q8_0_generic ggml_gemv_q4_0_4x8_q8_0
+ #define ggml_gemv_q4_0_8x8_q8_0_generic ggml_gemv_q4_0_8x8_q8_0
+@@ -356,6 +369,7 @@
+ #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
+ #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
+ #define ggml_gemm_q1_0_4x8_q8_0_generic ggml_gemm_q1_0_4x8_q8_0
++#define ggml_gemm_q2_0_4x4_q8_0_generic ggml_gemm_q2_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x4_q8_0_generic ggml_gemm_q4_0_4x4_q8_0
+ #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
+ #define ggml_gemm_q4_0_8x8_q8_0_generic ggml_gemm_q4_0_8x8_q8_0
+diff --git a/ggml/src/ggml-cpu/arch/arm/repack.cpp b/ggml/src/ggml-cpu/arch/arm/repack.cpp
+index f1092486..f5e4e510 100644
+--- a/ggml/src/ggml-cpu/arch/arm/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/arm/repack.cpp
+@@ -2227,6 +2227,84 @@ void ggml_gemv_q1_0_4x8_q8_0(int                        n,
+     ggml_gemv_q1_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+ }
+ 
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++// Codes (0..3) of one block_q2_0x4 row: q[j] lane i = code of weight 16 * j + i (see make_block_q2_0x4).
++static inline void ggml_q2_0x4_unpack_row(const int8_t * GGML_RESTRICT qs, int8x16_t * GGML_RESTRICT q) {
++    const uint8x16_t m3  = vdupq_n_u8(3);
++    const uint8x16_t raw = vld1q_u8((const uint8_t *) qs);
++
++    q[0] = vreinterpretq_s8_u8(vandq_u8(raw, m3));
++    q[1] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 2), m3));
++    q[2] = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 4), m3));
++    q[3] = vreinterpretq_s8_u8(vshrq_n_u8(raw, 6));
++}
++#endif
++
++// Float order matches the Arm dotprod ggml_vec_dot_q2_0_q8_0 exactly (bit-identical results): per row
++// one float32x4_t whose lane j holds the vdotq_s32 sum over q8_0 elements {4j..4j+3, 16+4j..16+4j+3},
++// one vmlaq_n_f32 by d_w * d_x per q8_0 block, vaddvq_f32 at the end of the row.
++void ggml_gemv_q2_0_4x4_q8_0(int                        n,
++                             float * GGML_RESTRICT      s,
++                             size_t                     bs,
++                             const void * GGML_RESTRICT vx,
++                             const void * GGML_RESTRICT vy,
++                             int                        nr,
++                             int                        nc) {
++    const int qk                = QK2_0;
++    const int nb                = n / qk;
++    const int ncols_interleaved = 4;
++
++    assert(n % qk == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    UNUSED(nb);
++    UNUSED(ncols_interleaved);
++
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
++    const int8x16_t    ones  = vdupq_n_s8(1);
++
++    for (int c = 0; c < nc; c += ncols_interleaved) {
++        const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (c / ncols_interleaved) * nb;
++
++        float32x4_t acc[4];
++        for (int j = 0; j < 4; j++) {
++            acc[j] = vdupq_n_f32(0.0f);
++        }
++
++        for (int l = 0; l < nb; l++) {
++            int8x16_t q[4][4];
++            float     d0[4];
++            for (int j = 0; j < 4; j++) {
++                ggml_q2_0x4_unpack_row(b_ptr[l].qs + 16 * j, q[j]);
++                d0[j] = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
++            }
++
++            for (int k = 0; k < QK2_0 / QK8_0; k++) {
++                const block_q8_0 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
++                const float     d1 = GGML_CPU_FP16_TO_FP32(a_blk->d);
++                const int8x16_t y0 = vld1q_s8(a_blk->qs);
++                const int8x16_t y1 = vld1q_s8(a_blk->qs + 16);
++
++                // sum((c - 1) * y) = sum(c * y) - sum(y), lane by lane; sum(y) is shared by the 4 rows
++                const int32x4_t ysum = vdotq_s32(vdotq_s32(vdupq_n_s32(0), ones, y0), ones, y1);
++
++                for (int j = 0; j < 4; j++) {
++                    const int32x4_t p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q[j][2 * k], y0), q[j][2 * k + 1], y1);
++                    acc[j] = vmlaq_n_f32(acc[j], vcvtq_f32_s32(vsubq_s32(p, ysum)), d0[j] * d1);
++                }
++            }
++        }
++
++        for (int j = 0; j < 4; j++) {
++            s[c + j] = vaddvq_f32(acc[j]);
++        }
++    }
++    return;
++#endif
++    ggml_gemv_q2_0_4x4_q8_0_generic(n, s, bs, vx, vy, nr, nc);
++}
++
+ void ggml_gemm_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+     const int qk = QK8_0;
+     const int nb = n / qk;
+@@ -6021,3 +6099,124 @@ void ggml_gemm_q1_0_4x8_q8_0(int                        n,
+ 
+     ggml_gemm_q1_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+ }
++
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++// One q8_0 block for one weight row and 4 activation rows. a[g] holds q8_0 elements 4g..4g+3 of each
++// activation row (block_q8_0x4, interleave 4), q0/q1 the row's codes for elements 0..15/16..31.
++// acc[lane] lane m: activation row m, lane of ggml_vec_dot_q2_0_q8_0.
++static inline void ggml_q2_0x4_gemm_block(float32x4_t * GGML_RESTRICT     acc,
++                                          int8x16_t                       q0,
++                                          int8x16_t                       q1,
++                                          const int8x16_t * GGML_RESTRICT a,
++                                          const int32x4_t * GGML_RESTRICT ysum,
++                                          float32x4_t                     dd) {
++    const int32x4_t zero = vdupq_n_s32(0);
++
++    const int32x4_t p0 = vdotq_laneq_s32(vdotq_laneq_s32(zero, a[0], q0, 0), a[4], q1, 0);
++    const int32x4_t p1 = vdotq_laneq_s32(vdotq_laneq_s32(zero, a[1], q0, 1), a[5], q1, 1);
++    const int32x4_t p2 = vdotq_laneq_s32(vdotq_laneq_s32(zero, a[2], q0, 2), a[6], q1, 2);
++    const int32x4_t p3 = vdotq_laneq_s32(vdotq_laneq_s32(zero, a[3], q0, 3), a[7], q1, 3);
++
++    acc[0] = vmlaq_f32(acc[0], vcvtq_f32_s32(vsubq_s32(p0, ysum[0])), dd);
++    acc[1] = vmlaq_f32(acc[1], vcvtq_f32_s32(vsubq_s32(p1, ysum[1])), dd);
++    acc[2] = vmlaq_f32(acc[2], vcvtq_f32_s32(vsubq_s32(p2, ysum[2])), dd);
++    acc[3] = vmlaq_f32(acc[3], vcvtq_f32_s32(vsubq_s32(p3, ysum[3])), dd);
++}
++#endif
++
++// Same float order as ggml_gemv_q2_0_4x4_q8_0 for each activation row, so the results are bit-identical
++// to the Arm dotprod ggml_vec_dot_q2_0_q8_0.
++void ggml_gemm_q2_0_4x4_q8_0(int                        n,
++                             float * GGML_RESTRICT      s,
++                             size_t                     bs,
++                             const void * GGML_RESTRICT vx,
++                             const void * GGML_RESTRICT vy,
++                             int                        nr,
++                             int                        nc) {
++    const int qk                = QK2_0;
++    const int nb                = n / qk;
++    const int ncols_interleaved = 4;
++
++    assert(n % qk == 0);
++    assert(nr % 4 == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    UNUSED(nb);
++    UNUSED(ncols_interleaved);
++
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    const int8x16_t  ones = vdupq_n_s8(1);
++    const uint8x16_t m3   = vdupq_n_u8(3);
++
++    for (int y = 0; y < nr / 4; y++) {
++        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb * (QK2_0 / QK8_0));
++        for (int x = 0; x < nc / ncols_interleaved; x++) {
++            const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (x * nb);
++
++            // acc[j][lane]: weight row j, lane of ggml_vec_dot_q2_0_q8_0; vector lane m: activation row m
++            float32x4_t acc[4][4];
++            for (int j = 0; j < 4; j++) {
++                for (int lane = 0; lane < 4; lane++) {
++                    acc[j][lane] = vdupq_n_f32(0.0f);
++                }
++            }
++
++            for (int l = 0; l < nb; l++) {
++                float d0[4];
++                for (int j = 0; j < 4; j++) {
++                    d0[j] = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
++                }
++
++                for (int k = 0; k < QK2_0 / QK8_0; k++) {
++                    const block_q8_0x4 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
++                    const float32x4_t a_d = vcvt_f32_f16(vld1_f16((const float16_t *) a_blk->d));
++
++                    int8x16_t a[8];
++                    for (int g = 0; g < 8; g++) {
++                        a[g] = vld1q_s8(a_blk->qs + 16 * g);
++                    }
++
++                    // sum((c - 1) * y) = sum(c * y) - sum(y), per lane and activation row
++                    int32x4_t ysum[4];
++                    for (int lane = 0; lane < 4; lane++) {
++                        ysum[lane] = vdotq_s32(vdotq_s32(vdupq_n_s32(0), a[lane], ones), a[4 + lane], ones);
++                    }
++
++                    for (int j = 0; j < 4; j++) {
++                        const uint8x16_t raw = vld1q_u8((const uint8_t *) b_ptr[l].qs + 16 * j);
++                        int8x16_t q0;
++                        int8x16_t q1;
++                        if (k == 0) {
++                            q0 = vreinterpretq_s8_u8(vandq_u8(raw, m3));
++                            q1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 2), m3));
++                        } else {
++                            q0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 4), m3));
++                            q1 = vreinterpretq_s8_u8(vshrq_n_u8(raw, 6));
++                        }
++
++                        ggml_q2_0x4_gemm_block(acc[j], q0, q1, a, ysum, vmulq_n_f32(a_d, d0[j]));
++                    }
++                }
++            }
++
++            // (l0 + l1) + (l2 + l3) as vaddvq_f32, then transpose to activation-row-major stores
++            float32x4_t t[4];
++            for (int j = 0; j < 4; j++) {
++                t[j] = vaddq_f32(vaddq_f32(acc[j][0], acc[j][1]), vaddq_f32(acc[j][2], acc[j][3]));
++            }
++
++            const float32x4_t t01_lo = vtrn1q_f32(t[0], t[1]);
++            const float32x4_t t01_hi = vtrn2q_f32(t[0], t[1]);
++            const float32x4_t t23_lo = vtrn1q_f32(t[2], t[3]);
++            const float32x4_t t23_hi = vtrn2q_f32(t[2], t[3]);
++
++            vst1q_f32(s + (y * 4 + 0) * bs + x * 4, vcombine_f32(vget_low_f32(t01_lo),  vget_low_f32(t23_lo)));
++            vst1q_f32(s + (y * 4 + 1) * bs + x * 4, vcombine_f32(vget_low_f32(t01_hi),  vget_low_f32(t23_hi)));
++            vst1q_f32(s + (y * 4 + 2) * bs + x * 4, vcombine_f32(vget_high_f32(t01_lo), vget_high_f32(t23_lo)));
++            vst1q_f32(s + (y * 4 + 3) * bs + x * 4, vcombine_f32(vget_high_f32(t01_hi), vget_high_f32(t23_hi)));
++        }
++    }
++    return;
++#endif
++    ggml_gemm_q2_0_4x4_q8_0_generic(n, s, bs, vx, vy, nr, nc);
++}
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 12b5bbee..2c1088a2 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -1492,6 +1492,80 @@ void ggml_gemv_q1_0_4x8_q8_0_generic(int                        n,
+     }
+ }
+ 
++// Q2_0 4x4 keeps the float order of the stock Arm dotprod ggml_vec_dot_q2_0_q8_0, so the results are
++// bit-identical to it: per row four float lanes, lane j accumulating the integer sum of q8_0 elements
++// {4j..4j+3, 16+4j..16+4j+3} as vmlaq_n_f32(acc, isum, d_w * d_x) once per q8_0 block, and
++// (l0 + l1) + (l2 + l3) at the end of the row (vaddvq_f32). Row r of a block_q2_0x4 stores the code of
++// weight e of its q2_0 block in bits 2 * (e / 16) of byte 16 * r + e % 16.
++static inline int ggml_q2_0x4_code(const int8_t * GGML_RESTRICT qs, int row, int e) {
++    return (((uint8_t) qs[16 * row + e % 16]) >> (2 * (e / 16))) & 3;
++}
++
++// acc + isum * d as vmlaq_n_f32 (not fused): the product is rounded to float, then added. isum * d is
++// exact in double (|isum| < 2^12), so the cast is the float product and no -ffp-contract setting can
++// fuse it with the add.
++static inline float ggml_q2_0x4_mla(float acc, int isum, float d) {
++    return acc + (float) ((double) isum * (double) d);
++}
++
++void ggml_gemv_q2_0_4x4_q8_0_generic(int                        n,
++                                     float * GGML_RESTRICT      s,
++                                     size_t                     bs,
++                                     const void * GGML_RESTRICT vx,
++                                     const void * GGML_RESTRICT vy,
++                                     int                        nr,
++                                     int                        nc) {
++    const int qk                = QK2_0;
++    const int nb                = n / qk;
++    const int ncols_interleaved = 4;
++
++    assert(nr == 1);
++    assert(n % qk == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    UNUSED(bs);
++    UNUSED(nr);
++
++    float sumf[4][4];
++
++    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
++    for (int x = 0; x < nc / ncols_interleaved; x++) {
++        const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (x * nb);
++
++        for (int j = 0; j < ncols_interleaved; j++) {
++            for (int lane = 0; lane < 4; lane++) {
++                sumf[j][lane] = 0.0f;
++            }
++        }
++
++        for (int l = 0; l < nb; l++) {
++            for (int k = 0; k < QK2_0 / QK8_0; k++) {
++                const block_q8_0 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
++                const float d1 = GGML_CPU_FP16_TO_FP32(a_blk->d);
++
++                for (int j = 0; j < ncols_interleaved; j++) {
++                    const float d0 = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
++
++                    for (int lane = 0; lane < 4; lane++) {
++                        int sumi = 0;
++                        for (int h = 0; h < 2; h++) {
++                            for (int t = 0; t < 4; t++) {
++                                const int e = 16 * h + 4 * lane + t;
++                                sumi += (ggml_q2_0x4_code(b_ptr[l].qs, j, k * QK8_0 + e) - 1) * a_blk->qs[e];
++                            }
++                        }
++                        sumf[j][lane] = ggml_q2_0x4_mla(sumf[j][lane], sumi, d0 * d1);
++                    }
++                }
++            }
++        }
++
++        for (int j = 0; j < ncols_interleaved; j++) {
++            s[x * ncols_interleaved + j] = (sumf[j][0] + sumf[j][1]) + (sumf[j][2] + sumf[j][3]);
++        }
++    }
++}
++
+ // Only enable these for RISC-V.
+ #if defined __riscv_zvfh
+ void ggml_gemv_q4_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+@@ -2680,6 +2754,74 @@ void ggml_gemm_q1_0_4x8_q8_0_generic(int                        n,
+     }
+ }
+ 
++// same float order as ggml_gemv_q2_0_4x4_q8_0_generic, for each of the 4 activation rows
++void ggml_gemm_q2_0_4x4_q8_0_generic(int                        n,
++                                     float * GGML_RESTRICT      s,
++                                     size_t                     bs,
++                                     const void * GGML_RESTRICT vx,
++                                     const void * GGML_RESTRICT vy,
++                                     int                        nr,
++                                     int                        nc) {
++    const int qk                = QK2_0;
++    const int nb                = n / qk;
++    const int ncols_interleaved = 4;
++    const int blocklen          = 4;
++
++    assert(n % qk == 0);
++    assert(nr % 4 == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    float sumf[4][4][4];
++
++    for (int y = 0; y < nr / 4; y++) {
++        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb * (QK2_0 / QK8_0));
++        for (int x = 0; x < nc / ncols_interleaved; x++) {
++            const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (x * nb);
++
++            for (int m = 0; m < 4; m++) {
++                for (int j = 0; j < ncols_interleaved; j++) {
++                    for (int lane = 0; lane < 4; lane++) {
++                        sumf[m][j][lane] = 0.0f;
++                    }
++                }
++            }
++
++            for (int l = 0; l < nb; l++) {
++                for (int k = 0; k < QK2_0 / QK8_0; k++) {
++                    const block_q8_0x4 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
++
++                    for (int m = 0; m < 4; m++) {
++                        const float d1 = GGML_CPU_FP16_TO_FP32(a_blk->d[m]);
++
++                        for (int j = 0; j < ncols_interleaved; j++) {
++                            const float d0 = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]);
++
++                            for (int lane = 0; lane < 4; lane++) {
++                                int sumi = 0;
++                                for (int h = 0; h < 2; h++) {
++                                    for (int t = 0; t < 4; t++) {
++                                        const int e = 16 * h + 4 * lane + t;
++                                        const int8_t q = a_blk->qs[(e / blocklen) * 4 * blocklen + m * blocklen + e % blocklen];
++                                        sumi += (ggml_q2_0x4_code(b_ptr[l].qs, j, k * QK8_0 + e) - 1) * q;
++                                    }
++                                }
++                                sumf[m][j][lane] = ggml_q2_0x4_mla(sumf[m][j][lane], sumi, d0 * d1);
++                            }
++                        }
++                    }
++                }
++            }
++
++            for (int m = 0; m < 4; m++) {
++                for (int j = 0; j < ncols_interleaved; j++) {
++                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] =
++                        (sumf[m][j][0] + sumf[m][j][1]) + (sumf[m][j][2] + sumf[m][j][3]);
++                }
++            }
++        }
++    }
++}
++
+ // Only enable these for RISC-V.
+ #if defined __riscv_zvfh
+ void ggml_gemm_q4_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+@@ -3882,6 +4024,60 @@ static int repack_q1_0_to_q1_0_4_bl(struct ggml_tensor *       t,
+     return 0;
+ }
+ 
++// Pure bit permutation of each row's 16 bytes: byte i of row r holds the codes of weights i, 16 + i,
++// 32 + i and 48 + i (bits 0-1, 2-3, 4-5, 6-7), so shift-and-mask of one 16-byte load gives the four
++// 16-code vectors in weight order.
++static block_q2_0x4 make_block_q2_0x4(const block_q2_0 * in) {
++    block_q2_0x4 out;
++
++    for (int r = 0; r < 4; r++) {
++        out.d[r] = in[r].d;
++
++        for (int i = 0; i < QK2_0 / 4; i++) {
++            uint8_t packed = 0;
++            for (int j = 0; j < 4; j++) {
++                const int e = 16 * j + i;
++                packed |= ((in[r].qs[e / 4] >> (2 * (e % 4))) & 3) << (2 * j);
++            }
++            out.qs[16 * r + i] = (int8_t) packed;
++        }
++    }
++
++    return out;
++}
++
++static int repack_q2_0_to_q2_0_4_bl(struct ggml_tensor *       t,
++                                    int                        interleave_block,
++                                    const void * GGML_RESTRICT data,
++                                    size_t                     data_size) {
++    GGML_ASSERT(t->type == GGML_TYPE_Q2_0);
++    GGML_ASSERT(interleave_block == 4);
++    constexpr int nrows_interleaved = 4;
++
++    block_q2_0x4 *     dst = (block_q2_0x4 *) t->data;
++    const block_q2_0 * src = (const block_q2_0 *) data;
++    block_q2_0         dst_tmp[4];
++    int                nrow    = ggml_nrows(t);
++    int                nblocks = t->ne[0] / QK2_0;
++
++    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q2_0));
++
++    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK2_0 != 0) {
++        return -1;
++    }
++
++    for (int b = 0; b < nrow; b += nrows_interleaved) {
++        for (int64_t x = 0; x < nblocks; x++) {
++            for (int i = 0; i < nrows_interleaved; i++) {
++                dst_tmp[i] = src[x + i * nblocks];
++            }
++            *dst++ = make_block_q2_0x4(dst_tmp);
++        }
++        src += nrows_interleaved * nblocks;
++    }
++    return 0;
++}
++
+ static block_q8_0x16 make_block_q8_0x16(block_q8_0 * in, unsigned int blck_size_interleave) {
+     block_q8_0x16 out;
+ 
+@@ -4246,6 +4442,10 @@ template <> int repack<block_q1_0, 8, 4>(struct ggml_tensor * t, const void * da
+     return repack_q1_0_to_q1_0_4_bl(t, 8, data, data_size);
+ }
+ 
++template <> int repack<block_q2_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
++    return repack_q2_0_to_q2_0_4_bl(t, 4, data, data_size);
++}
++
+ template <> int repack<block_q4_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_q4_0_to_q4_0_4_bl(t, 4, data, data_size);
+ }
+@@ -4349,6 +4549,10 @@ template <> void gemv<block_q1_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
+     ggml_gemv_q1_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+ 
++template <> void gemv<block_q2_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
++    ggml_gemv_q2_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
++}
++
+ template <> void gemv<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemv_q4_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -4454,6 +4658,10 @@ template <> void gemm<block_q1_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
+     ggml_gemm_q1_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+ 
++template <> void gemm<block_q2_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
++    ggml_gemm_q2_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
++}
++
+ template <> void gemm<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemm_q4_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -4934,6 +5142,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+ 
++    // instance for Q2_0
++    static const ggml::cpu::repack::tensor_traits<block_q2_0, 4, 4, GGML_TYPE_Q8_0> q2_0_4x4_q8_0;
++
+     // instance for Q4
+     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q4_0, 8, 4, GGML_TYPE_Q8_0> q4_0_4x8_q8_0;
+@@ -5160,6 +5371,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+                 return &q1_0_4x4_q8_0;
+             }
+         }
++    } else if (cur->type == GGML_TYPE_Q2_0) {
++        if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
++            if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
++                return &q2_0_4x4_q8_0;
++            }
++        }
+     }
+ 
+     return nullptr;
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index fc6715c3..a872ee85 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -14,6 +14,9 @@ template <int K> constexpr int QK_0() {
+     if constexpr (K == 1) {
+         return QK1_0;
+     }
++    if constexpr (K == 2) {
++        return QK2_0;
++    }
+     if constexpr (K == 4) {
+         return QK4_0;
+     }
+@@ -30,6 +33,7 @@ template <int K, int N> struct block {
+ 
+ // control size
+ static_assert(sizeof(block<1, 4>) == 4 * sizeof(ggml_half) + QK1_0 / 2, "wrong block<1,4> size/padding");
++static_assert(sizeof(block<2, 4>) == 4 * sizeof(ggml_half) + QK2_0, "wrong block<2,4> size/padding");
+ static_assert(sizeof(block<4, 4>) == 4 * sizeof(ggml_half) + QK8_0 * 2, "wrong block<4,4> size/padding");
+ static_assert(sizeof(block<4, 8>) == 8 * sizeof(ggml_half) + QK8_0 * 4, "wrong block<4,8> size/padding");
+ static_assert(sizeof(block<4, 16>) == 16 * sizeof(ggml_half) + QK8_0 * 8, "wrong block<4,16> size/padding");
+@@ -38,6 +42,7 @@ static_assert(sizeof(block<8, 8>) == 8 * sizeof(ggml_half) + QK8_0 * 8, "wrong b
+ static_assert(sizeof(block<8, 16>) == 16 * sizeof(ggml_half) + QK8_0 * 16, "wrong block<8,16> size/padding");
+ 
+ using block_q1_0x4 = block<1, 4>;
++using block_q2_0x4 = block<2, 4>;
+ using block_q4_0x4 = block<4, 4>;
+ using block_q4_0x8 = block<4, 8>;
+ using block_q4_0x16 = block<4, 16>;
+@@ -148,6 +153,7 @@ void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTR
+ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
+ void ggml_gemv_q1_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q1_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++void ggml_gemv_q2_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+@@ -166,6 +172,7 @@ void ggml_gemv_q8_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ void ggml_gemv_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q1_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q1_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++void ggml_gemm_q2_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+@@ -204,6 +211,7 @@ void ggml_quantize_mat_q8_K_4x4_generic(const float * GGML_RESTRICT x, void * GG
+ void ggml_quantize_mat_q8_K_4x8_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
+ void ggml_gemv_q1_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q1_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++void ggml_gemv_q2_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+@@ -222,6 +230,7 @@ void ggml_gemv_q8_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
+ void ggml_gemv_q8_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q1_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q1_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++void ggml_gemm_q2_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q4_0_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);

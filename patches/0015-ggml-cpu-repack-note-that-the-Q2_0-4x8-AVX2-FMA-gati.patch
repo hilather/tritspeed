@@ -1,0 +1,22 @@
+From 1eefe1a3c60662f33c8c871fb94948a641f8c1ec Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 14:33:54 -0500
+Subject: [PATCH] ggml-cpu : repack: note that the Q2_0 4x8 AVX2/FMA gating is
+ compile-time
+
+---
+ ggml/src/ggml-cpu/repack.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index c49fea90..00daaa03 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5793,6 +5793,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+             }
+         }
+         // 4x8 matches the x86 AVX2 stock dot bit for bit; without AVX2 stock is the generic C, another order
++        // AVX2/FMA gating is compile-time (__AVX2__, __FMA__), like stock: kernels and stock dot share the build flags
+         if (ggml_cpu_has_avx2()) {
+             if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
+                 return &q2_0_4x8_q8_0;

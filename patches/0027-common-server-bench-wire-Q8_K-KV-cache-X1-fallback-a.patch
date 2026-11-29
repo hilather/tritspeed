@@ -1,0 +1,348 @@
+From ffb25836ac3af5aa8ae0e30d9708818f69a8a327 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:10:54 -0500
+Subject: [PATCH 27/28] common,server,bench: wire Q8_K KV cache, X1 fallback,
+ and ADAPT adaptive draft depth
+
+Enable -ctk/-ctv q8_K (and q8_k) across llama-cli, llama-server, and
+llama-bench; count unmatched CPU-owned extra buffer types (CPU_REPACK/AMX)
+in automatic memory fitting's host bucket; honor per-slot draft depth cap
+in MTP/EAGLE3 speculative loops; and port LLAMA_SPEC_ADAPT adaptive
+speculative depth control and X1 OOV fallback from opensetlabs/openset-llm
+(Copyright (c) 2026 Open Set Labs, MIT License).
+---
+ common/arg.cpp                    |   4 +
+ common/fit.cpp                    |   8 ++
+ common/speculative.cpp            |   6 +-
+ tools/llama-bench/llama-bench.cpp |   3 +
+ tools/server/server-context.cpp   | 157 +++++++++++++++++++++++++++++-
+ 5 files changed, 173 insertions(+), 5 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c322b5c..b6e6d02 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -289,6 +289,7 @@ const std::vector<ggml_type> kv_cache_types = {
+     GGML_TYPE_IQ4_NL,
+     GGML_TYPE_Q5_0,
+     GGML_TYPE_Q5_1,
++    GGML_TYPE_Q8_K,
+ };
+ 
+ static ggml_type kv_cache_type_from_str(const std::string & s) {
+@@ -297,6 +298,9 @@ static ggml_type kv_cache_type_from_str(const std::string & s) {
+             return type;
+         }
+     }
++    if (s == "q8_k") {
++        return GGML_TYPE_Q8_K;
++    }
+     throw std::runtime_error("Unsupported cache type: " + s);
+ }
+ 
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc..eb47f59 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -99,14 +99,22 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         if (!dev) {
+             continue;
+         }
++        bool matched = false;
+         for (size_t i = 0; i < nd; i++) {
+             if (dev == llama_model_get_device(model, i)) {
+                 ret[i].mb.model   += mb.model;
+                 ret[i].mb.context += mb.context;
+                 ret[i].mb.compute += mb.compute;
++                matched = true;
+                 break;
+             }
+         }
++        if (!matched && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            // Extra CPU buffer types (e.g. CPU_REPACK, AMX) report is_host == false yet reside in host RAM
++            ret.back().mb.model   += mb.model;
++            ret.back().mb.context += mb.context;
++            ret.back().mb.compute += mb.compute;
++        }
+     }
+ 
+     {
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..8d22b77 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -884,7 +884,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const int seq_n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
++                if (seq_n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2355,7 +2356,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const int seq_n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
++                if (seq_n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 1ddd73c..0afb107 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -506,6 +506,9 @@ static ggml_type ggml_type_from_name(const std::string & s) {
+     if (s == "q8_0") {
+         return GGML_TYPE_Q8_0;
+     }
++    if (s == "q8_K" || s == "q8_k") {
++        return GGML_TYPE_Q8_K;
++    }
+     if (s == "q4_0") {
+         return GGML_TYPE_Q4_0;
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a904026..93d7f43 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -300,6 +300,103 @@ struct server_slot {
+     // speculative decoding
+     common_speculative * spec;
+ 
++    // ADAPT (LLAMA_SPEC_ADAPT=1, adapted from opensetlabs/openset-llm, Copyright (c) 2026 Open Set Labs, MIT License):
++    // adaptive draft depth per request
++    int32_t adapt_dmax     = 0;
++    int32_t adapt_dmin_cfg = 0;
++    int32_t adapt_d_step   = -1;
++    int32_t adapt_replay_d = -1;
++    int32_t adapt_replay_a = -1;
++    int64_t adapt_t_step   = 0;
++    double  adapt_ms[9]    = {0};
++    int32_t adapt_n[9]     = {0};
++    int32_t adapt_cnt[9]   = {0};
++    int32_t adapt_steps    = 0;
++    std::vector<std::pair<uint8_t, uint8_t>> adapt_hist;
++
++    static int    adapt_on()     { static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT");         return e ? atoi(e) : 0;    }(); return v; }
++    static double adapt_kappa()  { static const double v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_KAPPA");   return std::max(0.0, e ? atof(e) : 0.18); }(); return v; }
++    static int    adapt_window() { static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_W");       return std::max(1, e ? atoi(e) : 48); }(); return v; }
++    static int    adapt_dmin()   { static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_MIN");     return e ? atoi(e) : 0;    }(); return v; }
++    static int    adapt_log()    { static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_LOG");     return e ? atoi(e) : 0;    }(); return v; }
++    static double adapt_hyst()   { static const double v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_HYST");    return e ? atof(e) : 0.02; }(); return v; }
++    static int    adapt_explore(){ static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_EXPLORE"); return e ? atoi(e) : 16;   }(); return v; }
++    static int    adapt_anchor() { static const int    v = [] { const char * e = getenv("LLAMA_SPEC_ADAPT_ANCHOR");  return e ? atoi(e) : 0;    }(); return v; }
++
++    void adapt_reset() {
++        if (adapt_log() && adapt_steps > 0) {
++            fprintf(stderr, "ADAPT slot %d: %d steps, depth counts", id, adapt_steps);
++            for (int d = 0; d <= 8; ++d) if (adapt_cnt[d]) fprintf(stderr, " d%d=%d", d, adapt_cnt[d]);
++            fprintf(stderr, "; ms/step");
++            for (int d = 0; d <= 8; ++d) if (adapt_n[d]) fprintf(stderr, " d%d=%.1f", d, adapt_ms[d]);
++            fprintf(stderr, "\n");
++        }
++        adapt_d_step = -1; adapt_replay_d = -1; adapt_replay_a = -1; adapt_t_step = 0; adapt_steps = 0; adapt_hist.clear();
++        for (int i = 0; i < 9; ++i) { adapt_ms[i] = 0; adapt_n[i] = 0; adapt_cnt[i] = 0; }
++    }
++
++    void adapt_record(int d, int a) {
++        if (adapt_d_step < 0) return;
++        const double ms = std::max(1e-3, (double) (ggml_time_us() - adapt_t_step) * 1e-3);
++        const int di = std::max(0, std::min(d, 8));
++        adapt_ms[di] = adapt_n[di] == 0 ? ms : 0.8 * adapt_ms[di] + 0.2 * ms;
++        adapt_n[di]++;
++        if (d > 0) {
++            const uint8_t dc = (uint8_t) std::min(d, 255);
++            const uint8_t ac = (uint8_t) std::max(0, std::min(a, (int) dc));
++            adapt_hist.emplace_back(dc, ac);
++            if ((int) adapt_hist.size() > adapt_window()) adapt_hist.erase(adapt_hist.begin());
++        }
++        adapt_d_step   = -1;
++        adapt_replay_d = -1;
++        adapt_replay_a = -1;
++    }
++
++    int adapt_choose(int cap) {
++        const int dmax = std::max(0, std::min(cap, std::min(adapt_dmax, 8)));
++        const int dmin = std::max(0, std::min(adapt_dmin(), dmax));
++        adapt_steps++;
++        double q[8];
++        for (int i = 0; i < dmax; ++i) {
++            double acc = 1.2, tri = 2.0;
++            for (const auto & h : adapt_hist) if (h.first > i && h.second >= i) { tri += 1; if (h.second > i) acc += 1; }
++            q[i] = acc / tri;
++        }
++        const double kappa = adapt_kappa();
++        double T[9]; int ref = -1;
++        for (int d = 0; d <= dmax; ++d) if (adapt_n[d] > 0 && (ref < 0 || adapt_n[d] > adapt_n[ref])) ref = d;
++        for (int d = 0; d <= dmax; ++d) {
++            if (adapt_n[d] > 0)  T[d] = adapt_ms[d];
++            else if (ref >= 0)   T[d] = adapt_ms[ref] * (1 + kappa * d) / (1 + kappa * ref);
++            else                 T[d] = 1 + kappa * d;
++        }
++        const double hyst = adapt_hyst();
++        double V[9]; double e = 1.0, chain = 1.0;
++        for (int d = 0; d <= dmax; ++d) { if (d > 0) { chain *= q[d - 1]; e += chain; } V[d] = e / T[d]; }
++        const int pos_min = std::max(dmin, adapt_dmin_cfg);
++        auto usable = [&](int d) -> bool {
++            return d == 0 ? (dmin == 0) : (d >= pos_min && d <= dmax);
++        };
++        int best = usable(dmin) ? dmin : (pos_min <= dmax ? pos_min : dmax);
++        double bestv = -1;
++        if (adapt_anchor()) {
++            best = dmax; bestv = V[dmax];
++            for (int d = dmin; d < dmax; ++d) if (usable(d) && V[d] > V[dmax] * (1 + hyst) && V[d] > bestv) { bestv = V[d]; best = d; }
++        } else {
++            for (int d = dmin; d <= dmax; ++d) if (usable(d) && (bestv < 0 || V[d] > bestv * (1 + hyst))) { bestv = V[d]; best = d; }
++        }
++        const int ex = adapt_explore();
++        if (ex > 0) {
++            if (adapt_steps % ex == ex / 2) {
++                for (int d = best + 1; d <= dmax; ++d) { if (usable(d)) { best = d; break; } }
++            } else if (adapt_steps % ex == 0) {
++                for (int d = best - 1; d >= dmin; --d) { if (usable(d)) { best = d; break; } }
++            }
++        }
++        adapt_cnt[best]++;
++        return best;
++    }
++
+     llama_tokens spec_draft;
+ 
+     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+@@ -452,6 +549,7 @@ struct server_slot {
+             spec_i_batch.clear();
+             spec_ckpt.clear();
+         }
++        adapt_reset();
+         generated_tokens.clear();
+         generated_token_probs.clear();
+         json_schema = json();
+@@ -591,7 +689,7 @@ struct server_slot {
+         generated_token_probs.push_back(token);
+     }
+ 
+-    int get_n_draft_max() const {
++    int get_n_draft_max() {
+         GGML_ASSERT(task);
+ 
+         if (!can_speculate()) {
+@@ -607,6 +705,16 @@ struct server_slot {
+             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
+         }
+ 
++        if (adapt_on() && n_draft_max > 0 && spec_draft.empty() && !spec_is_replay) {
++            if (adapt_dmin_cfg > n_draft_max) {
++                return 0;
++            }
++            if (adapt_dmin_cfg <= std::min(adapt_dmax, 8)) {
++                const int cap = std::min(n_draft_max, std::min(adapt_dmax, 8));
++                n_draft_max = adapt_choose(cap);
++            }
++        }
++
+         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
+ 
+         return n_draft_max;
+@@ -1549,8 +1657,10 @@ private:
+             slot.ctx_tgt = ctx_tgt;
+             slot.ctx_dft = ctx_dft;
+             slot.mem.init(ctx_tgt, ctx_dft);
+-            slot.spec    = spec.get();
+-            slot.n_ctx   = n_ctx_slot();
++            slot.spec           = spec.get();
++            slot.adapt_dmax     = spec ? common_speculative_n_max(spec.get()) : 0;
++            slot.adapt_dmin_cfg = spec ? std::max(0, params_base.speculative.draft.n_min) : 0;
++            slot.n_ctx          = n_ctx_slot();
+ 
+             slot.mctx                   = mctx;
+             slot.prompt.tokens.has_mtmd = mctx != nullptr;
+@@ -3843,6 +3953,12 @@ private:
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+                 const int n_draft_max = slot.get_n_draft_max();
++                if (slot.adapt_on() && slot.spec_draft.empty() && !slot.spec_is_replay) {
++                    slot.adapt_t_step   = ggml_time_us();
++                    slot.adapt_d_step   = n_draft_max > 0 ? n_draft_max : 0;
++                    slot.adapt_replay_d = -1;
++                    slot.adapt_replay_a = -1;
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -3889,6 +4005,25 @@ private:
+             }
+         });
+ 
++        // X1 fallback (X1_DRAFT_FALLBACK=<share>, unset/0 = off)
++        // Adapted from opensetlabs/openset-llm (Copyright (c) 2026 Open Set Labs, MIT License)
++        if (!drafting.empty() && ctx_dft != nullptr) {
++            static const float x1_fb = [] { const char * e = getenv("X1_DRAFT_FALLBACK"); return e ? (float) atof(e) : 0.0f; }();
++            const llama_model * dft_model = llama_get_model(ctx_dft);
++            if (x1_fb > 0.0f && llama_x1_draft_list_ready(dft_model)) {
++                bool full = false;
++                for (const server_slot * s : drafting) {
++                    const auto & t = s->spec_prompt;
++                    int n = 1, oov = llama_x1_draft_list_has(dft_model, s->sampled) ? 0 : 1;
++                    for (size_t i = t.size(); i > 0 && n < 32; --i, ++n) {
++                        oov += llama_x1_draft_list_has(dft_model, t[i - 1]) ? 0 : 1;
++                    }
++                    full = full || ((float) oov > x1_fb * (float) n);
++                }
++                llama_x1_draft_set_full(ctx_dft, full);
++            }
++        }
++
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
+             queue_tasks.yield_to_queue([&]() {
+@@ -4850,6 +4985,10 @@ private:
+ 
+             common_sampler_accept(slot.smpl.get(), id, true);
+ 
++            if (slot.adapt_on() && slot.adapt_d_step >= 0) {
++                slot.adapt_record(slot.adapt_d_step, 0);
++            }
++
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
+ 
+@@ -4941,6 +5080,7 @@ private:
+                         }
+ 
+                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
++                        const int32_t n_acc_rollback = (int32_t) accepted.size() - 1;
+                         slot.spec_is_replay = true;
+                         slot.spec_draft = std::move(accepted);
+ 
+@@ -4959,6 +5099,12 @@ private:
+                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+ 
++                        // Preserve original attempted draft depth, accepted count, and timer across replay
++                        if (slot.adapt_on() && slot.adapt_replay_d < 0) {
++                            slot.adapt_replay_d = (int32_t) n_draft;
++                            slot.adapt_replay_a = n_acc_rollback;
++                        }
++
+                         return;
+                     }
+                 }
+@@ -4968,6 +5114,11 @@ private:
+                 }
+ 
+                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                if (slot.adapt_on() && slot.adapt_d_step >= 0) {
++                    const int rec_d = slot.adapt_replay_d >= 0 ? slot.adapt_replay_d : (int) n_draft;
++                    const int rec_a = slot.adapt_replay_a >= 0 ? slot.adapt_replay_a : (int) (accepted.size() - 1);
++                    slot.adapt_record(rec_d, rec_a);
++                }
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
+-- 
+2.56.0
+

@@ -1,0 +1,57 @@
+From 25b45b54f4f6c69efad2c05fda294d44f61497c8 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 14:59:04 -0500
+Subject: [PATCH] ggml-cpu : repack: select the Q2_0 Arm repack on aarch64 only
+
+The NEON Q2_0 kernels are aarch64-only. On armv7 with dotprod the selection
+picked the repack and ran the generic C, which sums (l0+l1)+(l2+l3), while
+stock's vaddvq_f32 shim sums ((l0+l1)+l2)+l3, so results were not bit-exact.
+Guard the 4x4 and 8x8 selection and the test's stock_is_arm_dotprod() with
+__aarch64__.
+---
+ ggml/src/ggml-cpu/repack.cpp | 4 ++++
+ tests/test-q2_0-repack.cpp   | 7 ++++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 00daaa03..b60c59b3 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5782,6 +5782,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+     } else if (cur->type == GGML_TYPE_Q2_0) {
+         // both kernels match the dotprod stock ggml_vec_dot_q2_0_q8_0 bit for bit; without dotprod stock
+         // groups its float lanes differently, so Q2_0 stays on the stock path there
++        // aarch64 only: the NEON kernels are aarch64-only, and on armv7 the generic C sums (l0+l1)+(l2+l3)
++        // while stock's vaddvq_f32 shim sums ((l0+l1)+l2)+l3
++#if defined(__aarch64__)
+         if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod() && ggml_cpu_has_matmul_int8()) {
+             if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK2_0 == 0) {
+                 return &q2_0_8x8_q8_0;
+@@ -5792,6 +5795,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+                 return &q2_0_4x4_q8_0;
+             }
+         }
++#endif
+         // 4x8 matches the x86 AVX2 stock dot bit for bit; without AVX2 stock is the generic C, another order
+         // AVX2/FMA gating is compile-time (__AVX2__, __FMA__), like stock: kernels and stock dot share the build flags
+         if (ggml_cpu_has_avx2()) {
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+index aae8a83b..ad18afa7 100644
+--- a/tests/test-q2_0-repack.cpp
++++ b/tests/test-q2_0-repack.cpp
+@@ -382,9 +382,14 @@ static void check(bool ok, const char * what, const std::string & where) {
+     }
+ }
+ 
+-// stock vec_dot is the reference only where it is the Arm dotprod one
++// stock vec_dot is the reference only where it is the Arm dotprod one; aarch64 only, like the repack
++// selection: on armv7 stock's vaddvq_f32 shim sums ((l0+l1)+l2)+l3, not (l0+l1)+(l2+l3)
+ static bool stock_is_arm_dotprod() {
++#if defined(__aarch64__)
+     return ggml_cpu_has_neon() && ggml_cpu_has_dotprod();
++#else
++    return false;
++#endif
+ }
+ 
+ // (ggml_cpu_has_avx2 is 0 on non-x86 builds)

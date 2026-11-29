@@ -1,0 +1,233 @@
+From 77a40a4cdfaf78c18b3cdfc438a30f6da9188ccc Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 08:35:51 -0500
+Subject: [PATCH] tests : test-q2_0-repack: add MUL_MAT_ID
+
+MUL_MAT_ID with the Q2_0 weight in the CPU_REPACK buffer against the
+plain CPU buffer, bit for bit at 1, 2, 3, 4 and 8 threads, plus the
+repacked bytes: n_as/n_used 2/1, 4/2, 8/2, 8/4, 3/3, 16/4, broadcast and
+per-slot activations, and expert ids that are distinct per token, the
+same few experts for every token (others unused), repeated within a
+token, or empty (-1). A row count not a multiple of 4 must stay on the
+stock path. On every build the plain op is checked against the stock
+vec_dot per (token, slot, row).
+
+Arm dotprod builds must now have CPU_REPACK and take the repacked path
+for eligible MUL_MAT and MUL_MAT_ID shapes; the test fails otherwise.
+---
+ tests/test-q2_0-repack.cpp | 166 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 162 insertions(+), 4 deletions(-)
+
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+index 2ed81851..22a8c42d 100644
+--- a/tests/test-q2_0-repack.cpp
++++ b/tests/test-q2_0-repack.cpp
+@@ -5,8 +5,9 @@
+ //  - ggml_gemv/gemm_q2_0_4x4_q8_0 (and the _generic versions when they are separate symbols) against
+ //    a scalar model of the Arm dotprod dot, and against the stock vec_dot when that is the Arm dotprod
+ //    one; elsewhere the stock vec_dot is only a sanity check (it accumulates in another order)
+-//  - when the CPU backend repacks Q2_0 (Arm dotprod builds): MUL_MAT with the weight in the CPU_REPACK
+-//    buffer against MUL_MAT with the weight in a plain CPU buffer, at several thread counts
++//  - when the CPU backend repacks Q2_0 (Arm dotprod builds, where it must): MUL_MAT and MUL_MAT_ID with the
++//    weight in the CPU_REPACK buffer against the same op with the weight in a plain CPU buffer, at several
++//    thread counts; on every build, the plain MUL_MAT_ID against a per-row stock vec_dot
+ // Random codes include code 11 (+2); shapes include single and odd block counts and odd batch sizes.
+ 
+ #include "ggml.h"
+@@ -14,6 +15,7 @@
+ #include "ggml-backend.h"
+ #include "ggml-cpu.h"
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdint>
+@@ -416,6 +418,7 @@ static void test_mul_mat(rng_t & rng, ggml_backend_t backend, ggml_backend_buffe
+             return;
+         }
+         if (!used) {
++            check(!stock_is_arm_dotprod(), "Arm dotprod build must take the repacked path", shape);
+             return; // this build does not repack Q2_0
+         }
+         repack_used = true;
+@@ -433,6 +436,145 @@ static void test_mul_mat(rng_t & rng, ggml_backend_t backend, ggml_backend_buffe
+     }
+ }
+ 
++// MUL_MAT_ID: weight [k, nrows, n_as], activations [k, ne11, ntok] (ne11 = 1 broadcasts one row to every
++// slot), ids [n_used, ntok], out [nrows, n_used, ntok]. Returns false when the CPU backend does not take the
++// repacked path.
++static bool run_mul_mat_id(ggml_backend_t backend, ggml_backend_buffer_type_t w_buft, const std::vector<uint8_t> & w,
++                           const std::vector<float> & x, const std::vector<int32_t> & ids, int k, int nrows, int n_as,
++                           int n_used, int ne11, int ntok, int nth, std::vector<float> & out, std::vector<uint8_t> * w_stored) {
++    ggml_init_params params = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_w = ggml_init(params);
++    ggml_context * ctx   = ggml_init(params);
++
++    ggml_tensor * tw   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q2_0, k, nrows, n_as);
++    ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, ne11, ntok);
++    ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, ntok);
++    ggml_tensor * ty   = ggml_mul_mat_id(ctx, tw, tx, tids);
++
++    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, w_buft);
++    bool ok = buf_w && ggml_backend_dev_supports_op(ggml_backend_get_device(backend), ty);
++    ggml_backend_buffer_t buf = nullptr;
++    if (ok) {
++        ggml_backend_tensor_set(tw, w.data(), 0, w.size());
++        if (w_stored) {
++            w_stored->assign((const uint8_t *) tw->data, (const uint8_t *) tw->data + ggml_nbytes(tw));
++        }
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
++        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        ggml_backend_cpu_set_n_threads(backend, nth);
++        ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
++
++        out.resize((size_t) nrows * n_used * ntok);
++        ggml_backend_tensor_get(ty, out.data(), 0, out.size() * sizeof(float));
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_backend_buffer_free(buf_w);
++    ggml_free(ctx);
++    ggml_free(ctx_w);
++    return ok;
++}
++
++// expert choices per token: distinct, the same few experts for every token (the others unused), repeats
++// within a token, and some empty slots (-1, output row zeroed)
++enum ids_mode { IDS_DISTINCT, IDS_SAME, IDS_REPEAT, IDS_SKIP };
++
++static std::vector<int32_t> make_ids(rng_t & rng, int n_as, int n_used, int ntok, ids_mode mode) {
++    std::vector<int32_t> ids((size_t) n_used * ntok);
++    std::vector<int32_t> perm(n_as);
++    for (int t = 0; t < ntok; t++) {
++        int32_t * row = ids.data() + (size_t) t * n_used;
++        for (int e = 0; e < n_as; e++) {
++            perm[e] = e;
++        }
++        std::shuffle(perm.begin(), perm.end(), rng.gen);
++        for (int s = 0; s < n_used; s++) {
++            switch (mode) {
++                case IDS_DISTINCT: row[s] = perm[s];                         break;
++                case IDS_SAME:     row[s] = n_as - 1 - s % 2;                break;
++                case IDS_REPEAT:   row[s] = s > 0 && rng.below(2) ? row[s - 1] : rng.below(n_as); break;
++                case IDS_SKIP:     row[s] = rng.below(3) == 0 ? -1 : perm[s]; break;
++            }
++        }
++    }
++    return ids;
++}
++
++static void test_mul_mat_id(rng_t & rng, ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, int k,
++                            int nrows, int n_as, int n_used, bool bcast, int ntok, ids_mode mode, int64_t & n11,
++                            bool & repack_used) {
++    const int nb   = k / QK2;
++    const int ne11 = bcast ? 1 : n_used;
++    std::vector<uint8_t> w   = make_q2_0(rng, nrows * n_as, k, CODES_RANDOM, n11);
++    std::vector<float>   x   = make_act(rng, ne11 * ntok, k);
++    std::vector<int32_t> ids = make_ids(rng, n_as, n_used, ntok, mode);
++    const std::string shape = "mul_mat_id k=" + std::to_string(k) + " rows=" + std::to_string(nrows) +
++                              " n_as=" + std::to_string(n_as) + " n_used=" + std::to_string(n_used) +
++                              " ne11=" + std::to_string(ne11) + " tok=" + std::to_string(ntok) +
++                              " ids=" + std::to_string((int) mode);
++
++    std::vector<float> ref;
++    if (!run_mul_mat_id(backend, ggml_backend_cpu_buffer_type(), w, x, ids, k, nrows, n_as, n_used, ne11, ntok, 1, ref, nullptr)) {
++        check(false, "stock mul_mat_id", shape);
++        return;
++    }
++
++    // the stock op is the stock vec_dot per (token, slot, row) on the selected expert, or 0 for an empty slot
++    const ggml_type_traits_cpu * q2_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q2_0);
++    const ggml_type_traits_cpu * q8_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
++    const size_t         row_q8 = (k / QK8) * B_Q8;
++    std::vector<uint8_t> xq((size_t) ne11 * ntok * row_q8);
++    for (int m = 0; m < ne11 * ntok; m++) {
++        q8_traits->from_float(x.data() + (size_t) m * k, xq.data() + m * row_q8, k);
++    }
++    bool ref_ok = true;
++    for (int t = 0; t < ntok; t++) {
++        for (int s = 0; s < n_used; s++) {
++            const int32_t e = ids[(size_t) t * n_used + s];
++            for (int r = 0; r < nrows; r++) {
++                float v = 0.0f;
++                if (e >= 0) {
++                    q2_traits->vec_dot(k, &v, 0, w.data() + ((size_t) e * nrows + r) * nb * B_Q2, 0,
++                                       xq.data() + ((size_t) t * ne11 + s % ne11) * row_q8, 0, 1);
++                }
++                ref_ok = ref_ok && same_bits(ref[((size_t) t * n_used + s) * nrows + r], v);
++            }
++        }
++    }
++    check(ref_ok, "stock mul_mat_id vs stock vec_dot", shape);
++
++    const bool eligible = nrows % 4 == 0;
++    for (int nth : { 1, 2, 3, 4, 8 }) {
++        std::vector<float>   out;
++        std::vector<uint8_t> stored;
++        const bool used = run_mul_mat_id(backend, repack_buft, w, x, ids, k, nrows, n_as, n_used, ne11, ntok, nth, out, &stored);
++        if (!eligible) {
++            check(!used, "ineligible shape must stay on the stock path", shape);
++            return;
++        }
++        if (!used) {
++            check(!stock_is_arm_dotprod(), "Arm dotprod build must take the repacked path", shape);
++            return; // this build does not repack Q2_0
++        }
++        repack_used = true;
++
++        const std::string where = shape + " nth=" + std::to_string(nth);
++        std::vector<uint8_t> expect(w.size());
++        repack_q2_0x4(w.data(), expect.data(), nrows * n_as, nb);
++        check(stored == expect, "repacked bytes", where);
++
++        bool all_same = out.size() == ref.size();
++        for (size_t i = 0; all_same && i < out.size(); i++) {
++            all_same = same_bits(out[i], ref[i]);
++        }
++        check(all_same, "repacked mul_mat_id vs stock mul_mat_id", where);
++    }
++}
++
+ // drop the per-tensor repack debug lines
+ static void log_no_debug(ggml_log_level level, const char * text, void * user_data) {
+     (void) user_data;
+@@ -469,7 +611,7 @@ int main(int argc, char ** argv) {
+     test_kernels(rng, 64, 4, 4, CODES_ALL_11, n11);
+     printf("  kernels: %d checks, %d failed\n", n_checks, n_failed);
+ 
+-    // backend MUL_MAT, plain vs repacked weight buffer
++    // backend MUL_MAT and MUL_MAT_ID, plain vs repacked weight buffer
+     ggml_backend_t backend = ggml_backend_cpu_init();
+     ggml_backend_buffer_type_t repack_buft = backend ? find_repack_buft(ggml_backend_get_device(backend)) : nullptr;
+     bool repack_used = false;
+@@ -483,8 +625,24 @@ int main(int argc, char ** argv) {
+         }
+         printf("  mul_mat: %d checks, %d failed, repacked path %s\n", n_checks - checks0, n_failed - failed0,
+                repack_used ? "used" : "not used by this build (stock path only)");
++
++        const int checks1 = n_checks, failed1 = n_failed;
++        bool repack_used_id = false;
++        struct id_shape { int k, nrows, n_as, n_used; bool bcast; int ntok; };
++        for (const id_shape & s : std::vector<id_shape>{
++                 { 64, 4, 2, 1, true, 1 }, { 192, 12, 4, 2, false, 3 }, { 128, 8, 8, 2, true, 9 },
++                 { 896, 36, 8, 4, false, 7 }, { 256, 16, 3, 3, false, 5 }, { 1024, 132, 16, 4, false, 17 },
++                 { 128, 6, 4, 2, false, 3 } }) {
++            for (ids_mode mode : { IDS_DISTINCT, IDS_SAME, IDS_REPEAT, IDS_SKIP }) {
++                test_mul_mat_id(rng, backend, repack_buft, s.k, s.nrows, s.n_as, s.n_used, s.bcast, s.ntok, mode,
++                                n11, repack_used_id);
++            }
++        }
++        printf("  mul_mat_id: %d checks, %d failed, repacked path %s\n", n_checks - checks1, n_failed - failed1,
++               repack_used_id ? "used" : "not used by this build (stock path only)");
+     } else {
+-        printf("  mul_mat: no CPU_REPACK buffer type, skipped\n");
++        check(!stock_is_arm_dotprod(), "Arm dotprod build must have the CPU_REPACK buffer type", "");
++        printf("  mul_mat, mul_mat_id: no CPU_REPACK buffer type, skipped\n");
+     }
+     ggml_backend_free(backend);
+ 

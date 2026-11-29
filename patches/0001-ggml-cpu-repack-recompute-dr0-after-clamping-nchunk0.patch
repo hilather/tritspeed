@@ -1,0 +1,26 @@
+From 5fd6fa761607c03f5022236d0f049a77dc358582 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:34:39 -0500
+Subject: [PATCH] ggml-cpu : repack: recompute dr0 after clamping nchunk0
+
+The MIN(nchunk0, max_nchunk) clamp can lower nchunk0 after dr0 was
+computed. Recompute dr0 after every write to nchunk0 so the chunk split
+covers nr0 by construction, and each aligned group of NB_COLS rows is
+handed to the same kernel at every thread count.
+---
+ ggml/src/ggml-cpu/repack.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index f515c577..12b5bbee 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -4740,6 +4740,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         // This prevents creating too many tiny chunks that could overlap after alignment
+         const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
+         nchunk0                  = MIN(nchunk0, max_nchunk);
++        // the clamp can lower nchunk0: recompute dr0 so that nchunk0 * dr0 >= nr0 holds by construction
++        dr0                      = (nr0 + nchunk0 - 1) / nchunk0;
+ 
+         if (ith == 0) {
+             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.

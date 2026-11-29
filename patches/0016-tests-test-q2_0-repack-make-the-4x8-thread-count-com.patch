@@ -1,0 +1,23 @@
+From 8d6d2aa6c50aeef751c042442d00006f6a3b071b Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 14:44:51 -0500
+Subject: [PATCH] tests : test-q2_0-repack: make the 4x8 thread-count comment
+ machine-neutral
+
+---
+ tests/test-q2_0-repack.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+index d070dd07..aae8a83b 100644
+--- a/tests/test-q2_0-repack.cpp
++++ b/tests/test-q2_0-repack.cpp
+@@ -432,7 +432,7 @@ static q2_path taken_path(bool used, const std::vector<uint8_t> & w, const std::
+ 
+ static int path_count[PATH_UNKNOWN + 1];
+ 
+-// thread counts of the op tests; 12 (brewtop's hardware threads) only for the x86 4x8 path, so the Arm
++// thread counts of the op tests; 12 (a common desktop hardware thread count) only for the x86 4x8 path, so the Arm
+ // path counts stay comparable with M2
+ static std::vector<int> op_threads(q2_path expect) {
+     std::vector<int> nths = { 1, 2, 3, 4, 5, 8 };
