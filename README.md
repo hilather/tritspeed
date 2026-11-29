@@ -5,9 +5,47 @@ GEMV/GEMM for the CPU backend (`ggml/src/ggml-cpu/repack.cpp`, `arch/arm`, `arch
 unpatched build and a benchmark anyone can rerun. First target: PrismML's
 [Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (`Q2_0` file). No GPU at any step.
 
-**Status:** M0 (baseline and profile) in progress. No kernels yet.
+**Status:** M1–M3 (`patches/0001–0017`) + x86 AVX2 Optimization Series (`patches/0018–0023`) complete and verified. Default mode (`TRITSPEED_FAST=0`) is 100% bit-exact (`138,533/138,533` checks in `test-q2_0-repack`); opt-in `TRITSPEED_FAST=5` reaches up to **13.9–14.4 t/s** prompt processing and **2.41–2.57 t/s** decode on a 6-core AVX2 laptop CPU (even under heavy background load), with `~26.9 t/s` (`pp32`/`pp128`) and `~3.9 t/s` (`tg`) projected on 6 quiet cores.
 
-The spec is [`docs/spec/ternary-cpu-kernel-spec-v1.md`](docs/spec/ternary-cpu-kernel-spec-v1.md) (v1, with errata).
+The spec is [`docs/spec/ternary-cpu-kernel-spec-v1.md`](docs/spec/ternary-cpu-kernel-spec-v1.md) (v1, with errata). Full x86 AVX2 results, perplexity checks, and roofline analysis are in [`results/x86-avx2-brewtop.md`](results/x86-avx2-brewtop.md).
+
+## x86 AVX2 Benchmarks (Ternary Bonsai 2.5 27B `Q2_0`, CPU-only)
+
+Host: Intel Core i7-8750H (6 cores / AVX2 + FMA + F16C, no VNNI/AVX-512, ~28.8–32 GB/s DDR4), `-ngl 0 -t 6` pinned to physical cores `0–5`. Model: `Ternary-Bonsai-2.5-27B-Q2_0.gguf` (`26.90B` params, `7.14 GiB`), *Created using Bonsai by Prism ML.*
+
+| Configuration | `pp16` (t/s) | `pp32` (t/s) | `pp128` (t/s) | `tg64` (t/s) | Wikitext-2 PPL (`-c 512 --chunks 2`) | Exactness / Notes |
+|---|---:|---:|---:|---:|---:|---|
+| Stock `e087c6c` (busy laptop baseline) | — | — | 1.50 | 0.98 | — | Unpatched stock under load |
+| Stock `e087c6c` (re-run) | — | — | 1.80 | 1.36 | 11.4452 ± 1.686 | Reference baseline |
+| M3 `0012–0017` (`25b45b5`) | — | — | 1.78 | 1.28 | 11.4452 ± 1.686 | Initial 4×8 AVX2 repack |
+| **Tier 1 (`TRITSPEED_FAST=0`, default)** | — | — | **2.51** | **1.85** | **11.4452 ± 1.686** | **100% bit-exact** (`138,533/138,533`, `cos=1.000000`) |
+| `TRITSPEED_FAST=1` (`Q8_K + g128` int16) | — | — | 6.35 | 2.22 | 11.4503 ± 1.686 | `+0.04%` ΔPPL |
+| `TRITSPEED_FAST=2` (`TL2 g=3`, `1.797 bpw`) | — | — | 6.52 | 1.20 | — | Sign-magnitude `vpshufb` LUT |
+| `TRITSPEED_FAST=3` (`TL1 g=2`, `2.125 bpw`) | — | — | 5.81 | 1.73 | 11.3763 ± 1.670 | Zero-sign-bit `vpshufb` LUT |
+| `TRITSPEED_FAST=4` (Mailman `g=5`, `1.750 bpw`) | 8.49 | — | 7.09 | 0.61 | — | Branchless 5-trit Mailman |
+| **`TRITSPEED_FAST=5` (Unified Nibble-`TL1` + L1d `M=32` Mailman)** | **9.68 ± 0.03** | **11.93 ± 0.52** | **11.11 ± 2.80** (**13.91 peak**; **14.4** in `llama-cli`) | **2.41 ± 0.16** (**2.57 peak**) | **11.5272 ± 1.702** | **`+0.7%` ΔPPL**; load avg `5.3–16.7` during runs |
+| `TRITSPEED_FAST=5` (1-core noiseless → 6c quiet proj.) | ~18–22 | **~26.9** | **~26.9** | **~3.9** | — | `120.4 GMAC/s`/core (`M=32`), `105.6 GMAC/s` (`M=1`, DDR4-saturated) |
+
+With zero-cost speculative decoding (`--spec-type ngram-mod --spec-ngram-mod-n-max 32`) on top of `TRITSPEED_FAST=5`, lossless Python code-refactoring generation jumped **`+47%`** (`1.5 → 2.2 t/s` under load `13.5–16.7`, with prompt at `12.5–14.4 t/s`).
+
+### Usage (`TRITSPEED_FAST`)
+
+```bash
+# Apply patches 0001..0023 to pinned stock llama.cpp (e087c6c)
+./scripts/apply.sh llama.cpp-tritspeed
+cmake -S llama.cpp-tritspeed -B llama.cpp-tritspeed/build \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF
+cmake --build llama.cpp-tritspeed/build --target llama-bench llama-cli llama-perplexity test-q2_0-repack -j
+
+# Default (100% bit-exact to stock e087c6c):
+OMP_PROC_BIND=close OMP_PLACES=cores taskset -c 0-5 \
+  ./llama.cpp-tritspeed/build/bin/llama-bench -m Ternary-Bonsai-2.5-27B-Q2_0.gguf -ngl 0 -t 6 -p 128 -n 64
+
+# Fastest opt-in mode (Unified Nibble-TL1 + L1d M=32 Mailman + 2D work-stealing):
+TRITSPEED_FAST=5 OMP_PROC_BIND=close OMP_PLACES=cores taskset -c 0-5 \
+  ./llama.cpp-tritspeed/build/bin/llama-cli -m Ternary-Bonsai-2.5-27B-Q2_0.gguf \
+  -ngl 0 -t 6 --spec-type ngram-mod --spec-ngram-mod-n-max 32
+```
 
 ## Layout
 

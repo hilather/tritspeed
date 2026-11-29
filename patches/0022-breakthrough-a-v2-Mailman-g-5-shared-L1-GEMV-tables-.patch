@@ -1,0 +1,611 @@
+From 1472a0bd94253105914481978e34736435db089b Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:27:00 -0500
+Subject: [PATCH 22/23] breakthrough-a-v2: Mailman g=5 shared L1 GEMV tables +
+ register-resident 8-row L2-table GEMM
+
+---
+ ggml/src/ggml-cpu/arch/x86/repack.cpp | 430 ++++++++++++--------------
+ ggml/src/ggml-cpu/repack.cpp          |  45 ++-
+ ggml/src/ggml-cpu/repack.h            |   9 +
+ 3 files changed, 238 insertions(+), 246 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index fa89c48..5bc7ecb 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -3451,6 +3451,27 @@ static inline __m128i ggml_m5_load_m8_elem(const block_m5_act * const * acts, in
+ }
+ #endif
+ 
++void ggml_m5_build_gemv_tables(const float * GGML_RESTRICT x, block_m5_gemv_tbl * GGML_RESTRICT out, int l_start, int l_end) {
++    for (int l = l_start; l < l_end; l++) {
++        block_m5_act act;
++        ggml_m5_quantize_act(x + 128 * l, &act, 128);
++        block_m5_gemv_tbl * ob = out + l;
++        ob->d = act.d;
++        if (act.d == 0.0f) {
++            memset(ob->T, 0, sizeof(ob->T));
++            continue;
++        }
++#if defined(__AVX2__)
++        for (int g = 0; g < 25; g++) {
++            ggml_m5_build_table_s16(act.q + 5 * g, ob->T[g]);
++        }
++        ggml_m5_build_table_s16_tail3(act.q + 125, ob->T[25]);
++#else
++        GGML_ABORT("ggml_m5_build_gemv_tables requires AVX2");
++#endif
++    }
++}
++
+ void ggml_gemv_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+ #if defined(__AVX2__)
+     assert(nr == 1);
+@@ -3463,65 +3484,60 @@ void ggml_gemv_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * G
+     const int nxg   = nc / 128;
+     const size_t group_stride_bytes = (size_t) nb128 * 4608u; // 128 rows * (n/64) * 18 B
+ 
+-    const uint8_t      * vx_bytes = (const uint8_t *) vx;
+-    const block_m5_act * a_ptr    = (const block_m5_act *) vy;
++    const uint8_t           * vx_bytes = (const uint8_t *) vx;
++    const block_m5_gemv_tbl * tbls     = (const block_m5_gemv_tbl *) vy;
+ 
+-    // 26 tables per g128 block: 25 * 243 * 2 + 27 * 2 = 12.2 KB -> 100% L1d-resident!
+-    // Build once per (l) across all 128 rows of strip x (or 256 rows across 2 strips when available).
+-    alignas(32) int16_t T[26][256];
++    // 100% SEQUENTIAL CONTIGUOUS weight streaming per 128-row strip x!
++    // Each shared tbls[l].T is 12.2 KB -> stays L1d-hot across all 128 rows of blk[l].
++    for (int x = 0; x < nxg; x++) {
++        const block_q2_0_m5x128 * b_strip = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) x * group_stride_bytes);
++        alignas(32) float accf[128];
++        memset(accf, 0, sizeof(accf));
+ 
+-    // Zero output for this chunk
+-    memset(s, 0, (size_t) nc * sizeof(float));
+-
+-    // Process 128-row strips in batches of up to XB=2 strips (256 rows) to halve table-build cost while staying sequential
+-    for (int l = 0; l < nb128; l++) {
+-        const block_m5_act * ab = a_ptr + l;
+-        const float da_scalar = ab->d;
+-        if (da_scalar == 0.0f) {
+-            continue;
+-        }
+-        for (int g = 0; g < 25; g++) {
+-            ggml_m5_build_table_s16(ab->q + 5 * g, T[g]);
+-        }
+-        ggml_m5_build_table_s16_tail3(ab->q + 125, T[25]);
+-
+-        const __m256 vda = _mm256_set1_ps(da_scalar);
+-        for (int x = 0; x < nxg; x++) {
+-            const block_q2_0_m5x128 * blk = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) x * group_stride_bytes) + l;
+-            if (x + 1 < nxg) {
+-                const char * nxt = (const char *) ((const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x + 1) * group_stride_bytes) + l);
+-                _mm_prefetch(nxt, _MM_HINT_T0);
+-                _mm_prefetch(nxt + 256, _MM_HINT_T0);
++        for (int l = 0; l < nb128; l++) {
++            const float da_scalar = tbls[l].d;
++            if (da_scalar == 0.0f) {
++                continue;
+             }
+-            alignas(32) int32_t sums[128];
+-            for (int r = 0; r < 128; r += 4) {
+-                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+-                for (int g = 0; g < 26; g++) {
+-                    uint32_t w4;
+-                    memcpy(&w4, blk->qs[g] + r, 4);
+-                    const int16_t * Tg = T[g];
+-                    s0 += Tg[ w4        & 0xFFu];
+-                    s1 += Tg[(w4 >>  8) & 0xFFu];
+-                    s2 += Tg[(w4 >> 16) & 0xFFu];
+-                    s3 += Tg[(w4 >> 24)        ];
+-                }
+-                sums[r + 0] = s0;
+-                sums[r + 1] = s1;
+-                sums[r + 2] = s2;
+-                sums[r + 3] = s3;
++            const block_q2_0_m5x128 * blk = b_strip + l;
++            if (l + 2 < nb128) {
++                const char * nxt = (const char *) (b_strip + l + 2);
++                _mm_prefetch(nxt +    0, _MM_HINT_T0);
++                _mm_prefetch(nxt +  256, _MM_HINT_T0);
++                _mm_prefetch(nxt +  512, _MM_HINT_T0);
++                _mm_prefetch(nxt + 1024, _MM_HINT_T0);
+             }
+-            float * dst = s + x * 128;
++            const auto & T = tbls[l].T;
++            const __m256 vda = _mm256_set1_ps(da_scalar);
++
+             for (int r = 0; r < 128; r += 8) {
+-                const __m256 vf = _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *) (sums + r)));
++                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
++                int32_t s4 = 0, s5 = 0, s6 = 0, s7 = 0;
++                for (int g = 0; g < 26; g++) {
++                    uint64_t w8;
++                    memcpy(&w8, blk->qs[g] + r, 8);
++                    const int16_t * Tg = T[g];
++                    s0 += Tg[(w8 >>  0) & 0xFFu];
++                    s1 += Tg[(w8 >>  8) & 0xFFu];
++                    s2 += Tg[(w8 >> 16) & 0xFFu];
++                    s3 += Tg[(w8 >> 24) & 0xFFu];
++                    s4 += Tg[(w8 >> 32) & 0xFFu];
++                    s5 += Tg[(w8 >> 40) & 0xFFu];
++                    s6 += Tg[(w8 >> 48) & 0xFFu];
++                    s7 += Tg[(w8 >> 56)        ];
++                }
++                const __m256i vi = _mm256_setr_epi32(s0, s1, s2, s3, s4, s5, s6, s7);
++                const __m256  vf = _mm256_cvtepi32_ps(vi);
+ #if defined(__F16C__)
+                 const __m256 wd = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk->d + r)));
+ #else
+                 const __m256 wd = _mm256_insertf128_ps(_mm256_castps128_ps256(ggml_q2_0_load_f16x4(blk->d + r)), ggml_q2_0_load_f16x4(blk->d + r + 4), 1);
+ #endif
+-                const __m256 acc = _mm256_loadu_ps(dst + r);
+-                _mm256_storeu_ps(dst + r, ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, vda), vf, acc));
++                const __m256 acc = _mm256_load_ps(accf + r);
++                _mm256_store_ps(accf + r, ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, vda), vf, acc));
+             }
+         }
++        memcpy(s + x * 128, accf, sizeof(accf));
+     }
+ #else
+     UNUSED(n); UNUSED(s); UNUSED(bs); UNUSED(vx); UNUSED(vy); UNUSED(nr); UNUSED(nc);
+@@ -3541,24 +3557,26 @@ void ggml_gemm_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * G
+     const uint8_t      * vx_bytes = (const uint8_t *) vx;
+     const block_m5_act * vy_base  = (const block_m5_act *) vy;
+ 
+-    // 2 groups at a time for M=16: 2 * 243 * 32 B = 15.5 KB + acc16[128] (4 KB) = 19.5 KB in L1d!
+-    // We process strips of up to XB=2 (256 rows -> 8 KB acc16 + 15.5 KB T0/T1 = 23.5 KB in L1d!)
+-    alignas(32) __m256i T0[243];
+-    alignas(32) __m256i T1[243];
+-    alignas(32) __m256i acc16[256];
+-    alignas(32) __m256  accf[256][2]; // 256 rows x 16 tokens = 16 KB
++    // Register-resident 8-row micro-kernel with full 26-group L2-resident Mailman table!
++    // T_m16[26][243] = 195 KB (< 256 KB L2 per core!), built ONCE per (y, l) across XB=4 strips (512 rows)!
++    // Weight-outer (x0 += XB) keeps the weight strips hot in L3 across ALL y tiles of pp128!
++    static constexpr int XB = 4; // 512 rows per tile -> ~3% table-build overhead, 4 sequential streams
++    alignas(32) static thread_local __m256i T_m16[26][256];
++    alignas(16) static thread_local __m128i T_m8[26][256];
+ 
+-    int y = 0;
+-    // Fast M=16 path (pp128, pp512, speculative verify K=16): 80 MACs per micro-fused vpaddw!
+-    for (; y + 15 < nr; y += 16) {
+-        const block_m5_act * acts[16];
+-        for (int m = 0; m < 16; m++) {
+-            acts[m] = vy_base + (size_t) (y + m) * nb128;
+-        }
+-        // Process 2 strips (256 rows) per outer tile so T0/T1 build (~160 cycles) is amortized over 256 rows!
+-        for (int x0 = 0; x0 < nxg; x0 += 2) {
+-            const int xcnt = (x0 + 2 <= nxg) ? 2 : 1;
+-            const int rcnt = xcnt * 128;
++    alignas(32) __m256 accf[XB * 128][2]; // 512 rows x 16 tokens = 32 KB
++
++    for (int x0 = 0; x0 < nxg; x0 += XB) {
++        const int xcnt = (x0 + XB <= nxg) ? XB : (nxg - x0);
++        const int rcnt = xcnt * 128;
++
++        int y = 0;
++        // Fast M=16 path: 8 rows in ymm0..ymm7 (ZERO acc load/store, ZERO spills, 80 MACs per vpaddw!)
++        for (; y + 15 < nr; y += 16) {
++            const block_m5_act * acts[16];
++            for (int m = 0; m < 16; m++) {
++                acts[m] = vy_base + (size_t) (y + m) * nb128;
++            }
+             memset(accf, 0, (size_t) rcnt * 2 * sizeof(__m256));
+ 
+             for (int l = 0; l < nb128; l++) {
+@@ -3567,92 +3585,72 @@ void ggml_gemm_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * G
+                 const __m256 da_lo = _mm256_loadu_ps(d_arr + 0);
+                 const __m256 da_hi = _mm256_loadu_ps(d_arr + 8);
+ 
+-                memset(acc16, 0, (size_t) rcnt * sizeof(__m256i));
+-
+-                const block_q2_0_m5x128 * b0 = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + 0) * group_stride_bytes) + l;
+-                const block_q2_0_m5x128 * b1 = (xcnt == 2) ? ((const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + 1) * group_stride_bytes) + l) : nullptr;
+-
+-                // 12 pairs of 5-trit groups (g = 0..23)
+-                for (int g = 0; g < 24; g += 2) {
+-                    const int e0 = 5 * g;
++                // Build all 26 tables ONCE for all xcnt*128 rows (195 KB -> L2-resident!)
++                for (int g = 0; g < 25; g++) {
++                    const int e = 5 * g;
+                     ggml_m5_build_table_m16(
+-                        ggml_m5_load_m16_elem(acts, l, e0 + 0),
+-                        ggml_m5_load_m16_elem(acts, l, e0 + 1),
+-                        ggml_m5_load_m16_elem(acts, l, e0 + 2),
+-                        ggml_m5_load_m16_elem(acts, l, e0 + 3),
+-                        ggml_m5_load_m16_elem(acts, l, e0 + 4),
+-                        T0);
+-                    const int e1 = 5 * (g + 1);
+-                    ggml_m5_build_table_m16(
+-                        ggml_m5_load_m16_elem(acts, l, e1 + 0),
+-                        ggml_m5_load_m16_elem(acts, l, e1 + 1),
+-                        ggml_m5_load_m16_elem(acts, l, e1 + 2),
+-                        ggml_m5_load_m16_elem(acts, l, e1 + 3),
+-                        ggml_m5_load_m16_elem(acts, l, e1 + 4),
+-                        T1);
+-
+-                    const uint8_t * q0a = b0->qs[g + 0];
+-                    const uint8_t * q1a = b0->qs[g + 1];
+-                    for (int r = 0; r < 128; r++) {
+-                        __m256i a = _mm256_load_si256(acc16 + r);
+-                        a = _mm256_add_epi16(a, _mm256_load_si256(T0 + q0a[r]));
+-                        a = _mm256_add_epi16(a, _mm256_load_si256(T1 + q1a[r]));
+-                        _mm256_store_si256(acc16 + r, a);
+-                    }
+-                    if (xcnt == 2) {
+-                        const uint8_t * q0b = b1->qs[g + 0];
+-                        const uint8_t * q1b = b1->qs[g + 1];
+-                        for (int r = 0; r < 128; r++) {
+-                            __m256i a = _mm256_load_si256(acc16 + 128 + r);
+-                            a = _mm256_add_epi16(a, _mm256_load_si256(T0 + q0b[r]));
+-                            a = _mm256_add_epi16(a, _mm256_load_si256(T1 + q1b[r]));
+-                            _mm256_store_si256(acc16 + 128 + r, a);
+-                        }
+-                    }
++                        ggml_m5_load_m16_elem(acts, l, e + 0),
++                        ggml_m5_load_m16_elem(acts, l, e + 1),
++                        ggml_m5_load_m16_elem(acts, l, e + 2),
++                        ggml_m5_load_m16_elem(acts, l, e + 3),
++                        ggml_m5_load_m16_elem(acts, l, e + 4),
++                        T_m16[g]);
+                 }
+-                // Final pair: group 24 (5 trits) + group 25 (tail 3 trits)
+-                {
+-                    ggml_m5_build_table_m16(
+-                        ggml_m5_load_m16_elem(acts, l, 120),
+-                        ggml_m5_load_m16_elem(acts, l, 121),
+-                        ggml_m5_load_m16_elem(acts, l, 122),
+-                        ggml_m5_load_m16_elem(acts, l, 123),
+-                        ggml_m5_load_m16_elem(acts, l, 124),
+-                        T0);
+-                    ggml_m5_build_table_m16_tail3(
+-                        ggml_m5_load_m16_elem(acts, l, 125),
+-                        ggml_m5_load_m16_elem(acts, l, 126),
+-                        ggml_m5_load_m16_elem(acts, l, 127),
+-                        T1);
+-                    const uint8_t * q0a = b0->qs[24];
+-                    const uint8_t * q1a = b0->qs[25];
+-                    for (int r = 0; r < 128; r++) {
+-                        __m256i a = _mm256_load_si256(acc16 + r);
+-                        a = _mm256_add_epi16(a, _mm256_load_si256(T0 + q0a[r]));
+-                        a = _mm256_add_epi16(a, _mm256_load_si256(T1 + q1a[r]));
+-                        const __m256 wd = _mm256_set1_ps(ggml_q2_0_load_f16(b0->d[r]));
+-                        const __m256 flo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(a)));
+-                        const __m256 fhi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(a, 1)));
+-                        accf[r][0] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_lo), flo, accf[r][0]);
+-                        accf[r][1] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_hi), fhi, accf[r][1]);
++                ggml_m5_build_table_m16_tail3(
++                    ggml_m5_load_m16_elem(acts, l, 125),
++                    ggml_m5_load_m16_elem(acts, l, 126),
++                    ggml_m5_load_m16_elem(acts, l, 127),
++                    T_m16[25]);
++
++                for (int xi = 0; xi < xcnt; xi++) {
++                    const block_q2_0_m5x128 * blk = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + xi) * group_stride_bytes) + l;
++                    if (l + 1 < nb128) {
++                        _mm_prefetch((const char *) (blk + 1), _MM_HINT_T0);
+                     }
+-                    if (xcnt == 2) {
+-                        const uint8_t * q0b = b1->qs[24];
+-                        const uint8_t * q1b = b1->qs[25];
+-                        for (int r = 0; r < 128; r++) {
+-                            __m256i a = _mm256_load_si256(acc16 + 128 + r);
+-                            a = _mm256_add_epi16(a, _mm256_load_si256(T0 + q0b[r]));
+-                            a = _mm256_add_epi16(a, _mm256_load_si256(T1 + q1b[r]));
+-                            const __m256 wd = _mm256_set1_ps(ggml_q2_0_load_f16(b1->d[r]));
+-                            const __m256 flo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(a)));
+-                            const __m256 fhi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(a, 1)));
+-                            accf[128 + r][0] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_lo), flo, accf[128 + r][0]);
+-                            accf[128 + r][1] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_hi), fhi, accf[128 + r][1]);
++                    const int rbase = xi * 128;
++
++                    for (int r = 0; r < 128; r += 8) {
++                        __m256i a0 = _mm256_setzero_si256();
++                        __m256i a1 = _mm256_setzero_si256();
++                        __m256i a2 = _mm256_setzero_si256();
++                        __m256i a3 = _mm256_setzero_si256();
++                        __m256i a4 = _mm256_setzero_si256();
++                        __m256i a5 = _mm256_setzero_si256();
++                        __m256i a6 = _mm256_setzero_si256();
++                        __m256i a7 = _mm256_setzero_si256();
++
++                        for (int g = 0; g < 26; g++) {
++                            const __m256i * Tg = T_m16[g];
++                            uint64_t w8;
++                            memcpy(&w8, blk->qs[g] + r, 8);
++                            a0 = _mm256_add_epi16(a0, _mm256_load_si256(Tg + ((w8 >>  0) & 0xFFu)));
++                            a1 = _mm256_add_epi16(a1, _mm256_load_si256(Tg + ((w8 >>  8) & 0xFFu)));
++                            a2 = _mm256_add_epi16(a2, _mm256_load_si256(Tg + ((w8 >> 16) & 0xFFu)));
++                            a3 = _mm256_add_epi16(a3, _mm256_load_si256(Tg + ((w8 >> 24) & 0xFFu)));
++                            a4 = _mm256_add_epi16(a4, _mm256_load_si256(Tg + ((w8 >> 32) & 0xFFu)));
++                            a5 = _mm256_add_epi16(a5, _mm256_load_si256(Tg + ((w8 >> 40) & 0xFFu)));
++                            a6 = _mm256_add_epi16(a6, _mm256_load_si256(Tg + ((w8 >> 48) & 0xFFu)));
++                            a7 = _mm256_add_epi16(a7, _mm256_load_si256(Tg + ((w8 >> 56)        )));
++                        }
++
++                        const __m256i av[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
++                        float wds[8];
++#if defined(__F16C__)
++                        _mm256_storeu_ps(wds, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk->d + r))));
++#else
++                        for (int k = 0; k < 8; k++) wds[k] = ggml_q2_0_load_f16(blk->d[r + k]);
++#endif
++                        for (int k = 0; k < 8; k++) {
++                            const __m256 wd  = _mm256_set1_ps(wds[k]);
++                            const __m256 flo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(av[k])));
++                            const __m256 fhi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(av[k], 1)));
++                            accf[rbase + r + k][0] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_lo), flo, accf[rbase + r + k][0]);
++                            accf[rbase + r + k][1] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da_hi), fhi, accf[rbase + r + k][1]);
+                         }
+                     }
+                 }
+             }
+-            // Store output [16 tokens x rcnt rows]
++
+             for (int r = 0; r < rcnt; r++) {
+                 float out16[16];
+                 _mm256_storeu_ps(out16 + 0, accf[r][0]);
+@@ -3662,113 +3660,75 @@ void ggml_gemm_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * G
+                 }
+             }
+         }
+-    }
+ 
+-    // Fast M=2..15 tail path (handles speculative verify K=2..8, K=9..15 with M=8 xmm tables = 3.89 KB!)
+-    alignas(16) __m128i S0[243];
+-    alignas(16) __m128i S1[243];
+-    alignas(16) __m128i acc8[256];
+-    alignas(32) __m256  accf8[256];
+-
+-    for (; y < nr; y += 8) {
+-        const int n_valid = (nr - y < 8) ? (nr - y) : 8;
+-        if (n_valid == 1) {
+-            ggml_gemv_q2_0_m5(n, s + (size_t) y * bs, bs, vx, vy_base + (size_t) y * nb128, 1, nc);
+-            break;
+-        }
+-        const block_m5_act * acts[8];
+-        for (int m = 0; m < n_valid; m++) {
+-            acts[m] = vy_base + (size_t) (y + m) * nb128;
+-        }
+-        for (int x0 = 0; x0 < nxg; x0 += 2) {
+-            const int xcnt = (x0 + 2 <= nxg) ? 2 : 1;
+-            const int rcnt = xcnt * 128;
+-            memset(accf8, 0, (size_t) rcnt * sizeof(__m256));
++        // Fast M=2..15 tail path (speculative verify K=2..8, K=9..15): T_m8[26][243] = 97 KB in L2!
++        for (; y < nr; y += 8) {
++            const int n_valid = (nr - y < 8) ? (nr - y) : 8;
++            const block_m5_act * acts[8];
++            for (int m = 0; m < n_valid; m++) {
++                acts[m] = vy_base + (size_t) (y + m) * nb128;
++            }
++            for (int r = 0; r < rcnt; r++) accf[r][0] = _mm256_setzero_ps();
+ 
+             for (int l = 0; l < nb128; l++) {
+                 float d_arr[8] = {0,0,0,0,0,0,0,0};
+                 for (int m = 0; m < n_valid; m++) d_arr[m] = acts[m][l].d;
+                 const __m256 da = _mm256_loadu_ps(d_arr);
+ 
+-                memset(acc8, 0, (size_t) rcnt * sizeof(__m128i));
+-
+-                const block_q2_0_m5x128 * b0 = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + 0) * group_stride_bytes) + l;
+-                const block_q2_0_m5x128 * b1 = (xcnt == 2) ? ((const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + 1) * group_stride_bytes) + l) : nullptr;
+-
+-                for (int g = 0; g < 24; g += 2) {
+-                    const int e0 = 5 * g;
++                for (int g = 0; g < 25; g++) {
++                    const int e = 5 * g;
+                     ggml_m5_build_table_m8(
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e0 + 0),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e0 + 1),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e0 + 2),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e0 + 3),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e0 + 4),
+-                        S0);
+-                    const int e1 = 5 * (g + 1);
+-                    ggml_m5_build_table_m8(
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e1 + 0),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e1 + 1),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e1 + 2),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e1 + 3),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, e1 + 4),
+-                        S1);
+-                    const uint8_t * q0a = b0->qs[g + 0];
+-                    const uint8_t * q1a = b0->qs[g + 1];
+-                    for (int r = 0; r < 128; r++) {
+-                        __m128i a = _mm_load_si128(acc8 + r);
+-                        a = _mm_add_epi16(a, _mm_load_si128(S0 + q0a[r]));
+-                        a = _mm_add_epi16(a, _mm_load_si128(S1 + q1a[r]));
+-                        _mm_store_si128(acc8 + r, a);
+-                    }
+-                    if (xcnt == 2) {
+-                        const uint8_t * q0b = b1->qs[g + 0];
+-                        const uint8_t * q1b = b1->qs[g + 1];
+-                        for (int r = 0; r < 128; r++) {
+-                            __m128i a = _mm_load_si128(acc8 + 128 + r);
+-                            a = _mm_add_epi16(a, _mm_load_si128(S0 + q0b[r]));
+-                            a = _mm_add_epi16(a, _mm_load_si128(S1 + q1b[r]));
+-                            _mm_store_si128(acc8 + 128 + r, a);
+-                        }
+-                    }
++                        ggml_m5_load_m8_elem(acts, n_valid, l, e + 0),
++                        ggml_m5_load_m8_elem(acts, n_valid, l, e + 1),
++                        ggml_m5_load_m8_elem(acts, n_valid, l, e + 2),
++                        ggml_m5_load_m8_elem(acts, n_valid, l, e + 3),
++                        ggml_m5_load_m8_elem(acts, n_valid, l, e + 4),
++                        T_m8[g]);
+                 }
+-                {
+-                    ggml_m5_build_table_m8(
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 120),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 121),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 122),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 123),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 124),
+-                        S0);
+-                    ggml_m5_build_table_m8_tail3(
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 125),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 126),
+-                        ggml_m5_load_m8_elem(acts, n_valid, l, 127),
+-                        S1);
+-                    const uint8_t * q0a = b0->qs[24];
+-                    const uint8_t * q1a = b0->qs[25];
+-                    for (int r = 0; r < 128; r++) {
+-                        __m128i a = _mm_load_si128(acc8 + r);
+-                        a = _mm_add_epi16(a, _mm_load_si128(S0 + q0a[r]));
+-                        a = _mm_add_epi16(a, _mm_load_si128(S1 + q1a[r]));
+-                        const __m256 wd = _mm256_set1_ps(ggml_q2_0_load_f16(b0->d[r]));
+-                        accf8[r] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da), _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(a)), accf8[r]);
+-                    }
+-                    if (xcnt == 2) {
+-                        const uint8_t * q0b = b1->qs[24];
+-                        const uint8_t * q1b = b1->qs[25];
+-                        for (int r = 0; r < 128; r++) {
+-                            __m128i a = _mm_load_si128(acc8 + 128 + r);
+-                            a = _mm_add_epi16(a, _mm_load_si128(S0 + q0b[r]));
+-                            a = _mm_add_epi16(a, _mm_load_si128(S1 + q1b[r]));
+-                            const __m256 wd = _mm256_set1_ps(ggml_q2_0_load_f16(b1->d[r]));
+-                            accf8[128 + r] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da), _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(a)), accf8[128 + r]);
++                ggml_m5_build_table_m8_tail3(
++                    ggml_m5_load_m8_elem(acts, n_valid, l, 125),
++                    ggml_m5_load_m8_elem(acts, n_valid, l, 126),
++                    ggml_m5_load_m8_elem(acts, n_valid, l, 127),
++                    T_m8[25]);
++
++                for (int xi = 0; xi < xcnt; xi++) {
++                    const block_q2_0_m5x128 * blk = (const block_q2_0_m5x128 *) (vx_bytes + (size_t) (x0 + xi) * group_stride_bytes) + l;
++                    const int rbase = xi * 128;
++                    for (int r = 0; r < 128; r += 8) {
++                        __m128i a0 = _mm_setzero_si128(), a1 = _mm_setzero_si128();
++                        __m128i a2 = _mm_setzero_si128(), a3 = _mm_setzero_si128();
++                        __m128i a4 = _mm_setzero_si128(), a5 = _mm_setzero_si128();
++                        __m128i a6 = _mm_setzero_si128(), a7 = _mm_setzero_si128();
++                        for (int g = 0; g < 26; g++) {
++                            const __m128i * Tg = T_m8[g];
++                            uint64_t w8;
++                            memcpy(&w8, blk->qs[g] + r, 8);
++                            a0 = _mm_add_epi16(a0, _mm_load_si128(Tg + ((w8 >>  0) & 0xFFu)));
++                            a1 = _mm_add_epi16(a1, _mm_load_si128(Tg + ((w8 >>  8) & 0xFFu)));
++                            a2 = _mm_add_epi16(a2, _mm_load_si128(Tg + ((w8 >> 16) & 0xFFu)));
++                            a3 = _mm_add_epi16(a3, _mm_load_si128(Tg + ((w8 >> 24) & 0xFFu)));
++                            a4 = _mm_add_epi16(a4, _mm_load_si128(Tg + ((w8 >> 32) & 0xFFu)));
++                            a5 = _mm_add_epi16(a5, _mm_load_si128(Tg + ((w8 >> 40) & 0xFFu)));
++                            a6 = _mm_add_epi16(a6, _mm_load_si128(Tg + ((w8 >> 48) & 0xFFu)));
++                            a7 = _mm_add_epi16(a7, _mm_load_si128(Tg + ((w8 >> 56)        )));
++                        }
++                        const __m128i av[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
++                        float wds[8];
++#if defined(__F16C__)
++                        _mm256_storeu_ps(wds, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk->d + r))));
++#else
++                        for (int k = 0; k < 8; k++) wds[k] = ggml_q2_0_load_f16(blk->d[r + k]);
++#endif
++                        for (int k = 0; k < 8; k++) {
++                            const __m256 wd = _mm256_set1_ps(wds[k]);
++                            accf[rbase + r + k][0] = ggml_q2_0_mla_avx2(_mm256_mul_ps(wd, da), _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(av[k])), accf[rbase + r + k][0]);
+                         }
+                     }
+                 }
+             }
+             for (int r = 0; r < rcnt; r++) {
+                 float out8[8];
+-                _mm256_storeu_ps(out8, accf8[r]);
++                _mm256_storeu_ps(out8, accf[r][0]);
+                 for (int m = 0; m < n_valid; m++) {
+                     s[(size_t) (y + m) * bs + x0 * 128 + r] = out8[m];
+                 }
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 66871fe..4c4b2c0 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5894,8 +5894,15 @@ class tensor_traits_q2_0_m5 : public tensor_traits_base {
+     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+         if (op->op == GGML_OP_MUL_MAT) {
+             const int64_t ne10  = op->src[1]->ne[0];
+-            const int64_t nrows = ggml_nelements(op->src[1]) / ne10;
+-            size = (size_t) nrows * (size_t) (ne10 / 128) * sizeof(block_m5_act) + 64u;
++            const int64_t ne11  = op->src[1]->ne[1];
++            const int64_t ne12  = op->src[1]->ne[2];
++            const int64_t nb128 = ne10 / 128;
++            if (ne11 == 1) {
++                size = (size_t) ne12 * (size_t) nb128 * sizeof(block_m5_gemv_tbl) + 64u;
++            } else {
++                const int64_t nrows = ggml_nelements(op->src[1]) / ne10;
++                size = (size_t) nrows * (size_t) nb128 * sizeof(block_m5_act) + 64u;
++            }
+             return true;
+         }
+         return false;
+@@ -5917,17 +5924,33 @@ class tensor_traits_q2_0_m5 : public tensor_traits_base {
+         GGML_ASSERT(ne12 % ne02 == 0);
+ 
+         const int64_t nb128 = ne10 / 128;
+-        const size_t  nbw1  = (size_t) nb128 * sizeof(block_m5_act);
+-        const size_t  nbw2  = nbw1 * (size_t) ne11;
+         uintptr_t     wraw  = (uintptr_t) params->wdata;
+-        char *        wdata = (char *) ((wraw + 15u) & ~(uintptr_t) 15u);
++        char *        wdata = (char *) ((wraw + 31u) & ~(uintptr_t) 31u);
++        size_t        nbw2  = 0;
+ 
+-        for (int64_t i12 = 0; i12 < ne12; i12++) {
+-            const char * data_ptr = (const char *) src1->data + i12 * nb12;
+-            char *       w_ptr    = wdata + i12 * nbw2;
+-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+-                ggml_m5_quantize_act((const float *) (data_ptr + i11 * nb11),
+-                                     (block_m5_act *) (w_ptr + i11 * nbw1), (int) ne10);
++        if (ne11 == 1) {
++            // Parallel-build shared M=1 Mailman tables across all threads (1.7 MB max total, 12.2 KB/block in L1d!)
++            nbw2 = (size_t) nb128 * sizeof(block_m5_gemv_tbl);
++            const int64_t l_per = (nb128 + nth - 1) / nth;
++            const int64_t l0    = ith * l_per;
++            const int64_t l1    = MIN(l0 + l_per, nb128);
++            if (l0 < l1) {
++                for (int64_t i12 = 0; i12 < ne12; i12++) {
++                    const float * x_ptr = (const float *) ((const char *) src1->data + i12 * nb12);
++                    block_m5_gemv_tbl * t_ptr = (block_m5_gemv_tbl *) (wdata + i12 * nbw2);
++                    ggml_m5_build_gemv_tables(x_ptr, t_ptr, (int) l0, (int) l1);
++                }
++            }
++        } else {
++            const size_t nbw1 = (size_t) nb128 * sizeof(block_m5_act);
++            nbw2 = nbw1 * (size_t) ne11;
++            for (int64_t i12 = 0; i12 < ne12; i12++) {
++                const char * data_ptr = (const char *) src1->data + i12 * nb12;
++                char *       w_ptr    = wdata + i12 * nbw2;
++                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
++                    ggml_m5_quantize_act((const float *) (data_ptr + i11 * nb11),
++                                         (block_m5_act *) (w_ptr + i11 * nbw1), (int) ne10);
++                }
+             }
+         }
+ 
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index 4ccf506..22a8a06 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -194,6 +194,14 @@ struct alignas(16) block_m5_act {
+ };
+ static_assert(sizeof(block_m5_act) == 144, "wrong block_m5_act size/padding");
+ 
++// Prebuilt shared M=1 Mailman table per g128 block: 26 * 256 * 2 B = 13312 B + 32 B header = 13344 B (12.2 KB active in L1d)
++struct alignas(32) block_m5_gemv_tbl {
++    float   d;
++    float   _pad[7];
++    int16_t T[26][256];
++};
++static_assert(sizeof(block_m5_gemv_tbl) == 13344, "wrong block_m5_gemv_tbl size/padding");
++
+ #if defined(__cplusplus)
+ extern "C" {
+ #endif
+@@ -216,6 +224,7 @@ void ggml_tl1_build_lut(const float * GGML_RESTRICT x, block_tl1_act * GGML_REST
+ void ggml_gemv_q2_0_tl1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q2_0_tl1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_m5_quantize_act(const float * GGML_RESTRICT x, block_m5_act * GGML_RESTRICT out, int n);
++void ggml_m5_build_gemv_tables(const float * GGML_RESTRICT x, block_m5_gemv_tbl * GGML_RESTRICT out, int l_start, int l_end);
+ void ggml_gemv_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemm_q2_0_m5(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+-- 
+2.56.0
+
