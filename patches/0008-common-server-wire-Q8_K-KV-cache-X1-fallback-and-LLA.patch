@@ -1,4 +1,4 @@
-From d8d2c22f5bd79091b6cbfc2001c04f554c6dcfe7 Mon Sep 17 00:00:00 2001
+From dc4f05c69e8d9ed4221c5201dda17831feb3fb87 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:00:53 -0500
 Subject: [PATCH] common,server: wire Q8_K KV cache, X1 fallback, and

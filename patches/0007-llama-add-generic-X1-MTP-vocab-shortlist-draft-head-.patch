@@ -1,4 +1,4 @@
-From de5e18a81cc0bc0639453afe374008d171c15bd9 Mon Sep 17 00:00:00 2001
+From 54e725c5f4802c661c765acb24638fd1697266b2 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:10:32 -0500
 Subject: [PATCH] llama: add generic X1 MTP vocab shortlist draft head for
@@ -9,11 +9,11 @@ Subject: [PATCH] llama: add generic X1 MTP vocab shortlist draft head for
  src/llama-context.cpp   |   7 +
  src/llama-context.h     |   5 +
  src/llama-graph.h       |   4 +
- src/llama-model.cpp     | 436 +++++++++++++++++++++++++++++++++++++---
+ src/llama-model.cpp     | 447 +++++++++++++++++++++++++++++++++++++---
  src/llama-model.h       |  18 +-
  src/models/qwen35.cpp   |  42 +++-
  src/models/qwen4exp.cpp |  27 ++-
- 8 files changed, 512 insertions(+), 32 deletions(-)
+ 8 files changed, 523 insertions(+), 32 deletions(-)
 
 diff --git a/include/llama.h b/include/llama.h
 index 893602b..8c7d3bd 100644
@@ -99,7 +99,7 @@ index 4406399..92f83b5 100644
              gtype == other.gtype &&
              cvec  == other.cvec  &&
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index fc63dce..f2732b4 100644
+index fc63dce..38fe6c8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -27,11 +27,13 @@
@@ -125,7 +125,7 @@ index fc63dce..f2732b4 100644
          return true;
      }
  
-@@ -2188,9 +2192,357 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2188,9 +2192,368 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -162,9 +162,20 @@ index fc63dce..f2732b4 100644
 +        layers[il_mtp].nextn.hnorm == nullptr) {
 +        return;
 +    }
++    if (arch == LLM_ARCH_QWEN4EXP &&
++        (layers[il_mtp].nextn.hc_head_norm == nullptr ||
++         layers[il_mtp].nextn.hc_head_down == nullptr ||
++         layers[il_mtp].nextn.hc_head_up   == nullptr)) {
++        return;
++    }
 +
 +    ggml_tensor * head_w = output;
 +    if (!head_w || !head_w->buffer || ggml_n_dims(head_w) != 2) {
++        return;
++    }
++    // Decline X1 if the output head has a non-scalar (e.g. per-channel) weight scale,
++    // which cannot be reused directly on a row-shortlisted N < n_voc head weight.
++    if (auto it = w_scales.scale.find(head_w); it != w_scales.scale.end() && !ggml_is_scalar(it->second)) {
 +        return;
 +    }
 +
@@ -483,7 +494,7 @@ index fc63dce..f2732b4 100644
  // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
  void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
      uint32_t hadamard_version = 0;
-@@ -2365,7 +2717,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2365,7 +2728,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
  
  // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
  // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
@@ -492,7 +503,7 @@ index fc63dce..f2732b4 100644
      if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
          return;
      }
-@@ -2442,26 +2794,36 @@ void llama_model_base::load_tensors_hadamard() {
+@@ -2442,26 +2805,36 @@ void llama_model_base::load_tensors_hadamard() {
                  snprintf(rotation_name, sizeof(rotation_name), "prism.hadamard.%u", block_size);
                  ggml_set_name(rotation, rotation_name);
  
@@ -547,7 +558,7 @@ index fc63dce..f2732b4 100644
  
                  std::vector<ggml_backend_buffer_ptr> buffers;
                  buffers.emplace_back(std::move(buffer));
-@@ -2496,17 +2858,27 @@ void llama_model_base::load_tensors_hadamard() {
+@@ -2496,17 +2869,27 @@ void llama_model_base::load_tensors_hadamard() {
                      snprintf(sign_name, sizeof(sign_name), "prism.hadamard.signs.%u", width);
                      ggml_set_name(signs, sign_name);
  
@@ -584,7 +595,7 @@ index fc63dce..f2732b4 100644
  
                      std::vector<ggml_backend_buffer_ptr> buffers;
                      buffers.emplace_back(std::move(buffer));
-@@ -4389,3 +4761,11 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4389,3 +4772,11 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }

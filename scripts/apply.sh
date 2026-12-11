@@ -41,6 +41,11 @@ if ! diff=$(GIT_ATTR_NOSYSTEM=1 git -c core.attributesFile=/dev/null -c diff.alg
     exit 1
 fi
 receipt=$(printf '%s\n' "$diff" | sha256sum | cut -d' ' -f1)
+if [ -f "$root/CMakePresets.json" ]; then
+    cp "$root/CMakePresets.json" "$PWD/CMakeUserPresets.json"
+    mkdir -p "$PWD/.git/info"
+    grep -qxF "CMakeUserPresets.json" "$PWD/.git/info/exclude" 2>/dev/null || echo "CMakeUserPresets.json" >> "$PWD/.git/info/exclude"
+fi
 echo "pin $pin"
 echo "head tree $tree"
 echo "receipt $receipt"

@@ -7,7 +7,7 @@ Public API matching TRITSPEED-KERNEL-SPECS.md Section A:
                     *, group_size=128, packing=Packing.TWO_BIT, rotation=Rotation.NONE,
                     unrotate=False, out_dtype=torch.float32)
     - decode_expert_block(block, *, out_dtype=torch.float32, unrotate=False, device=None)
-    - pack_tp2_0_blocks / unpack_tp2_0_blocks / dequant_tp2_0_blocks (GGUF TS_GGML_TYPE_TP2_0 = 44)
+    - pack_tp2_0_blocks / unpack_tp2_0_blocks / dequant_tp2_0_blocks (GGUF TS_GGML_TYPE_TS_TP2_0 = 202)
     - parse_expert_block_header / build_expert_block
 """
 from __future__ import annotations
@@ -57,8 +57,8 @@ _DTYPE_TO_C: dict[torch.dtype, int] = {
 }
 
 # Exact layout of ts_expert_block_header_t in kernels/include/tritspeed_common.h (228 bytes)
-_EXPERT_HDR_STRUCT = struct.Struct("<10I6BH3f9I9I9I9I6I")
-assert _EXPERT_HDR_STRUCT.size == 228, f"Unexpected header struct size: {_EXPERT_HDR_STRUCT.size}"
+_EXPERT_HDR_STRUCT = struct.Struct("<10I5BBH3fI9I9I9I9IQI9I")
+assert _EXPERT_HDR_STRUCT.size == 256, f"Unexpected header struct size: {_EXPERT_HDR_STRUCT.size}"
 _EXPERT_HDR_CRC_OFFSET = 36  # offsetof(ts_expert_block_header_t, checksum_crc32c)
 
 _LIB_CPU: ctypes.CDLL | None = None
@@ -691,7 +691,7 @@ def decode_planes(
 
 
 # ---------------------------------------------------------------------------
-# GGUF TS_GGML_TYPE_TP2_0 = 44 block pack / unpack / dequant
+# GGUF TS_GGML_TYPE_TS_TP2_0 = 202 block pack / unpack / dequant
 # ---------------------------------------------------------------------------
 def pack_tp2_0_blocks(
     p1_packed: torch.Tensor,
@@ -771,7 +771,7 @@ def dequant_tp2_0_blocks(
     rotation: Rotation | str | int = Rotation.NONE,
     unrotate: bool = False,
 ) -> torch.Tensor:
-    """Dequantize TS_GGML_TYPE_TP2_0 (GGUF type 44) blocks directly into [rows, cols]."""
+    """Dequantize TS_GGML_TYPE_TS_TP2_0 (GGUF type 202) blocks directly into [rows, cols]."""
     if out_dtype not in _DTYPE_TO_C:
         raise ValueError(f"Unsupported out_dtype: {out_dtype}")
     eff_rot = parse_rotation(rotation) if unrotate else Rotation.NONE
@@ -840,7 +840,8 @@ def parse_expert_block_header(block: Any) -> dict[str, Any]:
         g0,
         g1,
         g2,
-    ) = vals[:20]
+        align_bytes,
+    ) = vals[:21]
 
     def _mat3x3(offset: int) -> list[list[int]]:
         flat = vals[offset : offset + 9]
@@ -864,10 +865,13 @@ def parse_expert_block_header(block: Any) -> dict[str, Any]:
         "folded_gain_applied": bool(flags & 1),
         "reserved0": reserved0,
         "folded_gain": [g0, g1, g2],
-        "packed_offset": _mat3x3(20),
-        "packed_bytes": _mat3x3(29),
-        "scale_offset": _mat3x3(38),
-        "scale_bytes": _mat3x3(47),
+        "align_bytes": align_bytes,
+        "packed_offset": _mat3x3(21),
+        "packed_bytes": _mat3x3(30),
+        "scale_offset": _mat3x3(39),
+        "scale_bytes": _mat3x3(48),
+        "shadow_file_offset": vals[57],
+        "shadow_block_bytes": vals[58],
     }
 
 
@@ -890,12 +894,12 @@ def build_expert_block(
     folded_gain: tuple[float, float, float] = (1.0, 1.0, 1.0),
     folded_gain_applied: bool = False,
 ) -> bytearray:
-    """Construct a spec-compliant, 4 KiB-aligned, CRC32C-verified SSD expert block."""
+    """Construct a spec-compliant, page-aligned (TS_SSD_ALIGN), CRC32C-verified SSD expert block."""
     pack_mode = Packing(int(packing))
     rot_mode = parse_rotation(rotation)
     projs = [gate_planes, up_planes, down_planes]
 
-    # Sub-tensors start at offset 256 (64-byte aligned, past 228-byte header)
+    # Sub-tensors start at offset 256 (64-byte aligned, directly past 256-byte v2 header)
     cursor = _align_up(_EXPERT_HDR_STRUCT.size, 64)
     chunks: list[tuple[int, bytes]] = []
     packed_offset = [[0] * MAX_PLANES for _ in range(3)]
@@ -951,11 +955,14 @@ def build_expert_block(
         float(folded_gain[0]),
         float(folded_gain[1]),
         float(folded_gain[2]),
+        int(SSD_ALIGN),  # align_bytes
     ]
     for mat in (packed_offset, packed_bytes, scale_offset, scale_bytes):
         for row in mat:
             hdr_fields.extend(row)
-    hdr_fields.extend([0] * 6)
+    hdr_fields.append(0)       # shadow_file_offset
+    hdr_fields.append(0)       # shadow_block_bytes
+    hdr_fields.extend([0] * 9) # reserved1[9]
 
     _EXPERT_HDR_STRUCT.pack_into(buf, 0, *hdr_fields)
     for off, raw in chunks:
@@ -973,7 +980,7 @@ def decode_expert_block(
     unrotate: bool = False,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    """Decode a contiguous 4 KiB-aligned SSD expert block into dense gate/up/down tiles.
+    """Decode a contiguous page-aligned SSD expert block into dense gate/up/down tiles.
 
     Accepts raw bytes/bytearray/memoryview/ndarray/uint8 Tensor or an ExpertBlock object
     exposing `.buffer` / `.raw_bytes`.

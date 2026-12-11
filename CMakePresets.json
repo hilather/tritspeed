@@ -7,7 +7,7 @@
   },
   "configurePresets": [
     {
-      "name": "base",
+      "name": "tritspeed-base",
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-${presetName}",
@@ -19,8 +19,9 @@
     {
       "name": "x86-avx2",
       "displayName": "x86_64 AVX2+FMA+F16C (CPU-only)",
-      "inherits": "base",
+      "inherits": "tritspeed-base",
       "cacheVariables": {
+        "GGML_NATIVE": "OFF",
         "GGML_CUDA": "OFF",
         "GGML_METAL": "OFF",
         "GGML_VULKAN": "OFF",
@@ -32,9 +33,10 @@
     {
       "name": "gb10-arm-cuda",
       "displayName": "NVIDIA GB10 Blackwell (aarch64 + CUDA sm_121a, explicit march fixing GCC 13.3 -march=native)",
-      "inherits": "base",
+      "inherits": "tritspeed-base",
       "cacheVariables": {
         "GGML_NATIVE": "OFF",
+        "GGML_CPU_ARM_ARCH": "armv8.2-a+dotprod+i8mm+fp16+sve2+bf16+crc",
         "GGML_CUDA": "ON",
         "GGML_CUDA_GRAPHS": "ON",
         "GGML_CUDA_FA_ALL_QUANTS": "ON",
@@ -46,7 +48,7 @@
     {
       "name": "nvidia-cuda",
       "displayName": "NVIDIA CUDA (Ampere sm_80 through Blackwell sm_120a)",
-      "inherits": "base",
+      "inherits": "tritspeed-base",
       "cacheVariables": {
         "GGML_CUDA": "ON",
         "GGML_CUDA_GRAPHS": "ON",
@@ -57,7 +59,7 @@
     {
       "name": "apple-metal",
       "displayName": "Apple Silicon macOS (Metal + Accelerate)",
-      "inherits": "base",
+      "inherits": "tritspeed-base",
       "cacheVariables": {
         "GGML_METAL": "ON",
         "GGML_METAL_EMBED_LIBRARY": "ON",
@@ -66,9 +68,9 @@
       }
     },
     {
-      "name": "vulkan",
+      "name": "tritspeed-vulkan",
       "displayName": "Vulkan (AMD Strix Halo / Radeon / Intel Arc / Cross-Vendor GPU)",
-      "inherits": "base",
+      "inherits": "tritspeed-base",
       "cacheVariables": {
         "GGML_VULKAN": "ON",
         "GGML_CUDA": "OFF",
@@ -94,8 +96,8 @@
       "configurePreset": "apple-metal"
     },
     {
-      "name": "vulkan",
-      "configurePreset": "vulkan"
+      "name": "tritspeed-vulkan",
+      "configurePreset": "tritspeed-vulkan"
     }
   ]
 }

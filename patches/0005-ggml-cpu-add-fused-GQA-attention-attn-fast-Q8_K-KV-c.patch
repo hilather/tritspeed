@@ -1,4 +1,4 @@
-From b145cea96a184e7c91dd5952336c424d4adf00e6 Mon Sep 17 00:00:00 2001
+From c3a3a8949044cedbf7ae94452c359f3490383561 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 17:57:26 -0500
 Subject: [PATCH] ggml-cpu: add fused GQA attention (attn-fast), Q8_K KV cache,
@@ -9,11 +9,11 @@ Subject: [PATCH] ggml-cpu: add fused GQA attention (attn-fast), Q8_K KV cache,
  ggml/src/ggml-cpu/attn-fast.inc      | 838 +++++++++++++++++++++++++++
  ggml/src/ggml-cpu/ggml-cpu.c         | 138 ++++-
  ggml/src/ggml-cpu/ggml-cpu.cpp       |  17 +
- ggml/src/ggml-cpu/ops.cpp            | 268 ++++++++-
+ ggml/src/ggml-cpu/ops.cpp            | 312 ++++++++--
  ggml/src/ggml-cuda/ggml-cuda.cu      |   1 -
  ggml/src/ggml-quants.c               |   1 +
  ggml/src/ggml.c                      |   9 +
- 8 files changed, 1245 insertions(+), 28 deletions(-)
+ 8 files changed, 1277 insertions(+), 40 deletions(-)
  create mode 100644 ggml/src/ggml-cpu/attn-fast.inc
 
 diff --git a/ggml/src/ggml-cpu/arch/wasm/quants.c b/ggml/src/ggml-cpu/arch/wasm/quants.c
@@ -1081,7 +1081,7 @@ index c251c6b..f079b5f 100644
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94..5c3b1a8 100644
+index d960e94..eba3bbd 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -5531,6 +5531,26 @@ static void ggml_compute_forward_get_rows_f32(
@@ -1135,7 +1135,7 @@ index d960e94..5c3b1a8 100644
      switch (ggml_prec_get_acc(dst)) {
          case GGML_PREC_UNDEFINED:
          case GGML_PREC_F32:
-@@ -10078,6 +10104,155 @@ void ggml_compute_forward_flash_attn_back(
+@@ -10078,6 +10104,171 @@ void ggml_compute_forward_flash_attn_back(
  
  // ggml_compute_forward_ssm_conv
  
@@ -1162,8 +1162,10 @@ index d960e94..5c3b1a8 100644
 +}
 +
 +struct k6_chain { int n; const ggml_tensor * norm, * glu, * mulw, * muls, * fwht; int64_t D, hn; };
-+#if defined(GGML_F32_STEP)
++#if defined(GGML_SIMD) && defined(GGML_F32_STEP)
 +static bool k6_step_ok(int64_t hn) { return hn % GGML_F32_STEP == 0; }
++#elif defined(__ARM_NEON)
++static bool k6_step_ok(int64_t hn) { return hn % 4 == 0; }
 +#else
 +static bool k6_step_ok(int64_t hn) { (void) hn; return false; }
 +#endif
@@ -1223,9 +1225,10 @@ index d960e94..5c3b1a8 100644
 +    }
 +    return true;
 +}
-+#if defined(GGML_SIMD)
++#if (defined(GGML_SIMD) && defined(GGML_F32_STEP)) || defined(__ARM_NEON)
 +static void k6_fwht_row(const float * src, float * dst, int64_t n, float scale) {
 +    for (int64_t j = 0; j < n; j++) dst[j] = src[j] * scale;
++#if defined(GGML_SIMD) && defined(GGML_F32_STEP)
 +    const int step = GGML_F32_EPR;
 +    for (int64_t len = 1; len < step && len < n; len <<= 1)
 +        for (int64_t i = 0; i < n; i += 2 * len)
@@ -1238,6 +1241,19 @@ index d960e94..5c3b1a8 100644
 +                GGML_F32_VEC_STORE(dst + i + j, GGML_F32_VEC_ADD(u, v));
 +                GGML_F32_VEC_STORE(dst + i + len + j, GGML_F32_VEC_FMA(u, v, v_minus_one));
 +            }
++#else // __ARM_NEON fallback (e.g. aarch64 +sve2 where GGML_F32_STEP is absent)
++    const int step = 4;
++    for (int64_t len = 1; len < step && len < n; len <<= 1)
++        for (int64_t i = 0; i < n; i += 2 * len)
++            for (int64_t j = 0; j < len; j++) { const float u = dst[i + j], v = dst[i + len + j]; dst[i + j] = u + v; dst[i + len + j] = u - v; }
++    for (int64_t len = step; len < n; len <<= 1)
++        for (int64_t i = 0; i < n; i += 2 * len)
++            for (int64_t j = 0; j < len; j += step) {
++                float32x4_t u = vld1q_f32(dst + i + j), v = vld1q_f32(dst + i + len + j);
++                vst1q_f32(dst + i + j, vaddq_f32(u, v));
++                vst1q_f32(dst + i + len + j, vsubq_f32(u, v));
++            }
++#endif
 +}
 +static void k6_chain_compute(const k6_chain * ch, const ggml_compute_params * params) {
 +    const int64_t D = ch->D, hn = ch->hn, nblk = D / hn;
@@ -1275,7 +1291,7 @@ index d960e94..5c3b1a8 100644
 +    if (!mode || params->use_ref) return -1;
 +    const ggml_tensor * n = cg->nodes[i];
 +    if ((mode & 128) && ggml_nelements(n) == 0 && !(n->flags & GGML_TENSOR_FLAG_OUTPUT)) return 0;
-+#if defined(GGML_SIMD)
++#if (defined(GGML_SIMD) && defined(GGML_F32_STEP)) || defined(__ARM_NEON)
 +    if ((mode & 112) && (n->op == GGML_OP_RMS_NORM || n->op == GGML_OP_GLU || n->op == GGML_OP_MUL)) {
 +        k6_chain ch;
 +        if (k6_chain_match(cg, i, mode, &ch)) {
@@ -1291,7 +1307,49 @@ index d960e94..5c3b1a8 100644
  static void ggml_compute_forward_ssm_conv_f32(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -11447,37 +11622,35 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11406,25 +11597,29 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
+                 const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+ 
++                // Row-fused pending-token replay (keeps each 512 B row hot in L1d instead of 3x 64 KB sweeps)
+                 if (kda) {
+                     for (int64_t i = 0; i < S_v; ++i) {
+                         delta[i] = expf(g_d[i]);
+                     }
+                     for (int64_t j = 0; j < S_v; ++j) {
+-                        ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
++                        float * row = &s_out[j * S_v];
++                        ggml_vec_mul_f32(S_v, row, row, delta);
++                        float sum = 0.0f;
++                        ggml_vec_dot_f32(S_v, &sum, 0, row, 0, k_d, 0, 1);
++                        const float dj = (v_d[j] - sum) * beta_val;
++                        ggml_vec_mad_f32(S_v, row, k_d, dj);
+                     }
+                 } else {
+-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+-                }
+-
+-                for (int64_t j = 0; j < S_v; ++j) {
+-                    float sum = 0.0f;
+-                    ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+-                    delta[j] = (v_d[j] - sum) * beta_val;
+-                }
+-
+-                for (int64_t j = 0; j < S_v; ++j) {
+-                    ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
++                    const float eg = expf(g_d[0]);
++                    for (int64_t j = 0; j < S_v; ++j) {
++                        float * row = &s_out[j * S_v];
++                        ggml_vec_scale_f32(S_v, row, eg);
++                        float sum = 0.0f;
++                        ggml_vec_dot_f32(S_v, &sum, 0, row, 0, k_d, 0, 1);
++                        const float dj = (v_d[j] - sum) * beta_val;
++                        ggml_vec_mad_f32(S_v, row, k_d, dj);
++                    }
+                 }
+             }
+ 
+@@ -11447,37 +11642,35 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
              // state is stored transposed: s_out[j*S_v + i] = S[i][j]
              // so row j of s_out = column j of S (contiguous access)
@@ -1351,7 +1409,7 @@ index d960e94..5c3b1a8 100644
              }
  
              attn_data += S_v * H; // advance to next token
-@@ -12799,3 +12972,50 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12799,3 +12992,50 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }

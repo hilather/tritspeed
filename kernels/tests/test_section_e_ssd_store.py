@@ -136,9 +136,9 @@ def test_vector_c_store_and_o_direct() -> int:
             )
         writer.finalize(sort_by_popularity=True)
 
-        # Verify 4 KiB-aligned file size on disk
+        # Verify SSD_ALIGN-aligned file size on disk
         file_size = tmp_path.stat().st_size
-        assert file_size % SSD_ALIGN == 0, f"File size {file_size} not 4 KiB-aligned"
+        assert file_size % SSD_ALIGN == 0, f"File size {file_size} not {SSD_ALIGN}-byte aligned"
 
         with ExpertStoreReader(
             tmp_path,
@@ -671,7 +671,7 @@ def test_tmpfs_o_direct_fallback_and_native_pool() -> None:
 
     print(
         f"[PASS] test_tmpfs_o_direct_fallback_and_native_pool: "
-        f"buffered mode, tmpfs O_DIRECT/fallback, and 4 KiB alignment enforcement verified"
+        f"buffered mode, tmpfs O_DIRECT/fallback, and {SSD_ALIGN}-byte alignment enforcement verified"
     )
 
 

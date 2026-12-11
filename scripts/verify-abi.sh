@@ -77,14 +77,17 @@ TS_STATIC_ASSERT(offsetof(ts_expert_block_header_t, packed_offset)      == 64,  
 TS_STATIC_ASSERT(offsetof(ts_expert_block_header_t, shadow_file_offset) == 208, "block_header.shadow_file_offset offset");
 TS_STATIC_ASSERT(offsetof(ts_expert_block_header_t, shadow_block_bytes) == 216, "block_header.shadow_block_bytes offset");
 
-/* ---- TSV5 v2 header size & offset checks ---- */
-TS_STATIC_ASSERT(sizeof(ts_tsv5_v2_header_t) == 128, "ts_tsv5_v2_header_t size");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, layer1_offset)     == 64,  "tsv5_v2.layer1_offset offset");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, checkpoint_offset) == 88,  "tsv5_v2.checkpoint_offset offset");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, total_file_bytes)  == 96,  "tsv5_v2.total_file_bytes offset");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, crc32c)            == 116, "tsv5_v2.crc32c offset");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, checkpoint_stride) == 120, "tsv5_v2.checkpoint_stride offset");
-TS_STATIC_ASSERT(offsetof(ts_tsv5_v2_header_t, l2_row_id_bits)    == 124, "tsv5_v2.l2_row_id_bits offset");
+/* ---- TSV5PLE2 v2 header size & offset checks (exact match to PR 6 write_tsv5_v2) ---- */
+TS_STATIC_ASSERT(sizeof(ts_tsv5_ple2_header_t) == 128, "ts_tsv5_ple2_header_t size");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, n_rows)        == 16,  "tsv5_ple2.n_rows offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_plan)      == 48,  "tsv5_ple2.off_plan offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_q)         == 64,  "tsv5_ple2.off_q offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_ckpt)      == 80,  "tsv5_ple2.off_ckpt offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_pay)       == 88,  "tsv5_ple2.off_pay offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_l2_ids)    == 104, "tsv5_ple2.off_l2_ids offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, off_l2_pay)    == 112, "tsv5_ple2.off_l2_pay offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, header_crc32c) == 120, "tsv5_ple2.header_crc32c offset");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, body_crc32c)   == 124, "tsv5_ple2.body_crc32c offset");
 
 /* Exact software model of Arm NEON vqdmulhq_s16(int16_t a, int16_t b) */
 static inline int16_t neon_vqdmulh_s16(int16_t a, int16_t b) {
@@ -188,9 +191,9 @@ int main(void) {
     printf("  block sizes: TQ1_0=%zu TS_LM9=%zu TS_LM16=%zu TP2_0=%zu PTQ1_0=%zu PTQ2_0=%zu\n",
            sizeof(ts_block_tq1_0_t), sizeof(ts_block_ts_lm9_t), sizeof(ts_block_ts_lm16_t),
            sizeof(ts_block_tp2_0_t), sizeof(ts_block_ptq1_0_t), sizeof(ts_block_ptq2_0_t));
-    printf("  store/header sizes: tses_store=%zu tses_idx=%zu tses_blk=%zu tsv5_v2=%zu\n",
+    printf("  store/header sizes: tses_store=%zu tses_idx=%zu tses_blk=%zu tsv5_ple2=%zu\n",
            sizeof(ts_ssd_store_header_t), sizeof(ts_ssd_index_entry_t),
-           sizeof(ts_expert_block_header_t), sizeof(ts_tsv5_v2_header_t));
+           sizeof(ts_expert_block_header_t), sizeof(ts_tsv5_ple2_header_t));
     printf("  TS_LM9 base-9 reciprocal:     %d / 59049 errors\n", lm9_err);
     printf("  TQ1_0 qs (27,9) warp-LUT:     %d / 243 errors\n", tq1_243_err);
     printf("  TQ1_0 qh 4-trit reciprocal:   %d / 81 errors\n", tq1_81_err);

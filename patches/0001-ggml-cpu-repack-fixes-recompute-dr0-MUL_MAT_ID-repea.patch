@@ -1,4 +1,4 @@
-From 65fdc2b65092906a3e9249e7765b4ca4acaa6c7a Mon Sep 17 00:00:00 2001
+From 4600850f618562a4b23373d31da57ef70436bbed Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:09:34 -0500
 Subject: [PATCH] ggml-cpu: repack fixes (recompute dr0, MUL_MAT_ID

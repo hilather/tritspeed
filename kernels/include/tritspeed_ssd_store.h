@@ -35,7 +35,7 @@ typedef struct ts_ssd_reader ts_ssd_reader_t;
  * - use_o_direct: 1 to request O_DIRECT (falls back cleanly to buffered I/O
  *   if the filesystem rejects O_DIRECT with EINVAL/EOPNOTSUPP).
  * - num_io_threads: worker threads for concurrent batch pread (<=1 runs inline).
- * - pool_slots: number of pre-allocated 4 KiB-aligned buffers in internal pool.
+ * - pool_slots: number of pre-allocated page-aligned (hdr.align_bytes) buffers in internal pool.
  * - slot_bytes: capacity per pool slot (0 = auto-size to max_block_bytes).
  *
  * Strictly verifies store header magic/version/CRC32C and index CRC32C.
@@ -80,8 +80,9 @@ size_t ts_ssd_reader_max_block_bytes(const ts_ssd_reader_t* r);
  * Direct-I/O expert reads
  * -------------------------------------------------------------------------- */
 
-/* Read one contiguous 4 KiB-aligned expert block with a single pread.
- * - aligned_buf MUST be 4 KiB-aligned and have capacity >= entry.block_bytes.
+/* Read one contiguous aligned (hdr.align_bytes) expert block with a single pread.
+ * - aligned_buf MUST be aligned to hdr.align_bytes (default TS_SSD_ALIGN = 16 KiB)
+ *   and have capacity >= entry.block_bytes.
  * - Verifies block magic, version, (layer_id, expert_id), sizes, and (when
  *   verify_crc != 0) CRC32C against both block header and index entry.
  * Returns TS_SSD_OK (0) on success, or negative ts_ssd_status_t on failure.
@@ -109,7 +110,7 @@ int ts_ssd_reader_read_batch(
     int              verify_crc);
 
 /* --------------------------------------------------------------------------
- * 4 KiB-aligned buffer allocation & optional pool borrow/return
+ * Page-aligned (TS_SSD_ALIGN) buffer allocation & optional pool borrow/return
  * -------------------------------------------------------------------------- */
 
 void* ts_ssd_alloc_aligned(size_t size);

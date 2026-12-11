@@ -344,20 +344,21 @@ typedef struct {
 } ts_expert_block_header_t;                    /* EXACTLY 256 bytes */
 
 /* --------------------------------------------------------------------------
- * TSV5 v2 Header Constants & ABI (Variable-Rate Table v5.4 Ternary PLE)
+ * TSV5 v2 (`TSV5PLE2`) Header Constants & ABI (Table v5.4 Ternary PLE)
  *
- * Extends TSV5 v1 (docs/spec/table-v5-binary-format.md) to support > 4 GiB
- * 160M-row Qwen4 ternary PLE tables (`qwen4_ngram_v5.py`):
- *   - 64-row uint64_t byte-offset checkpoint table for O(1) direct-NVMe lookup
- *     across > 4 GiB Layer 1 payloads (`TSV5_V2_CHECKPOINT_STRIDE = 64`).
- *   - 128x128 FP32 Gram eigenbasis matrix flag (`TSV5_V2_FLAG_EIGEN128`).
+ * Canonical 100%-CRC-protected 128-byte header matching PR 6 `write_tsv5_v2()`
+ * (`<8sIIQIIIIIIQIIQQQQQQQII`) byte-for-byte for > 4 GiB 160M-row Qwen4 PLE:
+ *   - 64-row uint64_t byte-offset checkpoint table (`off_ckpt`, `checkpoint_stride`)
+ *   - 128x128 FP32 Gram eigenbasis (`off_q`, `TSV5_PLE2_FLAG_HAS_EIGEN128`)
  *   - N_TIERS <= 255 (`TSV5_UNUSED_TIER = 255`), 3 bands [32, 32, 64],
- *     6-bit log scales, and 28-bit/uint32 sparse L2 row IDs (2^28 > 160M).
+ *     6-bit log scales, and 28-bit/uint32 sparse L2 row IDs (`off_l2_ids`).
+ *   - Dual CRC32C: `header_crc32c` over [0..120) and `body_crc32c` over [128..EOF).
+ * Keep `"TSV50001"` for v1 `word_table.py`.
  * -------------------------------------------------------------------------- */
 #define TSV5_MAGIC_V1               "TSV50001"
-#define TSV5_MAGIC_V2               "TSV50002"
+#define TSV5_PLE2_MAGIC             "TSV5PLE2"
 #define TSV5_VERSION_V1             1u
-#define TSV5_VERSION_V2             2u
+#define TSV5_PLE2_VERSION           2u
 #define TSV5_HEADER_BYTES           128u
 #define TSV5_MAX_TIERS              255u
 #define TSV5_UNUSED_TIER            255u
@@ -374,52 +375,45 @@ typedef struct {
 #define TSV5_PLE_MAX_ROW_ID         ((1u << TSV5_PLE_ROW_ID_BITS) - 1u)
 #define TSV5_PLE_EIGEN_DIM          128u   /* 128x128 FP32 eigenbasis = 65,536 bytes */
 
-/* TSV5 v1/v2 flags bitmask */
+/* TSV5 v1 flags bitmask (word_table.py) */
 #define TSV5_FLAG_TIER_SCALE_LUT    (1u << 0)
 #define TSV5_FLAG_TIER_BAND_GAINS   (1u << 1)
 #define TSV5_FLAG_GLOBAL_MEAN       (1u << 2)
 #define TSV5_FLAG_CUSTOM_ROT_SIGNS  (1u << 3)
-#define TSV5_V2_FLAG_EIGEN128       (1u << 4) /* 128x128 FP32 eigenbasis matrix in Section 1 */
-#define TSV5_V2_FLAG_CHECKPOINT64   (1u << 5) /* uint64_t 64-row Layer 1 offset checkpoints */
+
+/* TSV5PLE2 v2 flags bitmask (exact match to PR 6 write_tsv5_v2()) */
+#define TSV5_PLE2_FLAG_HAS_L2           (1u << 0) /* Sparse L2 residual layer present */
+#define TSV5_PLE2_FLAG_HAS_EIGEN128     (1u << 1) /* 128x128 FP32 eigenbasis matrix at off_q */
+#define TSV5_PLE2_FLAG_RECIPROCAL_TRITS (1u << 2) /* Reciprocal base-3 trit packing */
+#define TSV5_PLE2_FLAG_BW16_LATTICE     (1u << 3) /* BW_16-family pure balanced-ternary lattice */
 
 #define TSV5_LUT_DTYPE_FP32         0u
 #define TSV5_LUT_DTYPE_FP16         1u
 
 typedef struct {
-    char     magic[8];          /* offset   0: "TSV50002" */
-    uint32_t version;           /* offset   8: TSV5_VERSION_V2 (2) */
-    uint32_t header_bytes;      /* offset  12: TSV5_HEADER_BYTES (128) */
-    uint32_t vocab_size;        /* offset  16: total rows (e.g. 160,003,584 for Qwen4 PLE) */
-    uint32_t hidden_dim;        /* offset  20: D (e.g. 128 for Qwen4 PLE, 896 for 0.5B) */
-    uint16_t n_bands;           /* offset  24: e.g. 3 ([32, 32, 64]) */
-    uint16_t n_tiers;           /* offset  26: <= TSV5_MAX_TIERS (255) */
-    uint32_t eos_token_id;      /* offset  28: TSV5_NO_EOS if disabled */
-    uint8_t  has_eos_row;       /* offset  32 */
-    uint8_t  has_eos_bias;      /* offset  33 */
-    uint8_t  has_dag;           /* offset  34 */
-    uint8_t  has_residual_layer;/* offset  35 */
-    uint8_t  packing;           /* offset  36: ts_packing_t */
-    uint8_t  rotation;          /* offset  37: ts_rotation_t (e.g. TS_ROT_PLE_EIGEN128) */
-    uint8_t  scale_lut_dtype;   /* offset  38: TSV5_LUT_DTYPE_{FP32,FP16} */
-    uint8_t  flags;             /* offset  39: TSV5_FLAG_* | TSV5_V2_FLAG_* */
-    uint16_t scale_lut_entries; /* offset  40: e.g. 64 for 6-bit log scales */
-    uint16_t max_planes;        /* offset  42 */
-    float    scale_log_base;    /* offset  44 */
-    float    scale_min;         /* offset  48 */
-    float    scale_step;        /* offset  52 */
-    uint64_t meta_offset;       /* offset  56: 8-byte aligned offset to Section 1 (tier/band/eigenbasis) */
-    uint64_t layer1_offset;     /* offset  64: 8-byte aligned offset to Section 2 (>4 GiB Layer 1 payload) */
-    uint64_t dag_offset;        /* offset  72: 0 if absent */
-    uint64_t residual_offset;   /* offset  80: Section 4 sparse L2 (uint32 / 28-bit row IDs) */
-    uint64_t checkpoint_offset; /* offset  88: uint64_t[ceil(vocab_size / checkpoint_stride)] Layer 1 offsets */
-    uint64_t total_file_bytes;  /* offset  96: exact file size (>4 GiB supported via uint64_t) */
-    uint32_t n_dag_edges;       /* offset 104 */
-    uint32_t n_residual_rows;   /* offset 108 */
-    uint32_t payload_crc32c;    /* offset 112 */
-    uint32_t crc32c;            /* offset 116: CRC32C of header bytes [0..116) */
-    uint32_t checkpoint_stride; /* offset 120: rows per uint64_t checkpoint (default 64) */
-    uint32_t l2_row_id_bits;    /* offset 124: sparse L2 row ID width (default 28; stored in uint32_t) */
-} ts_tsv5_v2_header_t;          /* EXACTLY 128 bytes */
+    char     magic[8];          /* offset   0..7:   "TSV5PLE2" */
+    uint32_t version;           /* offset   8..11:  TSV5_PLE2_VERSION (2) */
+    uint32_t flags;             /* offset  12..15:  TSV5_PLE2_FLAG_* */
+    uint64_t n_rows;            /* offset  16..23:  total rows (e.g. 160,003,584) */
+    uint32_t hdim;              /* offset  24..27:  embedding width (e.g. 128) */
+    uint32_t n_tiers;           /* offset  28..31:  <= TSV5_MAX_TIERS (255) */
+    uint32_t n_bands;           /* offset  32..35:  e.g. 3 ([32, 32, 64]) */
+    uint32_t checkpoint_stride; /* offset  36..39:  rows per uint64_t checkpoint (e.g. 64) */
+    uint32_t scale_bits;        /* offset  40..43:  log-scale bit width (e.g. 6) */
+    uint32_t l2_n_rows;         /* offset  44..47:  number of sparse L2 residual rows */
+    uint64_t off_plan;          /* offset  48..55:  file offset to JSON/binary rate plan */
+    uint32_t len_plan;          /* offset  56..59:  byte length of rate plan */
+    uint32_t reserved;          /* offset  60..63:  must be 0 in v2 */
+    uint64_t off_q;             /* offset  64..71:  file offset to 128x128 FP32 eigenbasis Q (0 if absent) */
+    uint64_t off_tm;            /* offset  72..79:  file offset to uint8[n_rows] tier map */
+    uint64_t off_ckpt;          /* offset  80..87:  file offset to uint64[] checkpoint offsets */
+    uint64_t off_pay;           /* offset  88..95:  file offset to Layer 1 packed ternary payload */
+    uint64_t len_pay;           /* offset  96..103: byte length of Layer 1 payload (>4 GiB safe) */
+    uint64_t off_l2_ids;        /* offset 104..111: file offset to uint32[l2_n_rows] sparse L2 row IDs */
+    uint64_t off_l2_pay;        /* offset 112..119: file offset to sparse L2 payload */
+    uint32_t header_crc32c;     /* offset 120..123: CRC32C of header bytes [0..120) */
+    uint32_t body_crc32c;       /* offset 124..127: CRC32C of body bytes [128..EOF) */
+} ts_tsv5_ple2_header_t;        /* EXACTLY 128 bytes */
 
 /* Compile-time ABI size assertions (C11 / C++11+) */
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
@@ -439,7 +433,9 @@ TS_STATIC_ASSERT(sizeof(ts_block_ptq2_0_t)         == TS_BLOCK_PTQ2_0_BYTES,  "t
 TS_STATIC_ASSERT(sizeof(ts_ssd_store_header_t)     == 128,                    "ts_ssd_store_header_t must be 128 bytes");
 TS_STATIC_ASSERT(sizeof(ts_ssd_index_entry_t)      == 64,                     "ts_ssd_index_entry_t must be 64 bytes");
 TS_STATIC_ASSERT(sizeof(ts_expert_block_header_t)  == 256,                    "ts_expert_block_header_t must be 256 bytes");
-TS_STATIC_ASSERT(sizeof(ts_tsv5_v2_header_t)       == TSV5_HEADER_BYTES,      "ts_tsv5_v2_header_t must be 128 bytes");
+TS_STATIC_ASSERT(sizeof(ts_tsv5_ple2_header_t)     == TSV5_HEADER_BYTES,      "ts_tsv5_ple2_header_t must be 128 bytes");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, header_crc32c) == 120,       "ts_tsv5_ple2_header_t.header_crc32c must be at 120");
+TS_STATIC_ASSERT(offsetof(ts_tsv5_ple2_header_t, body_crc32c)   == 124,       "ts_tsv5_ple2_header_t.body_crc32c must be at 124");
 
 /* --------------------------------------------------------------------------
  * Canonical Mixed-Radix Reciprocal Pack/Unpack Inline Helpers

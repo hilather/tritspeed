@@ -92,7 +92,7 @@ def test_vector_a_parity(vecs: dict[str, torch.Tensor]) -> dict[str, float]:
         assert err <= tol, f"Vector A batch {b} matmul err {err} > {tol}"
         max_y_err = max(max_y_err, err)
 
-    # 3. GGUF TS_GGML_TYPE_TP2_0 = 44 pack / unpack / dequant parity
+    # 3. GGUF TS_GGML_TYPE_TS_TP2_0 = 202 pack / unpack / dequant parity
     tp2_blocks = dec.pack_tp2_0_blocks(p1, s1, p2, s2)
     assert tp2_blocks.shape == (256 * 4, BLOCK_TP2_0_BYTES)
     up1, us1, up2, us2 = dec.unpack_tp2_0_blocks(tp2_blocks, 256, 512)
@@ -275,7 +275,7 @@ def test_ssd_expert_block_decode(vecs: dict[str, torch.Tensor]) -> dict[str, flo
         folded_gain=(1.0, 1.0, 1.0),
         folded_gain_applied=True,
     )
-    assert len(blk) % SSD_ALIGN == 0, f"Expert block not 4 KiB aligned: {len(blk)}"
+    assert len(blk) % SSD_ALIGN == 0, f"Expert block not {SSD_ALIGN}-byte aligned: {len(blk)}"
 
     # Test all accepted input wrapper forms
     res_cpp = dec.decode_expert_block(blk, out_dtype=torch.float32, unrotate=True)
@@ -516,7 +516,7 @@ def main() -> None:
     print(
         f"[PASS] Vector A: W max |Δ| = {res_a['vecA_W_max_diff']:.3e}, "
         f"y(b1/b8) max |Δ| = {res_a['vecA_y_max_diff']:.3e}, "
-        f"TP2_0(44) W max |Δ| = {res_a['vecA_tp2_0_max_diff']:.3e}"
+        f"TP2_0(202) W max |Δ| = {res_a['vecA_tp2_0_max_diff']:.3e}"
     )
 
     res_b = test_vector_b_parity(vecs)

@@ -124,7 +124,7 @@ struct ts_ssd_reader {
     std::unordered_map<uint64_t, size_t> index_map;
     size_t max_block_bytes{0};
 
-    // Pre-allocated fixed 4 KiB-aligned buffer pool
+    // Pre-allocated fixed aligned buffer pool
     size_t pool_slot_bytes{0};
     std::vector<void*> pool_all;
     std::vector<void*> pool_free;
@@ -153,7 +153,8 @@ int read_expert_impl(
     if (!r || !aligned_buf) {
         return TS_SSD_ERR_INVALID_ARG;
     }
-    if ((reinterpret_cast<uintptr_t>(aligned_buf) & (TS_SSD_ALIGN - 1u)) != 0u) {
+    const size_t align = static_cast<size_t>(r->header.align_bytes);
+    if ((reinterpret_cast<uintptr_t>(aligned_buf) & (align - 1u)) != 0u) {
         return TS_SSD_ERR_ALIGNMENT;
     }
 
@@ -345,25 +346,25 @@ ts_ssd_reader_t* ts_ssd_reader_open(
     }
 
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(TS_SSD_ALIGN)) {
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(TS_SSD_ALIGN_V1)) {
         ::close(fd);
         return nullptr;
     }
     const uint64_t file_size = static_cast<uint64_t>(st.st_size);
 
-    void* hdr_page = ts_ssd_alloc_aligned(TS_SSD_ALIGN);
+    void* hdr_page = ts_ssd_alloc_aligned(TS_SSD_ALIGN_V1);
     if (!hdr_page) {
         ::close(fd);
         return nullptr;
     }
 
-    if (pread_all(fd, hdr_page, TS_SSD_ALIGN, 0) != 0) {
+    if (pread_all(fd, hdr_page, TS_SSD_ALIGN_V1, 0) != 0) {
         // Some virtual/overlay filesystems accept O_DIRECT on open() but reject it on pread()
         if (direct && errno == EINVAL) {
             ::close(fd);
             fd = ::open(path, O_RDONLY);
             direct = 0;
-            if (fd < 0 || pread_all(fd, hdr_page, TS_SSD_ALIGN, 0) != 0) {
+            if (fd < 0 || pread_all(fd, hdr_page, TS_SSD_ALIGN_V1, 0) != 0) {
                 ts_ssd_free_aligned(hdr_page);
                 if (fd >= 0) ::close(fd);
                 return nullptr;
@@ -379,12 +380,16 @@ ts_ssd_reader_t* ts_ssd_reader_open(
     std::memcpy(&hdr, hdr_page, sizeof(hdr));
     ts_ssd_free_aligned(hdr_page);
 
+    const uint64_t align = static_cast<uint64_t>(hdr.align_bytes);
     if (hdr.magic != TS_SSD_STORE_MAGIC ||
         hdr.version != TS_SSD_FORMAT_VER ||
-        hdr.header_bytes != TS_SSD_ALIGN ||
-        (hdr.index_offset % TS_SSD_ALIGN) != 0 ||
-        (hdr.data_offset % TS_SSD_ALIGN) != 0 ||
-        hdr.index_offset < TS_SSD_ALIGN ||
+        align < TS_SSD_ALIGN_V1 ||
+        (align & (align - 1u)) != 0u ||
+        hdr.header_bytes != align ||
+        file_size < align ||
+        (hdr.index_offset % align) != 0 ||
+        (hdr.data_offset % align) != 0 ||
+        hdr.index_offset < align ||
         hdr.index_bytes != static_cast<uint64_t>(hdr.total_experts) * sizeof(ts_ssd_index_entry_t) ||
         hdr.index_offset + hdr.index_bytes > hdr.data_offset ||
         hdr.data_offset > file_size) {
@@ -411,13 +416,14 @@ ts_ssd_reader_t* ts_ssd_reader_open(
 
     // Read & verify index table
     if (hdr.total_experts > 0) {
-        const uint64_t index_read_bytes = align_up_u64(hdr.index_bytes, TS_SSD_ALIGN);
+        const uint64_t index_read_bytes = align_up_u64(hdr.index_bytes, align);
         if (hdr.index_offset + index_read_bytes > file_size) {
             ts_ssd_reader_close(r);
             return nullptr;
         }
-        void* idx_buf = ts_ssd_alloc_aligned(static_cast<size_t>(index_read_bytes));
-        if (!idx_buf) {
+        void* idx_buf = nullptr;
+        const size_t idx_alloc_align = std::max<size_t>(static_cast<size_t>(align), TS_SSD_ALIGN);
+        if (::posix_memalign(&idx_buf, idx_alloc_align, static_cast<size_t>(index_read_bytes)) != 0 || !idx_buf) {
             ts_ssd_reader_close(r);
             return nullptr;
         }
@@ -440,9 +446,9 @@ ts_ssd_reader_t* ts_ssd_reader_open(
         r->index_map.reserve(static_cast<size_t>(hdr.total_experts) * 2u);
         for (size_t i = 0; i < r->entries.size(); ++i) {
             const auto& e = r->entries[i];
-            if ((e.file_offset % TS_SSD_ALIGN) != 0 ||
-                (e.block_bytes % TS_SSD_ALIGN) != 0 ||
-                e.block_bytes < TS_SSD_ALIGN ||
+            if ((e.file_offset % align) != 0 ||
+                (e.block_bytes % align) != 0 ||
+                e.block_bytes < align ||
                 e.payload_bytes < sizeof(ts_expert_block_header_t) ||
                 e.payload_bytes > e.block_bytes ||
                 e.file_offset < hdr.data_offset ||
@@ -468,19 +474,20 @@ ts_ssd_reader_t* ts_ssd_reader_open(
         }
     }
 
-    // Pre-allocate fixed 4 KiB-aligned buffer pool
+    // Pre-allocate fixed aligned buffer pool (honoring hdr.align_bytes)
     if (pool_slots > 0) {
         size_t sbytes = slot_bytes;
         if (sbytes == 0) {
-            sbytes = (r->max_block_bytes > 0) ? r->max_block_bytes : TS_SSD_ALIGN;
+            sbytes = (r->max_block_bytes > 0) ? r->max_block_bytes : static_cast<size_t>(align);
         }
-        sbytes = align_up(sbytes, TS_SSD_ALIGN);
+        sbytes = align_up(sbytes, static_cast<size_t>(align));
         r->pool_slot_bytes = sbytes;
         r->pool_all.reserve(pool_slots);
         r->pool_free.reserve(pool_slots);
+        const size_t pool_align = std::max<size_t>(static_cast<size_t>(align), TS_SSD_ALIGN);
         for (size_t i = 0; i < pool_slots; ++i) {
-            void* p = ts_ssd_alloc_aligned(sbytes);
-            if (!p) {
+            void* p = nullptr;
+            if (::posix_memalign(&p, pool_align, sbytes) != 0 || !p) {
                 ts_ssd_reader_close(r);
                 return nullptr;
             }
@@ -675,7 +682,7 @@ const char* ts_ssd_strerror(int err_code) {
         case TS_SSD_ERR_CRC_MISMATCH:  return "CRC32C checksum mismatch";
         case TS_SSD_ERR_NOT_FOUND:     return "Expert not found";
         case TS_SSD_ERR_BUF_TOO_SMALL: return "Destination buffer too small";
-        case TS_SSD_ERR_ALIGNMENT:     return "Buffer is not 4 KiB-aligned";
+        case TS_SSD_ERR_ALIGNMENT:     return "Buffer does not meet store alignment requirement";
         case TS_SSD_ERR_CORRUPT:       return "Corrupt block header or metadata";
         case TS_SSD_ERR_OOM:           return "Out of memory";
         case TS_SSD_ERR_POOL_EMPTY:    return "Buffer pool exhausted";
