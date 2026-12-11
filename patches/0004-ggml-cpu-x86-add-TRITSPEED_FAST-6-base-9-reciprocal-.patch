@@ -1,0 +1,1047 @@
+From 19bf341cc95381caa708afe70e6722596821d721 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:56:02 -0500
+Subject: [PATCH] ggml-cpu: x86 add TRITSPEED_FAST=6 base-9 reciprocal-multiply
+ AVX2 kernel (q2_0_ptq1a)
+
+---
+ ggml/src/ggml-cpu/amx/amx.cpp           |   8 +-
+ ggml/src/ggml-cpu/arch/x86/q2_0_ptq1a.h | 528 ++++++++++++++++++++++++
+ ggml/src/ggml-cpu/arch/x86/repack.cpp   |  75 ++++
+ ggml/src/ggml-cpu/kleidiai/kleidiai.cpp |   8 +-
+ ggml/src/ggml-cpu/repack.cpp            | 317 +++++++++++++-
+ ggml/src/ggml-cpu/repack.h              |  10 +
+ 6 files changed, 943 insertions(+), 3 deletions(-)
+ create mode 100644 ggml/src/ggml-cpu/arch/x86/q2_0_ptq1a.h
+
+diff --git a/ggml/src/ggml-cpu/amx/amx.cpp b/ggml/src/ggml-cpu/amx/amx.cpp
+index 554a206..7c2f5b1 100644
+--- a/ggml/src/ggml-cpu/amx/amx.cpp
++++ b/ggml/src/ggml-cpu/amx/amx.cpp
+@@ -195,7 +195,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+         if (op->op == GGML_OP_MUL_MAT && op->src[0]->buffer &&
+             op->src[0]->buffer->buft == ggml_backend_amx_buffer_type()) {
+-            return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++            if (op->src[0]->extra != nullptr) {
++                return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++            }
++            // Dummy no_alloc weight (memory fitting): resolve the sizing trait without touching data
++            if (op->src[0]->data == nullptr && ggml_backend_buffer_get_size(op->src[0]->buffer) == 0) {
++                return ggml::cpu::amx::get_tensor_traits(op->src[0]->buffer, op->src[0]);
++            }
+         }
+ 
+         return nullptr;
+diff --git a/ggml/src/ggml-cpu/arch/x86/q2_0_ptq1a.h b/ggml/src/ggml-cpu/arch/x86/q2_0_ptq1a.h
+new file mode 100644
+index 0000000..fa995ef
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/x86/q2_0_ptq1a.h
+@@ -0,0 +1,528 @@
++// q2_0_ptq1a.h: 1.60 bpw (10 trits per uint16_t, base-9 reciprocal-multiply) AVX2 kernel for Q2_0 ternary weights.
++//
++// Adapted for ggml Q2_0 (QK2_0 = 64, shared per-128 fp16 scales on pure-ternary models) from
++// opensetlabs/openset-llm (kernels/ptq1-avx2.inc & ptq1-common.h).
++// Copyright (c) 2026 Open Set Labs
++// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++// documentation files (the "Software"), to deal in the Software without restriction, including without limitation
++// the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
++// and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++// The above copyright notice and this permission notice shall be included in all copies or substantial portions
++// of the Software.
++#pragma once
++
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++
++#include <immintrin.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++#define Q2PTQ1A_ROWS     8
++#define Q2PTQ1A_KC_CHUNK 40   // k per 64-byte chunk (32 uint16 words = 8 rows x 40 k)
++#define Q2PTQ1A_SB       4    // chunks per superblock (160 k = 5 Q8_0 blocks)
++#define Q2PTQ1A_KPAD     160  // lcm(40, 32)
++#define Q2PTQ1A_TB       8    // tokens per parallel-K quantize pass
++#define Q2PTQ1A_NP       2    // panels interleaved per M = 1 call
++#define Q2PTQ1A_PF       1024 // M = 1 prefetch distance in bytes ahead per stream
++#define Q2PTQ1A_NT       4    // tokens per register tile (M = 2..8 and GEMM)
++#define Q2PTQ1A_KC       8    // superblocks per L1 decoded k-chunk in GEMM (2 * 8 * 1280 B = 20 KB)
++#define Q2PTQ1A_MB       512  // token block size in GEMM
++
++#if defined(__AVXVNNI__)
++#define Q2PTQ1A_VNNI 1
++#define Q2PTQ1A_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
++#elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
++#define Q2PTQ1A_VNNI 1
++#define Q2PTQ1A_DPBUSD(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
++#else
++#define Q2PTQ1A_VNNI 0
++#endif
++
++static inline int64_t q2ptq1a_kpad(int64_t k) {
++    return (k + Q2PTQ1A_KPAD - 1) / Q2PTQ1A_KPAD * Q2PTQ1A_KPAD;
++}
++
++static inline int64_t q2ptq1a_nck(int64_t k) {
++    return q2ptq1a_kpad(k) / Q2PTQ1A_KC_CHUNK;
++}
++
++static inline int64_t q2ptq1a_data_bytes(int64_t k) {
++    return q2ptq1a_nck(k) * 64;
++}
++
++// Panel stride: nck*64 chunk bytes + (ngp + 1) scale groups of 8*fp16 (+1 zeroed sentinel prevents OOB load on last flush),
++// rounded up to 64-byte cache line alignment.
++static inline int64_t q2ptq1a_panel_stride(int64_t k) {
++    const int64_t kpad = q2ptq1a_kpad(k);
++    const int64_t nck  = kpad / Q2PTQ1A_KC_CHUNK;
++    const int64_t ngp  = (kpad + 127) / 128;
++    return (nck * 64 + (ngp + 1) * Q2PTQ1A_ROWS * 2 + 63) / 64 * 64;
++}
++
++static inline size_t q2ptq1a_col_bytes(int64_t k) {
++    const int64_t kpad = q2ptq1a_kpad(k);
++    return (size_t) (kpad + (kpad / 32) * 8 + 64);
++}
++
++// Word index of output byte i after vpackuswb(lo = words 0..15, hi = words 16..31)
++static inline int q2ptq1a_wi(int i) {
++    return i < 8 ? i : i < 16 ? i + 8 : i < 24 ? i - 8 : i;
++}
++
++alignas(32) static const uint8_t q2ptq1a_tab[2][32] = {
++    {   0,   1,   2,   0,   1,   2,   0,   1,   2,   0,   0,   0,   0,   0,   0,   0,
++        0,   1,   2,   0,   1,   2,   0,   1,   2,   0,   0,   0,   0,   0,   0,   0 },
++    {   0,   0,   0,   1,   1,   1,   2,   2,   2,   0,   0,   0,   0,   0,   0,   0,
++        0,   0,   0,   1,   1,   1,   2,   2,   2,   0,   0,   0,   0,   0,   0,   0 }
++};
++
++// Pack 8 rows x kpad trit codes {0,1,2} into nck 64-byte chunks at dst.
++static inline void q2ptq1a_pack_codes(const uint8_t * codes, int64_t kpad, uint8_t * dst) {
++    for (int64_t c = 0; c < kpad / Q2PTQ1A_KC_CHUNK; ++c) {
++        for (int i = 0; i < 32; ++i) {
++            const int r = i / 4;
++            const int j = i % 4;
++            uint32_t q = 0;
++            for (int s = 0; s < 5; ++s) {
++                const uint8_t * row = codes + r * kpad + c * Q2PTQ1A_KC_CHUNK + 8 * s + j;
++                q = q * 9 + row[0] + 3 * row[4];
++            }
++            const uint16_t w = (uint16_t) (((uint64_t) q * 65536 + 59048) / 59049);
++            memcpy(dst + c * 64 + 2 * q2ptq1a_wi(i), &w, 2);
++        }
++    }
++}
++
++// AVX2 Q8_0 activation quantizer matching stock AVX2 quantize_row_q8_0 (ties-to-even), storing neg_asum = -sum(q).
++static inline void q2ptq1a_quantize_block(
++        const float * blk, int8_t * q_dst, float * dy_dst, int32_t * asum_dst) {
++    const __m256  zero     = _mm256_setzero_ps();
++    const __m256  absm     = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
++    const __m256i lanes    = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
++    const __m256i ones_u8  = _mm256_set1_epi8(1);
++    const __m256i ones_i16 = _mm256_set1_epi16(1);
++    __m256 xv[4], am = zero;
++    for (int h = 0; h < 4; ++h) {
++        xv[h] = _mm256_loadu_ps(blk + 8 * h);
++        am    = _mm256_max_ps(am, _mm256_and_ps(xv[h], absm));
++    }
++    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
++    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
++    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
++    const float amax = _mm_cvtss_f32(m4);
++    const float d    = amax / 127.0f;
++    const float id   = d ? 127.0f / amax : 0.0f;
++    const __m256 idv = _mm256_set1_ps(id);
++    __m256i qi[4];
++    for (int h = 0; h < 4; ++h) {
++        const __m256 v = _mm256_mul_ps(xv[h], idv);
++        qi[h] = _mm256_cvtps_epi32(_mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++    }
++    const __m256i p16a = _mm256_packs_epi32(qi[0], qi[1]);
++    const __m256i p16b = _mm256_packs_epi32(qi[2], qi[3]);
++    const __m256i p8   = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), lanes);
++    _mm256_storeu_si256((__m256i *) q_dst, p8);
++    // Sum the packed int8 codes (bounded in [-4096, 4064]): matches stored q[] even for NaN/Inf inputs and cannot overflow int32.
++    const __m256i s16 = _mm256_maddubs_epi16(ones_u8, p8);
++    const __m256i s32 = _mm256_madd_epi16(s16, ones_i16);
++    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s32), _mm256_extracti128_si256(s32, 1));
++    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
++    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
++    const int s = _mm_cvtsi128_si32(s4);
++    *dy_dst   = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d));
++    *asum_dst = -s;
++}
++
++static inline void q2ptq1a_quantize_part(const float * x, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1) {
++    int8_t  * q    = (int8_t  *) out;
++    float   * dy   = (float   *) (out + kpad);
++    int32_t * asum = (int32_t *) (dy + kpad / 32);
++    if (b0 == 0) {
++        memset(q + k, 0, (size_t) (kpad - k));
++        for (int64_t b = k / 32; b < kpad / 32; ++b) {
++            dy[b]   = 0.0f;
++            asum[b] = 0;
++        }
++        asum[kpad / 32] = 0; // sentinel for nas1 on final block flush
++    }
++    for (int64_t b = b0; b < b1; ++b) {
++        q2ptq1a_quantize_block(x + b * 32, q + b * 32, &dy[b], &asum[b]);
++    }
++}
++
++static inline void q2ptq1a_quantize_part_strided(
++        const char * col_ptr, size_t nb0, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1) {
++    int8_t  * q    = (int8_t  *) out;
++    float   * dy   = (float   *) (out + kpad);
++    int32_t * asum = (int32_t *) (dy + kpad / 32);
++    if (b0 == 0) {
++        memset(q + k, 0, (size_t) (kpad - k));
++        for (int64_t b = k / 32; b < kpad / 32; ++b) {
++            dy[b]   = 0.0f;
++            asum[b] = 0;
++        }
++        asum[kpad / 32] = 0; // sentinel for nas1 on final block flush
++    }
++    float blk[32];
++    for (int64_t b = b0; b < b1; ++b) {
++        const int64_t base = b * 32;
++        for (int j = 0; j < 32; ++j) {
++            blk[j] = *(const float *) (col_ptr + (size_t) (base + j) * nb0);
++        }
++        q2ptq1a_quantize_block(blk, q + base, &dy[b], &asum[b]);
++    }
++}
++
++#if Q2PTQ1A_VNNI
++#define Q2PTQ1A_ACC_INIT(nas)       (nas)
++#define Q2PTQ1A_DOT(acc, codes, bq) (acc) = Q2PTQ1A_DPBUSD((acc), (codes), (bq))
++#define Q2PTQ1A_SUM(a0, a1, nas)    _mm256_add_epi32((a0), (a1))
++#define Q2PTQ1A_SUM1(a, nas)        (a)
++#else
++#define Q2PTQ1A_ACC_INIT(nas)       _mm256_setzero_si256()
++#define Q2PTQ1A_DOT(acc, codes, bq) (acc) = _mm256_add_epi16((acc), _mm256_maddubs_epi16((codes), (bq)))
++#define Q2PTQ1A_SUM(a0, a1, nas)    _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16((a0), ones), _mm256_madd_epi16((a1), ones)), (nas))
++#define Q2PTQ1A_SUM1(a, nas)        _mm256_add_epi32(_mm256_madd_epi16((a), ones), (nas))
++#endif
++
++#define Q2PTQ1A_FLUSH(accf, a0, a1, nas, dxv, dyb) \
++    (accf) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(Q2PTQ1A_SUM(a0, a1, nas)), _mm256_mul_ps((dxv), (dyb)), (accf))
++
++#define Q2PTQ1A_STAGE(w0, w1, s, A, B) do {                                                                 \
++        const __m256i h0_ = _mm256_mulhi_epu16((w0), nine), h1_ = _mm256_mulhi_epu16((w1), nine);           \
++        if ((s) < 4) { (w0) = _mm256_mullo_epi16((w0), nine); (w1) = _mm256_mullo_epi16((w1), nine); }      \
++        const __m256i d_ = _mm256_packus_epi16(h0_, h1_);                                                   \
++        (A) = _mm256_shuffle_epi8(t0, d_); (B) = _mm256_shuffle_epi8(t1, d_);                               \
++    } while (0)
++
++#if defined(__GNUC__) || defined(__clang__)
++#define Q2PTQ1A_FORCEINLINE static inline __attribute__((always_inline))
++#elif defined(_MSC_VER)
++#define Q2PTQ1A_FORCEINLINE static __forceinline
++#else
++#define Q2PTQ1A_FORCEINLINE static inline
++#endif
++
++// M = 1: NP interleaved 8-row panels x 1 token.
++Q2PTQ1A_FORCEINLINE void q2ptq1a_panel_np(
++        const uint8_t * panel, int64_t rows, int64_t kpad, int64_t nck, int64_t panel_stride, int64_t data_bytes,
++        const uint8_t * acts, const int NP, const int PF, float * dst, int64_t row0) {
++    const int8_t  * q  = (const int8_t  *) acts;
++    const float   * dy = (const float   *) (acts + kpad);
++    const int32_t * as = (const int32_t *) (dy + kpad / 32);
++    const __m256i nine = _mm256_set1_epi16(9);
++    const __m256i t0   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[0]);
++    const __m256i t1   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[1]);
++#if !Q2PTQ1A_VNNI
++    const __m256i ones = _mm256_set1_epi16(1);
++#endif
++    const uint8_t   * P[Q2PTQ1A_NP];
++    const ggml_half * sc[Q2PTQ1A_NP];
++    __m256  accf[Q2PTQ1A_NP], dxv[Q2PTQ1A_NP];
++    __m256i a0[Q2PTQ1A_NP], a1[Q2PTQ1A_NP];
++    for (int p = 0; p < NP; ++p) {
++        P[p]    = panel + p * panel_stride;
++        sc[p]   = (const ggml_half *) (P[p] + data_bytes);
++        accf[p] = _mm256_setzero_ps();
++        dxv[p]  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) sc[p]));
++        a0[p]   = Q2PTQ1A_ACC_INIT(_mm256_set1_epi32(as[0]));
++        a1[p]   = _mm256_setzero_si256();
++    }
++    for (int64_t sb = 0; sb < nck / Q2PTQ1A_SB; ++sb) {
++        const int64_t c0 = sb * Q2PTQ1A_SB;
++        const int64_t b0 = sb * 5;
++        for (int c = 0; c < Q2PTQ1A_SB; ++c) {
++            for (int p = 0; p < NP; ++p) {
++                const int64_t off  = (c0 + c) * 64;
++                const uint8_t * ch = P[p] + off;
++                if (PF && off + PF < data_bytes) _mm_prefetch((const char *) (ch + PF), _MM_HINT_T0);
++                __m256i w0 = _mm256_loadu_si256((const __m256i *) ch);
++                __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++                for (int s = 0; s < 5; ++s) {
++                    __m256i A, B;
++                    Q2PTQ1A_STAGE(w0, w1, s, A, B);
++                    const int64_t k0 = (c0 + c) * Q2PTQ1A_KC_CHUNK + 8 * s;
++                    Q2PTQ1A_DOT(a0[p], A, _mm256_set1_epi32(*(const int32_t *) (q + k0)));
++                    Q2PTQ1A_DOT(a1[p], B, _mm256_set1_epi32(*(const int32_t *) (q + k0 + 4)));
++                    if ((c * 5 + s) % 4 == 3) {
++                        const int64_t b    = b0 + (c * 5 + s) / 4;
++                        const __m256i nas  = _mm256_set1_epi32(as[b]);
++                        const __m256i nas1 = _mm256_set1_epi32(as[b + 1]);
++                        Q2PTQ1A_FLUSH(accf[p], a0[p], a1[p], nas, dxv[p], _mm256_set1_ps(dy[b]));
++                        if (((b + 1) & 3) == 0) {
++                            dxv[p] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (sc[p] + ((b + 1) >> 2) * Q2PTQ1A_ROWS)));
++                        }
++                        a0[p] = Q2PTQ1A_ACC_INIT(nas1);
++                        a1[p] = _mm256_setzero_si256();
++                        (void) nas; (void) nas1;
++                    }
++                }
++            }
++        }
++    }
++    for (int p = 0; p < NP; ++p) {
++        const int64_t r0 = row0 + p * Q2PTQ1A_ROWS;
++        const int64_t nr = (rows - r0) < Q2PTQ1A_ROWS ? (rows - r0) : Q2PTQ1A_ROWS;
++        if (nr <= 0) continue;
++        if (nr == Q2PTQ1A_ROWS) {
++            _mm256_storeu_ps(dst + r0, accf[p]);
++        } else {
++            float tmp[8];
++            _mm256_storeu_ps(tmp, accf[p]);
++            memcpy(dst + r0, tmp, (size_t) nr * 4);
++        }
++    }
++}
++
++static inline void q2ptq1a_panels(
++        const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, float * dst, int64_t p0, int64_t p1) {
++    const int64_t kpad         = q2ptq1a_kpad(k);
++    const int64_t nck          = kpad / Q2PTQ1A_KC_CHUNK;
++    const int64_t data_bytes   = nck * 64;
++    const int64_t panel_stride = q2ptq1a_panel_stride(k);
++    int64_t p = p0;
++    for (; p + Q2PTQ1A_NP <= p1; p += Q2PTQ1A_NP) {
++        q2ptq1a_panel_np(packed + p * panel_stride, rows, kpad, nck, panel_stride, data_bytes, acts, Q2PTQ1A_NP, Q2PTQ1A_PF, dst, p * Q2PTQ1A_ROWS);
++    }
++    for (; p < p1; ++p) {
++        q2ptq1a_panel_np(packed + p * panel_stride, rows, kpad, nck, panel_stride, data_bytes, acts, 1, Q2PTQ1A_PF, dst, p * Q2PTQ1A_ROWS);
++    }
++}
++
++// M = 2..8: 1 panel x NT <= 4 tokens in registers.
++Q2PTQ1A_FORCEINLINE void q2ptq1a_panel_nt(
++        const uint8_t * panel, int64_t rows, int64_t kpad, int64_t nck, int64_t data_bytes,
++        const uint8_t * acts, size_t cb, const int NT, const int PF, float * dst, int64_t ld, int64_t row0) {
++    const int8_t  * q[Q2PTQ1A_NT];
++    const float   * dy[Q2PTQ1A_NT];
++    const int32_t * as[Q2PTQ1A_NT];
++    for (int t = 0; t < NT; ++t) {
++        const uint8_t * base = acts + (size_t) t * cb;
++        q[t]  = (const int8_t  *) base;
++        dy[t] = (const float   *) (base + kpad);
++        as[t] = (const int32_t *) (dy[t] + kpad / 32);
++    }
++    const __m256i nine = _mm256_set1_epi16(9);
++    const __m256i t0   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[0]);
++    const __m256i t1   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[1]);
++#if !Q2PTQ1A_VNNI
++    const __m256i ones = _mm256_set1_epi16(1);
++#endif
++    const ggml_half * sc = (const ggml_half *) (panel + data_bytes);
++    __m256  accf[Q2PTQ1A_NT];
++    __m256i acc[Q2PTQ1A_NT];
++    __m256  dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) sc));
++    for (int t = 0; t < NT; ++t) {
++        accf[t] = _mm256_setzero_ps();
++        acc[t]  = Q2PTQ1A_ACC_INIT(_mm256_set1_epi32(as[t][0]));
++    }
++    for (int64_t sb = 0; sb < nck / Q2PTQ1A_SB; ++sb) {
++        const int64_t c0 = sb * Q2PTQ1A_SB;
++        const int64_t b0 = sb * 5;
++        for (int c = 0; c < Q2PTQ1A_SB; ++c) {
++            const int64_t off  = (c0 + c) * 64;
++            const uint8_t * ch = panel + off;
++            if (PF && off + PF < data_bytes) _mm_prefetch((const char *) (ch + PF), _MM_HINT_T0);
++            __m256i w0 = _mm256_loadu_si256((const __m256i *) ch);
++            __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++            for (int s = 0; s < 5; ++s) {
++                __m256i A, B;
++                Q2PTQ1A_STAGE(w0, w1, s, A, B);
++                const int64_t k0 = (c0 + c) * Q2PTQ1A_KC_CHUNK + 8 * s;
++                for (int t = 0; t < NT; ++t) {
++                    Q2PTQ1A_DOT(acc[t], A, _mm256_set1_epi32(*(const int32_t *) (q[t] + k0)));
++                    Q2PTQ1A_DOT(acc[t], B, _mm256_set1_epi32(*(const int32_t *) (q[t] + k0 + 4)));
++                }
++                if ((c * 5 + s) % 4 == 3) {
++                    const int64_t b = b0 + (c * 5 + s) / 4;
++                    for (int t = 0; t < NT; ++t) {
++                        const __m256i nas = _mm256_set1_epi32(as[t][b]);
++                        accf[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(Q2PTQ1A_SUM1(acc[t], nas)), _mm256_mul_ps(dxv, _mm256_set1_ps(dy[t][b])), accf[t]);
++                        acc[t]  = Q2PTQ1A_ACC_INIT(_mm256_set1_epi32(as[t][b + 1]));
++                        (void) nas;
++                    }
++                    if (((b + 1) & 3) == 0) {
++                        dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (sc + ((b + 1) >> 2) * Q2PTQ1A_ROWS)));
++                    }
++                }
++            }
++        }
++    }
++    const int64_t nr = (rows - row0) < Q2PTQ1A_ROWS ? (rows - row0) : Q2PTQ1A_ROWS;
++    for (int t = 0; t < NT; ++t) {
++        if (nr == Q2PTQ1A_ROWS) {
++            _mm256_storeu_ps(dst + t * ld + row0, accf[t]);
++        } else {
++            float tmp[8];
++            _mm256_storeu_ps(tmp, accf[t]);
++            memcpy(dst + t * ld + row0, tmp, (size_t) nr * 4);
++        }
++    }
++}
++
++static inline void q2ptq1a_panels_m(
++        const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb,
++        int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++    const int64_t kpad         = q2ptq1a_kpad(k);
++    const int64_t nck          = kpad / Q2PTQ1A_KC_CHUNK;
++    const int64_t data_bytes   = nck * 64;
++    const int64_t panel_stride = q2ptq1a_panel_stride(k);
++    for (int64_t p = p0; p < p1; ++p) {
++        const uint8_t * panel = packed + p * panel_stride;
++        for (int64_t t0 = 0; t0 < m; t0 += Q2PTQ1A_NT) {
++            const uint8_t * a = acts + (size_t) t0 * cb;
++            float         * d = dst + t0 * ld;
++            switch (m - t0 < Q2PTQ1A_NT ? (int) (m - t0) : Q2PTQ1A_NT) {
++                case 1: q2ptq1a_panel_nt(panel, rows, kpad, nck, data_bytes, a, cb, 1, Q2PTQ1A_PF, d, ld, p * Q2PTQ1A_ROWS); break;
++                case 2: q2ptq1a_panel_nt(panel, rows, kpad, nck, data_bytes, a, cb, 2, Q2PTQ1A_PF, d, ld, p * Q2PTQ1A_ROWS); break;
++                case 3: q2ptq1a_panel_nt(panel, rows, kpad, nck, data_bytes, a, cb, 3, Q2PTQ1A_PF, d, ld, p * Q2PTQ1A_ROWS); break;
++                default: q2ptq1a_panel_nt(panel, rows, kpad, nck, data_bytes, a, cb, Q2PTQ1A_NT, Q2PTQ1A_PF, d, ld, p * Q2PTQ1A_ROWS); break;
++            }
++        }
++    }
++}
++
++Q2PTQ1A_FORCEINLINE void q2ptq1a_decode_chunk(const uint8_t * ch, __m256i * out) {
++    const __m256i nine = _mm256_set1_epi16(9);
++    const __m256i t0   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[0]);
++    const __m256i t1   = _mm256_load_si256((const __m256i *) q2ptq1a_tab[1]);
++    __m256i w0 = _mm256_loadu_si256((const __m256i *) ch);
++    __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++    for (int s = 0; s < 5; ++s) {
++        Q2PTQ1A_STAGE(w0, w1, s, out[2 * s], out[2 * s + 1]);
++    }
++}
++
++// Specialized on NP (1 or 2) so np==1 never loads uninitialized second-panel codes.
++template <int NP, int NT>
++Q2PTQ1A_FORCEINLINE void q2ptq1a_tile(
++        const __m256i * codes, int cstride, int nblk, const ggml_half * const * sc, int64_t b0,
++        const int8_t * const * q, const float * const * dy, const int32_t * const * as,
++        float * const * dst, int64_t ld, const __m256i * const * msk, int first) {
++#if !Q2PTQ1A_VNNI
++    const __m256i ones = _mm256_set1_epi16(1);
++#endif
++    __m256i acc[NP][NT];
++    __m256  dxv[NP];
++    for (int p = 0; p < NP; ++p) {
++        for (int t = 0; t < NT; ++t) acc[p][t] = Q2PTQ1A_ACC_INIT(_mm256_set1_epi32(as[t][b0]));
++        dxv[p] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (sc[p] + (b0 >> 2) * Q2PTQ1A_ROWS)));
++    }
++    for (int b = 0; b < nblk; ++b) {
++        for (int s = 0; s < 8; ++s) {
++            const __m256i c0 = codes[8 * b + s];
++            const __m256i c1 = (NP == 2) ? codes[cstride + 8 * b + s] : _mm256_setzero_si256();
++            for (int t = 0; t < NT; ++t) {
++                const __m256i a = _mm256_set1_epi32(*(const int32_t *) (q[t] + 32 * b + 4 * s));
++                Q2PTQ1A_DOT(acc[0][t], c0, a);
++                if (NP == 2) {
++                    Q2PTQ1A_DOT(acc[1][t], c1, a);
++                }
++            }
++        }
++        const int64_t gb = b0 + b;
++        for (int t = 0; t < NT; ++t) {
++            const __m256  dyv  = _mm256_set1_ps(dy[t][gb]);
++            const __m256i nas  = _mm256_set1_epi32(as[t][gb]);
++            const __m256i nas1 = _mm256_set1_epi32(as[t][gb + 1]);
++            for (int p = 0; p < NP; ++p) {
++                float * d = dst[p] + t * ld;
++                __m256 accf = (first && b == 0) ? _mm256_setzero_ps() : (msk[p] ? _mm256_maskload_ps(d, *msk[p]) : _mm256_loadu_ps(d));
++                accf = _mm256_fmadd_ps(_mm256_cvtepi32_ps(Q2PTQ1A_SUM1(acc[p][t], nas)), _mm256_mul_ps(dxv[p], dyv), accf);
++                if (msk[p]) _mm256_maskstore_ps(d, *msk[p], accf);
++                else _mm256_storeu_ps(d, accf);
++                acc[p][t] = Q2PTQ1A_ACC_INIT(nas1);
++            }
++            (void) nas; (void) nas1;
++        }
++        if (((gb + 1) & 3) == 0) {
++            for (int p = 0; p < NP; ++p) {
++                dxv[p] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (sc[p] + ((gb + 1) >> 2) * Q2PTQ1A_ROWS)));
++            }
++        }
++    }
++}
++
++static inline void q2ptq1a_gemm(
++        const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb,
++        int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++    const int     KC           = Q2PTQ1A_KC;
++    const int     cstride      = KC * Q2PTQ1A_SB * 10;
++    const int64_t kpad         = q2ptq1a_kpad(k);
++    const int64_t nck_tot      = kpad / Q2PTQ1A_KC_CHUNK;
++    const int64_t data_bytes   = nck_tot * 64;
++    const int64_t panel_stride = q2ptq1a_panel_stride(k);
++    const int64_t nsbt         = nck_tot / Q2PTQ1A_SB;
++    alignas(64) __m256i codes[2 * Q2PTQ1A_KC * Q2PTQ1A_SB * 10];
++    for (int64_t m0 = 0; m0 < m; m0 += Q2PTQ1A_MB) {
++        const int64_t m1 = m0 + Q2PTQ1A_MB < m ? m0 + Q2PTQ1A_MB : m;
++        for (int64_t sb = 0; sb < nsbt; sb += KC) {
++            const int64_t sb1   = sb + KC < nsbt ? sb + KC : nsbt;
++            const int     nblk  = (int) ((sb1 - sb) * 5);
++            const int     nck   = (int) ((sb1 - sb) * Q2PTQ1A_SB);
++            const int64_t choff = sb * Q2PTQ1A_SB * 64;
++            const int64_t s0    = sb * Q2PTQ1A_SB * Q2PTQ1A_KC_CHUNK;
++            const int64_t b0    = sb * 5;
++            for (int64_t p = p0; p < p1; p += 2) {
++                const int np = (int) (p1 - p < 2 ? p1 - p : 2);
++                const ggml_half * sc[2];
++                float           * d[2];
++                __m256i           mk[2];
++                const __m256i   * msk[2];
++                for (int i = 0; i < np; ++i) {
++                    const uint8_t * panel = packed + (p + i) * panel_stride;
++                    for (int c = 0; c < nck; ++c) {
++                        q2ptq1a_decode_chunk(panel + choff + c * 64, codes + i * cstride + c * 10);
++                    }
++                    sc[i] = (const ggml_half *) (panel + data_bytes);
++                    const int64_t row0 = (p + i) * Q2PTQ1A_ROWS;
++                    const int     nr   = (int) ((rows - row0) < Q2PTQ1A_ROWS ? (rows - row0) : Q2PTQ1A_ROWS);
++                    mk[i]  = _mm256_setr_epi32(nr > 0 ? -1 : 0, nr > 1 ? -1 : 0, nr > 2 ? -1 : 0, nr > 3 ? -1 : 0,
++                                               nr > 4 ? -1 : 0, nr > 5 ? -1 : 0, nr > 6 ? -1 : 0, nr > 7 ? -1 : 0);
++                    msk[i] = nr == Q2PTQ1A_ROWS ? NULL : &mk[i];
++                    d[i]   = dst + m0 * ld + row0;
++                }
++                for (int i = 0; i < np && p + np + i < p1; ++i) {
++                    const uint8_t * nxt = packed + (p + np + i) * panel_stride + choff;
++                    for (int o = 0; o < nck * 64; o += 64) {
++                        _mm_prefetch((const char *) nxt + o, _MM_HINT_T1);
++                    }
++                }
++                for (int64_t t0 = m0; t0 < m1; t0 += Q2PTQ1A_NT) {
++                    const int nt = (int) (m1 - t0 < Q2PTQ1A_NT ? m1 - t0 : Q2PTQ1A_NT);
++                    const int8_t  * q[Q2PTQ1A_NT];
++                    const float   * dy[Q2PTQ1A_NT];
++                    const int32_t * as[Q2PTQ1A_NT];
++                    float         * dd[2];
++                    for (int t = 0; t < nt; ++t) {
++                        const uint8_t * base = acts + (size_t) (t0 + t) * cb;
++                        q[t]  = (const int8_t  *) base + s0;
++                        dy[t] = (const float   *) (base + kpad);
++                        as[t] = (const int32_t *) (dy[t] + kpad / 32);
++                    }
++                    for (int i = 0; i < np; ++i) dd[i] = d[i] + (t0 - m0) * ld;
++                    if (np == 2) {
++                        switch (nt) {
++                            case 1:  q2ptq1a_tile<2, 1>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            case 2:  q2ptq1a_tile<2, 2>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            case 3:  q2ptq1a_tile<2, 3>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            default: q2ptq1a_tile<2, Q2PTQ1A_NT>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                        }
++                    } else {
++                        switch (nt) {
++                            case 1:  q2ptq1a_tile<1, 1>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            case 2:  q2ptq1a_tile<1, 2>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            case 3:  q2ptq1a_tile<1, 3>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                            default: q2ptq1a_tile<1, Q2PTQ1A_NT>(codes, cstride, nblk, sc, b0, q, dy, as, dd, ld, msk, sb == 0); break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++#endif // defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index 0378d0f..641a172 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -2380,6 +2380,81 @@ void ggml_gemm_q2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+     ggml_gemm_q2_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+ }
+ 
++// TRITSPEED_FAST=6: 1.60 bpw base-9 10-trit/u16 AVX2 kernel for Q2_0
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#include "q2_0_ptq1a.h"
++#endif
++
++int64_t ggml_q2_0_ptq1a_kpad(int64_t k) {
++    return (k + 159) / 160 * 160;
++}
++
++int64_t ggml_q2_0_ptq1a_panel_stride(int64_t k) {
++    const int64_t kpad = ggml_q2_0_ptq1a_kpad(k);
++    const int64_t nck  = kpad / 40;
++    const int64_t ngp  = (kpad + 127) / 128;
++    return (nck * 64 + (ngp + 1) * 8 * 2 + 63) / 64 * 64;
++}
++
++size_t ggml_q2_0_ptq1a_col_bytes(int64_t k) {
++    const int64_t kpad = ggml_q2_0_ptq1a_kpad(k);
++    return (size_t) (kpad + (kpad / 32) * 8 + 64);
++}
++
++void ggml_q2_0_ptq1a_pack_panel(const uint8_t * codes, int64_t kpad, uint8_t * dst) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_pack_codes(codes, kpad, dst);
++#else
++    UNUSED(codes); UNUSED(kpad); UNUSED(dst);
++    GGML_ABORT("ggml_q2_0_ptq1a_pack_panel requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_q2_0_ptq1a_quantize_part(const float * x, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_quantize_part(x, k, kpad, out, b0, b1);
++#else
++    UNUSED(x); UNUSED(k); UNUSED(kpad); UNUSED(out); UNUSED(b0); UNUSED(b1);
++    GGML_ABORT("ggml_q2_0_ptq1a_quantize_part requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_q2_0_ptq1a_quantize_part_strided(const char * col_ptr, size_t nb0, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_quantize_part_strided(col_ptr, nb0, k, kpad, out, b0, b1);
++#else
++    UNUSED(col_ptr); UNUSED(nb0); UNUSED(k); UNUSED(kpad); UNUSED(out); UNUSED(b0); UNUSED(b1);
++    GGML_ABORT("ggml_q2_0_ptq1a_quantize_part_strided requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_q2_0_ptq1a_panels(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, float * dst, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_panels(packed, rows, k, acts, dst, p0, p1);
++#else
++    UNUSED(packed); UNUSED(rows); UNUSED(k); UNUSED(acts); UNUSED(dst); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_q2_0_ptq1a_panels requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_q2_0_ptq1a_panels_m(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_panels_m(packed, rows, k, acts, cb, m, p0, p1, dst, ld);
++#else
++    UNUSED(packed); UNUSED(rows); UNUSED(k); UNUSED(acts); UNUSED(cb); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
++    GGML_ABORT("ggml_q2_0_ptq1a_panels_m requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_q2_0_ptq1a_gemm(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    q2ptq1a_gemm(packed, rows, k, acts, cb, m, p0, p1, dst, ld);
++#else
++    UNUSED(packed); UNUSED(rows); UNUSED(k); UNUSED(acts); UNUSED(cb); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
++    GGML_ABORT("ggml_q2_0_ptq1a_gemm requires AVX2+FMA+F16C");
++#endif
++}
++
+ void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+ #if defined(__AVX2__) || defined(__AVX512F__)
+     {
+diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+index 57a4a56..c5b4715 100644
+--- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
++++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+@@ -1858,7 +1858,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+         if (op->op == GGML_OP_MUL_MAT) {
+             if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
+-                return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++                if (op->src[0]->extra != nullptr) {
++                    return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++                }
++                if (op->src[0]->data == nullptr && ggml_backend_buffer_get_size(op->src[0]->buffer) == 0) {
++                    return ggml::cpu::kleidiai::get_tensor_traits(op->src[0]->buffer, op->src[0]);
++                }
++                return nullptr;
+             } else {
+                 // KleidiAI only has kernels for Q4_0, Q4_K, Q8_0 and Q6_K. For a quantized weight of any
+                 // other type (K-quants, IQ) it declines the op and returns nullptr below, so
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index eb1c5c0..229354a 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5549,6 +5549,298 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+     }
+ };
+ 
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++// Lossless q2_0_4x8 fallback wrapper used by tensor_traits_q2_0_ptq1a when a Q2_0 tensor contains
++// code-11 (+2*d) weights or differing per-64 scales. Extends q2_0_4x8_q8_0 to also handle 4D broadcasts
++// (ne13 > 1) and strided dim-0 activations (nb10 != sizeof(float)) without hitting the 3D assertion.
++class tensor_traits_q2_0_ptq1a_fallback : public tensor_traits_base {
++    mutable ggml::cpu::repack::tensor_traits<block_q2_0, 8, 4, GGML_TYPE_Q8_0> base_4x8;
++
++    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
++        if (op->op == GGML_OP_MUL_MAT) {
++            const int64_t ne10  = op->src[1]->ne[0];
++            const int64_t nrows = ggml_nelements(op->src[1]) / ne10;
++            size = ggml_row_size(GGML_TYPE_Q8_0, ne10) * (size_t) nrows;
++            return true;
++        }
++        return static_cast<tensor_traits_base &>(base_4x8).work_size(n_threads, op, size);
++    }
++
++    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
++        if (op->op == GGML_OP_MUL_MAT && op->src[1]->type == GGML_TYPE_F32 &&
++            (op->src[1]->ne[3] != 1 || op->src[1]->nb[0] != sizeof(float) ||
++             op->src[1]->nb[1] != (size_t) op->src[1]->ne[0] * sizeof(float))) {
++            const ggml_tensor * src0 = op->src[0];
++            const ggml_tensor * src1 = op->src[1];
++            ggml_tensor *       dst  = op;
++            GGML_TENSOR_BINARY_OP_LOCALS
++
++            GGML_ASSERT(ne02 == 1 && ne03 == 1);
++            GGML_ASSERT(nb0 == sizeof(float));
++
++            const int ith = params->ith;
++            const int nth = params->nth;
++            const size_t nbw1 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
++            const int64_t total_cols = ne11 * ne12 * ne13;
++            const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
++            const size_t q8_0_blk_bytes = ggml_type_size(GGML_TYPE_Q8_0);
++            for (int64_t col = ith; col < total_cols; col += nth) {
++                const int64_t i11 = col % ne11;
++                const int64_t t1  = col / ne11;
++                const int64_t i12 = t1 % ne12;
++                const int64_t i13 = t1 / ne12;
++                const char * col_ptr = (const char *) src1->data + i13 * nb13 + i12 * nb12 + i11 * nb11;
++                char * dst_row = (char *) params->wdata + (size_t) col * nbw1;
++                if (nb10 != sizeof(float)) {
++                    float blk[QK8_0];
++                    for (int64_t b = 0; b < ne10 / QK8_0; ++b) {
++                        const int64_t base = b * QK8_0;
++                        for (int j = 0; j < QK8_0; ++j) {
++                            blk[j] = *(const float *) (col_ptr + (size_t) (base + j) * nb10);
++                        }
++                        from_float(blk, dst_row + (size_t) b * q8_0_blk_bytes, QK8_0);
++                    }
++                } else {
++                    from_float((const float *) col_ptr, dst_row, ne10);
++                }
++            }
++            ggml_barrier(params->threadpool);
++
++            const int64_t ng = ne01 / 4;
++            const int64_t total_units = total_cols * ng;
++            for (int64_t u = ith; u < total_units; u += nth) {
++                const int64_t g   = u % ng;
++                const int64_t col = u / ng;
++                const int64_t i11 = col % ne11;
++                const int64_t t1  = col / ne11;
++                const int64_t i12 = t1 % ne12;
++                const int64_t i13 = t1 / ne12;
++                const int64_t r0  = g * 4;
++                const char * vx   = (const char *) src0->data + r0 * nb01;
++                const char * vy   = (const char *) params->wdata + (size_t) col * nbw1;
++                float * s         = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2 + i11 * nb1) + r0;
++                ggml_gemv_q2_0_4x8_q8_0((int) ne00, s, (size_t) ne01, vx, vy, 1, 4);
++            }
++            return true;
++        }
++        return static_cast<tensor_traits_base &>(base_4x8).compute_forward(params, op);
++    }
++
++    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
++        return static_cast<tensor_traits_base &>(base_4x8).repack(t, data, data_size);
++    }
++};
++
++// TRITSPEED_FAST=6: 1.60 bpw base-9 10-trit/u16 AVX2 kernel (openset-llm ptq1-avx2 adapted for Q2_0).
++// Losslessly falls back to q2_0_4x8_q8_0 per tensor if any block has code-11 (+2) weights or differing per-64 scales.
++class tensor_traits_q2_0_ptq1a : public tensor_traits_base {
++    mutable tensor_traits_q2_0_ptq1a_fallback fallback_4x8;
++
++    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
++        if (op->op == GGML_OP_MUL_MAT) {
++            const int64_t ne10  = op->src[1]->ne[0];
++            const int64_t nrows = ggml_nelements(op->src[1]) / ne10;
++            const size_t  ptq_s = ggml_q2_0_ptq1a_col_bytes(ne10) * (size_t) nrows + 64u;
++            size_t fb_s = 0;
++            static_cast<tensor_traits_base &>(fallback_4x8).work_size(n_threads, op, fb_s);
++            size = MAX(ptq_s, fb_s);
++            return true;
++        }
++        return false;
++    }
++
++    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
++        if (op->op != GGML_OP_MUL_MAT) {
++            return false;
++        }
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * src1 = op->src[1];
++        ggml_tensor *       dst  = op;
++        GGML_TENSOR_BINARY_OP_LOCALS
++
++        const int ith = params->ith;
++        const int nth = params->nth;
++        GGML_ASSERT(src1->type == GGML_TYPE_F32);
++        GGML_ASSERT(ne02 == 1 && ne03 == 1);
++        GGML_ASSERT(nb0 == sizeof(float));
++
++        const int64_t k      = ne00;
++        const int64_t rows   = ne01;
++        const int64_t m      = ne11;
++        const int64_t kpad   = ggml_q2_0_ptq1a_kpad(k);
++        const int64_t npanel = (rows + 7) / 8;
++        const size_t  cb     = ggml_q2_0_ptq1a_col_bytes(k);
++        const size_t  nbw2   = cb * (size_t) m;
++        const size_t  nbw3   = nbw2 * (size_t) ne12;
++
++        static const int smallm_cache = []() {
++            const char * s = getenv("TRITSPEED_PTQ1A_SMALLM");
++            return s ? atoi(s) : 8;
++        }();
++
++        const int64_t ld = nb1 / sizeof(float);
++        uint8_t * acts_base = (uint8_t *) (((uintptr_t) params->wdata + 63u) & ~(uintptr_t) 63u);
++
++        const bool strided_src1 = nb10 != sizeof(float);
++
++        if (m <= 8) {
++            const int64_t nb  = k / 32;
++            const int64_t per = (nb + nth - 1) / nth;
++            const int64_t b0  = MIN(nb, (int64_t) ith * per);
++            const int64_t b1  = MIN(nb, (int64_t) (ith + 1) * per);
++            for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                    const char * data_ptr = (const char *) src1->data + i13 * nb13 + i12 * nb12;
++                    uint8_t    * a_ptr    = acts_base + (size_t) i13 * nbw3 + (size_t) i12 * nbw2;
++                    for (int64_t t = 0; t < m; ++t) {
++                        const char * col_ptr = data_ptr + t * nb11;
++                        if (strided_src1) {
++                            ggml_q2_0_ptq1a_quantize_part_strided(col_ptr, nb10, k, kpad, a_ptr + (size_t) t * cb, b0, b1);
++                        } else {
++                            ggml_q2_0_ptq1a_quantize_part((const float *) col_ptr, k, kpad, a_ptr + (size_t) t * cb, b0, b1);
++                        }
++                    }
++                }
++            }
++        } else {
++            for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                    const char * data_ptr = (const char *) src1->data + i13 * nb13 + i12 * nb12;
++                    uint8_t    * a_ptr    = acts_base + (size_t) i13 * nbw3 + (size_t) i12 * nbw2;
++                    for (int64_t t = ith; t < m; t += nth) {
++                        const char * col_ptr = data_ptr + t * nb11;
++                        if (strided_src1) {
++                            ggml_q2_0_ptq1a_quantize_part_strided(col_ptr, nb10, k, kpad, a_ptr + (size_t) t * cb, 0, k / 32);
++                        } else {
++                            ggml_q2_0_ptq1a_quantize_part((const float *) col_ptr, k, kpad, a_ptr + (size_t) t * cb, 0, k / 32);
++                        }
++                    }
++                }
++            }
++        }
++
++        if (ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, nth);
++        }
++        ggml_barrier(params->threadpool);
++
++        int64_t ch;
++        if (m == 1) {
++            ch = MIN((int64_t) 16, (npanel + 8 * nth - 1) / (8 * nth));
++            ch = (ch + 1) / 2 * 2;
++        } else if (m <= smallm_cache) {
++            ch = MIN((int64_t) 8, (npanel + 8 * nth - 1) / (8 * nth));
++            if (ch < 1) ch = 1;
++        } else {
++            ch = MIN((int64_t) 16, ((npanel + 8 * nth - 1) / (8 * nth) + 1) / 2 * 2);
++        }
++        if (ch < 1) ch = 1;
++        const int64_t nch0         = (npanel + ch - 1) / ch;
++        const int64_t n_slices     = ne12 * ne13;
++        const int64_t total_chunks = nch0 * n_slices;
++
++        for (int64_t c = ith; c < total_chunks; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            const int64_t c0   = c % nch0;
++            const int64_t sl   = c / nch0;
++            const int64_t i12  = sl % ne12;
++            const int64_t i13  = sl / ne12;
++            const int64_t p0   = c0 * ch;
++            const int64_t p1   = MIN(npanel, (c0 + 1) * ch);
++            const uint8_t * packed = (const uint8_t *) src0->data;
++            const uint8_t * acts   = acts_base + (size_t) i13 * nbw3 + (size_t) i12 * nbw2;
++            float         * out    = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2);
++            if (m == 1) {
++                ggml_q2_0_ptq1a_panels(packed, rows, k, acts, out, p0, p1);
++            } else if (m <= smallm_cache) {
++                ggml_q2_0_ptq1a_panels_m(packed, rows, k, acts, cb, m, p0, p1, out, ld);
++            } else {
++                ggml_q2_0_ptq1a_gemm(packed, rows, k, acts, cb, m, p0, p1, out, ld);
++            }
++        }
++        return true;
++    }
++
++    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
++        GGML_ASSERT(t->type == GGML_TYPE_Q2_0);
++        const int64_t k      = t->ne[0];
++        const int64_t rows   = t->ne[1];
++        const int64_t nb64   = k / QK2_0;
++        const int64_t nb128  = k / 128;
++        GGML_ASSERT(t->ne[2] == 1 && t->ne[3] == 1);
++        GGML_ASSERT(data_size == (size_t) rows * (size_t) nb64 * sizeof(block_q2_0));
++        if (k % 128 != 0 || k < 256 || rows % 8 != 0) {
++            return -1;
++        }
++        const int64_t kpad         = ggml_q2_0_ptq1a_kpad(k);
++        const int64_t nck          = kpad / 40;
++        const int64_t ngp          = (kpad + 127) / 128;
++        const int64_t data_bytes   = nck * 64;
++        const int64_t panel_stride = ggml_q2_0_ptq1a_panel_stride(k);
++        const int64_t npanel       = rows / 8;
++        if ((size_t) (npanel * panel_stride) > data_size) {
++            t->extra = (void *) &fallback_4x8;
++            return static_cast<tensor_traits_base &>(fallback_4x8).repack(t, data, data_size);
++        }
++
++        // Verify entire tensor is pure ternary (codes in {0,1,2}) with shared per-128 scales (s0.d == s1.d).
++        // If any block uses code 3 (+2*d) or differing per-64 scales, fall back losslessly to q2_0_4x8_q8_0.
++        const block_q2_0 * src_all = (const block_q2_0 *) data;
++        bool pure_ternary_g128 = true;
++        for (int64_t r = 0; r < rows && pure_ternary_g128; ++r) {
++            const block_q2_0 * row_src = src_all + r * nb64;
++            for (int64_t l = 0; l < nb128; ++l) {
++                const block_q2_0 & s0 = row_src[2 * l + 0];
++                const block_q2_0 & s1 = row_src[2 * l + 1];
++                if (memcmp(&s0.d, &s1.d, sizeof(ggml_half)) != 0) {
++                    pure_ternary_g128 = false;
++                    break;
++                }
++                for (int bi = 0; bi < QK2_0 / 4; ++bi) {
++                    const uint8_t b0 = s0.qs[bi], b1 = s1.qs[bi];
++                    if (((b0 & (b0 >> 1)) & 0x55u) != 0 || ((b1 & (b1 >> 1)) & 0x55u) != 0) {
++                        pure_ternary_g128 = false;
++                        break;
++                    }
++                }
++                if (!pure_ternary_g128) break;
++            }
++        }
++
++        if (!pure_ternary_g128) {
++            t->extra = (void *) &fallback_4x8;
++            return static_cast<tensor_traits_base &>(fallback_4x8).repack(t, data, data_size);
++        }
++
++        uint8_t * dst_all = (uint8_t *) t->data;
++        uint8_t * codes   = (uint8_t *) malloc((size_t) (8 * kpad));
++        GGML_ASSERT(codes != nullptr);
++
++        for (int64_t p = 0; p < npanel; ++p) {
++            memset(codes, 1, (size_t) (8 * kpad)); // trit 1 == weight 0
++            uint8_t   * dst = dst_all + p * panel_stride;
++            ggml_half * sc  = (ggml_half *) (dst + data_bytes);
++            memset(sc, 0, (size_t) ((ngp + 1) * 8 * 2));
++            for (int r = 0; r < 8; ++r) {
++                const block_q2_0 * row_src = src_all + (p * 8 + r) * nb64;
++                uint8_t          * row_c   = codes + r * kpad;
++                for (int64_t l = 0; l < nb128; ++l) {
++                    const block_q2_0 & s0 = row_src[2 * l + 0];
++                    const block_q2_0 & s1 = row_src[2 * l + 1];
++                    sc[l * 8 + r] = s0.d;
++                    for (int e = 0; e < 64; ++e) {
++                        row_c[l * 128 + e]      = (s0.qs[e / 4] >> (2 * (e % 4))) & 3;
++                        row_c[l * 128 + 64 + e] = (s1.qs[e / 4] >> (2 * (e % 4))) & 3;
++                    }
++                }
++            }
++            ggml_q2_0_ptq1a_pack_panel(codes, kpad, dst);
++        }
++        free(codes);
++        return 0;
++    }
++};
++#endif // (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++
+ }  // namespace ggml::cpu::repack
+ 
+ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+@@ -5560,6 +5852,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 4, 4, GGML_TYPE_Q8_0> q2_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 8, GGML_TYPE_Q8_0> q2_0_8x8_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 4, GGML_TYPE_Q8_0> q2_0_4x8_q8_0;
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    static const ggml::cpu::repack::tensor_traits_q2_0_ptq1a                        q2_0_ptq1a;
++    static const ggml::cpu::repack::tensor_traits_q2_0_ptq1a_fallback               q2_0_ptq1a_fallback;
++#endif
+ 
+     // instance for Q4
+     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
+@@ -5807,6 +6103,19 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+         // 4x8 matches the x86 AVX2 stock dot bit for bit; without AVX2 stock is the generic C, another order
+         // AVX2/FMA gating is compile-time (__AVX2__, __FMA__), like stock: kernels and stock dot share the build flags
+         if (ggml_cpu_has_avx2()) {
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++            const char * fast_env = getenv("TRITSPEED_FAST");
++            const int fast_mode = fast_env ? atoi(fast_env) : 0;
++            if (fast_mode == 6 && ggml_cpu_has_fma() && ggml_cpu_has_f16c()) {
++                if (ggml_n_dims(cur) == 2 && cur->ne[1] % 8 == 0 && cur->ne[0] % 128 == 0 && cur->ne[0] >= 256 &&
++                    ggml_q2_0_ptq1a_panel_stride(cur->ne[0]) <= 8 * (cur->ne[0] / QK2_0) * (int64_t) sizeof(block_q2_0)) {
++                    return &q2_0_ptq1a;
++                }
++                if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
++                    return &q2_0_ptq1a_fallback;
++                }
++            }
++#endif
+             if (cur->ne[1] % 4 == 0 && cur->ne[0] % QK2_0 == 0) {
+                 return &q2_0_4x8_q8_0;
+             }
+@@ -5913,7 +6222,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+-                return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++                if (op->src[0]->extra != nullptr) {
++                    return (ggml::cpu::tensor_traits *) op->src[0]->extra;
++                }
++                // Dummy no_alloc weight (memory fitting): resolve the sizing trait without touching data
++                if (op->src[0]->data == nullptr && ggml_backend_buffer_get_size(op->src[0]->buffer) == 0) {
++                    return const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(op->src[0]));
++                }
+             }
+         }
+         return nullptr;
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index 2e22066..78209e5 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -158,6 +158,16 @@ void ggml_gemv_q1_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ void ggml_gemv_q2_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q2_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q2_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++// TRITSPEED_FAST=6: 1.60 bpw base-9 10-trit/u16 AVX2 kernel (openset-llm ptq1-avx2 adapted for Q2_0)
++int64_t ggml_q2_0_ptq1a_kpad(int64_t k);
++int64_t ggml_q2_0_ptq1a_panel_stride(int64_t k);
++size_t  ggml_q2_0_ptq1a_col_bytes(int64_t k);
++void    ggml_q2_0_ptq1a_pack_panel(const uint8_t * codes, int64_t kpad, uint8_t * dst);
++void    ggml_q2_0_ptq1a_quantize_part(const float * x, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1);
++void    ggml_q2_0_ptq1a_quantize_part_strided(const char * col_ptr, size_t nb0, int64_t k, int64_t kpad, uint8_t * out, int64_t b0, int64_t b1);
++void    ggml_q2_0_ptq1a_panels(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, float * dst, int64_t p0, int64_t p1);
++void    ggml_q2_0_ptq1a_panels_m(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld);
++void    ggml_q2_0_ptq1a_gemm(const uint8_t * packed, int64_t rows, int64_t k, const uint8_t * acts, size_t cb, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld);
+ void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+-- 
+2.56.0
+

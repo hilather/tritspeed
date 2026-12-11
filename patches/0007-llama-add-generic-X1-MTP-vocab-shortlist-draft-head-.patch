@@ -1,0 +1,752 @@
+From de5e18a81cc0bc0639453afe374008d171c15bd9 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:10:32 -0500
+Subject: [PATCH] llama: add generic X1 MTP vocab shortlist draft head for
+ qwen35 and qwen4exp
+
+---
+ include/llama.h         |   5 +
+ src/llama-context.cpp   |   7 +
+ src/llama-context.h     |   5 +
+ src/llama-graph.h       |   4 +
+ src/llama-model.cpp     | 436 +++++++++++++++++++++++++++++++++++++---
+ src/llama-model.h       |  18 +-
+ src/models/qwen35.cpp   |  42 +++-
+ src/models/qwen4exp.cpp |  27 ++-
+ 8 files changed, 512 insertions(+), 32 deletions(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index 893602b..8c7d3bd 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1769,6 +1769,11 @@ extern "C" {
+             ggml_opt_epoch_callback   callback_train,
+             ggml_opt_epoch_callback   callback_eval);
+ 
++    // Optional MTP vocabulary shortlist helpers (X1_DRAFT_VOCAB, adapted from opensetlabs/openset-llm, MIT License)
++    LLAMA_API bool llama_x1_draft_list_ready(const struct llama_model * model);
++    LLAMA_API bool llama_x1_draft_list_has  (const struct llama_model * model, llama_token token);
++    LLAMA_API void llama_x1_draft_set_full  (      struct llama_context * ctx, bool full);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 05c580e..31a6b6a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3323,6 +3323,7 @@ llm_graph_params llama_context::graph_params(
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
++        /*.x1_draft_full =*/ get_x1_draft_full(),
+     };
+ }
+ 
+@@ -5490,3 +5491,9 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
+ }
++
++void llama_x1_draft_set_full(struct llama_context * ctx, bool full) {
++    if (ctx != nullptr) {
++        ctx->set_x1_draft_full(full);
++    }
++}
+diff --git a/src/llama-context.h b/src/llama-context.h
+index d0d7e2d..7961289 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -206,6 +206,8 @@ struct llama_context {
+      const llama_token * tokens,
+                 size_t   n_token_count);
+ 
++    void set_x1_draft_full(bool full) { x1_draft_full.store(full, std::memory_order_relaxed); }
++    bool get_x1_draft_full() const    { return x1_draft_full.load(std::memory_order_relaxed); }
+     bool uses_q8_k_kv() const         { return has_q8_k_kv; }
+ 
+     //
+@@ -522,6 +524,9 @@ private:
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
+ 
++    // per-context X1 MTP draft head fallback flag (false = use model.x1_dh when available)
++    std::atomic<bool> x1_draft_full { false };
++
+     // true when this context owns or inherits (via ctx_other) Q8_K KV cache tensors
+     bool has_q8_k_kv = false;
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..92f83b5 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -921,6 +921,9 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    // X1 MTP draft head mode: when true, bypasses the shortlisted draft head and uses full vocabulary
++    bool x1_draft_full = false;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+@@ -994,6 +997,7 @@ struct llm_graph_params {
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+             h_nextn_src   == other.h_nextn_src   &&
++            x1_draft_full == other.x1_draft_full &&
+             model == other.model &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index fc63dce..f2732b4 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -27,11 +27,13 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cerrno>
+ #include <cfloat>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
++#include <fstream>
+ #include <functional>
+ #include <map>
+ #include <numeric>
+@@ -2157,6 +2159,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     if (ml.no_alloc) {
++        load_tensors_hadamard(/*no_alloc =*/ true);
++        load_tensors_x1_draft_head(ml);
+         return true;
+     }
+ 
+@@ -2188,9 +2192,357 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    load_tensors_x1_draft_head(ml);
++
+     return true;
+ }
+ 
++// Optional vocabulary-shortlisted MTP draft head (X1_DRAFT_VOCAB).
++// Adapted from opensetlabs/openset-llm (Copyright (c) 2026 Open Set Labs, MIT License).
++void llama_model_base::load_tensors_x1_draft_head(llama_model_loader & ml) {
++    const char * e = getenv("X1_DRAFT_VOCAB");
++    if (!e || e[0] == '\0') {
++        return;
++    }
++
++    char * end_req = nullptr;
++    errno = 0;
++    const long long req_n = strtoll(e, &end_req, 10);
++    if (errno != 0 || end_req == e || *end_req != '\0' || req_n <= 0) {
++        if (!ml.no_alloc) {
++            LLAMA_LOG_WARN("X1: ignoring invalid X1_DRAFT_VOCAB='%s'\n", e);
++        }
++        return;
++    }
++
++    // Gate allocation on the exact consumer eligibility (Qwen3.5 or Qwen4 single-layer MTP sharing model.output without native d2t)
++    if ((arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP) || hparams.n_layer_nextn != 1 || d2t != nullptr) {
++        return;
++    }
++    const uint32_t il_mtp = hparams.n_layer();
++    if (il_mtp >= layers.size() || layers[il_mtp].nextn.shared_head_head != nullptr ||
++        layers[il_mtp].nextn.eh_proj == nullptr || layers[il_mtp].nextn.enorm == nullptr ||
++        layers[il_mtp].nextn.hnorm == nullptr) {
++        return;
++    }
++
++    ggml_tensor * head_w = output;
++    if (!head_w || !head_w->buffer || ggml_n_dims(head_w) != 2) {
++        return;
++    }
++
++    const int64_t n_voc = head_w->ne[1];
++    if (req_n >= n_voc) {
++        return;
++    }
++    int64_t N = req_n;
++    // Align N down to 128 when possible so CPU_REPACK fast kernels (FAST=5/6) apply directly
++    if (N >= 128) {
++        N = (N / 128) * 128;
++    }
++    if (N <= 0 || N >= n_voc) {
++        return;
++    }
++
++    const size_t row_bytes = ggml_row_size(head_w->type, head_w->ne[0]);
++    if (row_bytes == 0 || (size_t) n_voc > SIZE_MAX / row_bytes) {
++        return;
++    }
++    const size_t full_bytes = row_bytes * (size_t) n_voc;
++    if (full_bytes > ggml_nbytes(head_w)) {
++        return;
++    }
++
++    auto alloc_weight_ctx = [&](ggml_backend_buffer_type_t buft,
++                                ggml_context_ptr & out_ctx,
++                                ggml_backend_buffer_ptr & out_buf,
++                                ggml_tensor *& out_t) -> bool {
++        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
++        ggml_context_ptr ctx { ggml_init(ip) };
++        if (!ctx) {
++            return false;
++        }
++        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), head_w->type, head_w->ne[0], N);
++        ggml_set_name(t, "x1_draft_head");
++        ggml_backend_buffer_ptr buf;
++        if (ml.no_alloc) {
++            buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++            if (!buf) {
++                return false;
++            }
++            t->buffer = buf.get();
++        } else {
++            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++            if (!buf) {
++                return false;
++            }
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        const bool is_extra_cpu = dev &&
++                                  ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++                                  buft != ggml_backend_dev_buffer_type(dev);
++        if (is_extra_cpu) {
++            if (!ml.no_alloc && t->extra == nullptr) {
++                return false;
++            }
++            // Verify the extra CPU buffer (e.g. CPU_REPACK or AMX) actually supports matmul on the shortlisted shape
++            std::vector<uint8_t> probe_mem(8 * ggml_tensor_overhead());
++            ggml_init_params pip = { probe_mem.size(), probe_mem.data(), true };
++            ggml_context_ptr probe_ctx { ggml_init(pip) };
++            if (!probe_ctx) {
++                return false;
++            }
++            ggml_tensor * probe_x = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_F32, head_w->ne[0], 1);
++            ggml_tensor * probe_y = ggml_mul_mat(probe_ctx.get(), t, probe_x);
++            if (!ggml_backend_dev_supports_op(dev, probe_y)) {
++                return false;
++            }
++        }
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        out_ctx = std::move(ctx);
++        out_buf = std::move(buf);
++        out_t   = t;
++        return true;
++    };
++
++    if (ml.no_alloc) {
++        // Sizing pass (automatic memory fitting): register dummy zero-size buffers and publish sizing
++        // tensors/metadata so both memory_breakdown() and graph reservation measure the shortlist path.
++        ggml_backend_buffer_type_t buft_w = ggml_backend_buffer_get_type(head_w->buffer);
++        ggml_context_ptr ctx_w;
++        ggml_backend_buffer_ptr buf_w;
++        ggml_tensor * w = nullptr;
++        if (!alloc_weight_ctx(buft_w, ctx_w, buf_w, w)) {
++            buft_w = ggml_backend_cpu_buffer_type();
++            if (!alloc_weight_ctx(buft_w, ctx_w, buf_w, w)) {
++                return;
++            }
++        }
++        ggml_init_params ip_i = { 2 * ggml_tensor_overhead(), nullptr, true };
++        ggml_context_ptr ctx_i { ggml_init(ip_i) };
++        if (!ctx_i) {
++            return;
++        }
++        ggml_tensor * t_ids = ggml_new_tensor_1d(ctx_i.get(), GGML_TYPE_I32, N);
++        ggml_set_name(t_ids, "x1_draft_head_ids");
++        ggml_backend_buffer_ptr buf_i { ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), /*size =*/ 0) };
++        if (!buf_i) {
++            return;
++        }
++        ggml_backend_buffer_set_usage(buf_i.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        t_ids->buffer = buf_i.get();
++
++        if (auto it = hdmd.rot.find(head_w); it != hdmd.rot.end()) {
++            hdmd.rot[w] = it->second;
++        }
++        if (auto it = w_scales.scale.find(head_w); it != w_scales.scale.end()) {
++            w_scales.scale[w] = it->second;
++        }
++        if (auto it = w_scales.input_scale.find(head_w); it != w_scales.input_scale.end()) {
++            w_scales.input_scale[w] = it->second;
++        }
++        if (auto it = prec_policy.prec_acc.find(head_w); it != prec_policy.prec_acc.end()) {
++            prec_policy.prec_acc[w] = it->second;
++        }
++        if (auto it = prec_policy.prec_src1.find(head_w); it != prec_policy.prec_src1.end()) {
++            prec_policy.prec_src1[w] = it->second;
++        }
++
++        std::vector<ggml_backend_buffer_ptr> bufs_w;
++        bufs_w.emplace_back(std::move(buf_w));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx_w), std::move(bufs_w));
++
++        std::vector<ggml_backend_buffer_ptr> bufs_i;
++        bufs_i.emplace_back(std::move(buf_i));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx_i), std::move(bufs_i));
++
++        x1_dh.weight = w;
++        x1_dh.ids    = t_ids;
++        x1_dh.src    = head_w;
++        return;
++    }
++
++    std::vector<int32_t> ids;
++    ids.reserve((size_t) N);
++    const char * id_file = getenv("X1_DRAFT_IDS");
++    std::string id_desc = "ids 0..N-1";
++    if (id_file && id_file[0] != '\0') {
++        std::ifstream in(id_file);
++        if (!in.is_open()) {
++            LLAMA_LOG_WARN("X1: cannot open X1_DRAFT_IDS='%s'; falling back to ascending ids 0..%lld\n",
++                           id_file, (long long) (N - 1));
++            id_desc = "fallback ids 0..N-1 (file unreadable)";
++            for (int64_t t = 0; t < N; ++t) {
++                ids.push_back((int32_t) t);
++            }
++        } else {
++            std::vector<uint8_t> seen((size_t) n_voc, 0);
++            int64_t n_valid = 0;
++            int64_t n_bad   = 0;
++            std::string tok_str;
++            while ((int64_t) ids.size() < N && (in >> tok_str)) {
++                char * endp = nullptr;
++                errno = 0;
++                const long long t = strtoll(tok_str.c_str(), &endp, 10);
++                if (errno == 0 && endp != tok_str.c_str() && *endp == '\0' && t >= 0 && t < n_voc) {
++                    if (!seen[(size_t) t]) {
++                        seen[(size_t) t] = 1;
++                        ids.push_back((int32_t) t);
++                        ++n_valid;
++                    }
++                } else {
++                    ++n_bad;
++                }
++            }
++            if (n_bad > 0) {
++                LLAMA_LOG_WARN("X1: X1_DRAFT_IDS='%s' skipped %lld invalid/out-of-range entries\n",
++                               id_file, (long long) n_bad);
++            }
++            if ((int64_t) ids.size() < N) {
++                LLAMA_LOG_WARN("X1: X1_DRAFT_IDS='%s' yielded %lld/%lld valid unique IDs; padding remainder with ascending IDs\n",
++                               id_file, (long long) n_valid, (long long) N);
++                for (int64_t t2 = 0; (int64_t) ids.size() < N && t2 < n_voc; ++t2) {
++                    if (!seen[(size_t) t2]) {
++                        seen[(size_t) t2] = 1;
++                        ids.push_back((int32_t) t2);
++                    }
++                }
++                id_desc = format("id file (%lld valid + %lld padded)", (long long) n_valid, (long long) (N - n_valid));
++            } else {
++                id_desc = format("id file (%lld valid)", (long long) n_valid);
++            }
++            std::sort(ids.begin(), ids.end());
++        }
++    } else {
++        for (int64_t t = 0; t < N; ++t) {
++            ids.push_back((int32_t) t);
++        }
++    }
++
++    std::vector<uint8_t> staging((size_t) N * row_bytes);
++    bool loaded_rows = false;
++    const auto * weight = ml.get_weight(head_w->name);
++    if (weight != nullptr && weight->idx < ml.files.size() && ml.files[weight->idx]) {
++        // Read raw rows directly from the source file in <= 4 MiB sequential windows.
++        // Note: ml.mappings may have already had non-mmap-buffer tensors unmapped by load_all_data().
++        auto & file = ml.files[weight->idx];
++        if (weight->offs <= file->size() && full_bytes <= file->size() - weight->offs) {
++            const int64_t chunk_rows = std::max<int64_t>(1, (int64_t) ((4u * 1024u * 1024u) / row_bytes));
++            std::vector<uint8_t> chunk_buf;
++            int64_t i = 0;
++            while (i < N) {
++                const int64_t row0 = ids[(size_t) i];
++                const int64_t limit = std::min<int64_t>(n_voc, row0 + chunk_rows);
++                int64_t j = i + 1;
++                while (j < N && ids[(size_t) j] < limit) {
++                    ++j;
++                }
++                const int64_t row1 = (int64_t) ids[(size_t) (j - 1)] + 1;
++                const size_t span_bytes = (size_t) (row1 - row0) * row_bytes;
++                chunk_buf.resize(span_bytes);
++                file->seek(weight->offs + (size_t) row0 * row_bytes, SEEK_SET);
++                file->read_raw(chunk_buf.data(), span_bytes);
++                for (int64_t k = i; k < j; ++k) {
++                    const size_t rel = (size_t) (ids[(size_t) k] - row0) * row_bytes;
++                    memcpy(staging.data() + (size_t) k * row_bytes, chunk_buf.data() + rel, row_bytes);
++                }
++                i = j;
++            }
++            loaded_rows = true;
++        }
++    }
++    if (!loaded_rows) {
++        ggml_backend_buffer_type_t src_buft = ggml_backend_buffer_get_type(head_w->buffer);
++        ggml_backend_dev_t src_dev = ggml_backend_buft_get_device(src_buft);
++        const bool is_extra_cpu = src_dev &&
++                                  ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++                                  src_buft != ggml_backend_dev_buffer_type(src_dev);
++        if (!is_extra_cpu) {
++            for (int64_t i = 0; i < N; ++i) {
++                ggml_backend_tensor_get(head_w,
++                                        staging.data() + (size_t) i * row_bytes,
++                                        (size_t) ids[(size_t) i] * row_bytes,
++                                        row_bytes);
++            }
++            loaded_rows = true;
++        }
++    }
++    if (!loaded_rows) {
++        LLAMA_LOG_WARN("X1: unable to read raw rows for '%s'; shortlist disabled\n", head_w->name);
++        return;
++    }
++
++    ggml_backend_buffer_type_t buft_w = ggml_backend_buffer_get_type(head_w->buffer);
++    ggml_context_ptr ctx_w;
++    ggml_backend_buffer_ptr buf_w;
++    ggml_tensor * w = nullptr;
++    if (!alloc_weight_ctx(buft_w, ctx_w, buf_w, w)) {
++        buft_w = ggml_backend_cpu_buffer_type();
++        if (!alloc_weight_ctx(buft_w, ctx_w, buf_w, w)) {
++            LLAMA_LOG_WARN("X1: failed to allocate draft head buffer; shortlist disabled\n");
++            return;
++        }
++    }
++
++    ggml_init_params ip_i = { 2 * ggml_tensor_overhead(), nullptr, true };
++    ggml_context_ptr ctx_i { ggml_init(ip_i) };
++    if (!ctx_i) {
++        return;
++    }
++    ggml_tensor * t_ids = ggml_new_tensor_1d(ctx_i.get(), GGML_TYPE_I32, N);
++    ggml_set_name(t_ids, "x1_draft_head_ids");
++    ggml_backend_buffer_ptr buf_i { ggml_backend_alloc_ctx_tensors_from_buft(ctx_i.get(), ggml_backend_cpu_buffer_type()) };
++    if (!buf_i) {
++        return;
++    }
++    ggml_backend_buffer_set_usage(buf_i.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    ggml_backend_tensor_set(w, staging.data(), 0, staging.size());
++    ggml_backend_tensor_set(t_ids, ids.data(), 0, (size_t) N * sizeof(int32_t));
++
++    // Pre-register Hadamard rotation, weight scale, and precision policy before the model is published
++    if (auto it = hdmd.rot.find(head_w); it != hdmd.rot.end()) {
++        hdmd.rot[w] = it->second;
++    }
++    if (auto it = w_scales.scale.find(head_w); it != w_scales.scale.end()) {
++        w_scales.scale[w] = it->second;
++    }
++    if (auto it = w_scales.input_scale.find(head_w); it != w_scales.input_scale.end()) {
++        w_scales.input_scale[w] = it->second;
++    }
++    if (auto it = prec_policy.prec_acc.find(head_w); it != prec_policy.prec_acc.end()) {
++        prec_policy.prec_acc[w] = it->second;
++    }
++    if (auto it = prec_policy.prec_src1.find(head_w); it != prec_policy.prec_src1.end()) {
++        prec_policy.prec_src1[w] = it->second;
++    }
++
++    {
++        std::vector<ggml_backend_buffer_ptr> bufs_w;
++        bufs_w.emplace_back(std::move(buf_w));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx_w), std::move(bufs_w));
++
++        std::vector<ggml_backend_buffer_ptr> bufs_i;
++        bufs_i.emplace_back(std::move(buf_i));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx_i), std::move(bufs_i));
++    }
++
++    x1_dh.member.assign((size_t) n_voc, 0);
++    for (const int32_t t : ids) {
++        x1_dh.member[(size_t) t] = 1;
++    }
++    x1_dh.weight = w;
++    x1_dh.ids    = t_ids;
++    x1_dh.src    = head_w;
++
++    LLAMA_LOG_INFO("X1: draft head over %lld of %lld tokens (%s, src=%s, buft=%s), %.1f MiB\n",
++                   (long long) N, (long long) n_voc,
++                   id_desc.c_str(),
++                   head_w->name,
++                   ggml_backend_buft_name(buft_w),
++                   ggml_nbytes(w) / 1048576.0);
++}
++
+ // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     uint32_t hadamard_version = 0;
+@@ -2365,7 +2717,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+ 
+ // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
+ // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
+-void llama_model_base::load_tensors_hadamard() {
++void llama_model_base::load_tensors_hadamard(bool no_alloc) {
+     if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
+         return;
+     }
+@@ -2442,26 +2794,36 @@ void llama_model_base::load_tensors_hadamard() {
+                 snprintf(rotation_name, sizeof(rotation_name), "prism.hadamard.%u", block_size);
+                 ggml_set_name(rotation, rotation_name);
+ 
+-                ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+-                if (!buffer) {
+-                    throw std::runtime_error(format("unable to allocate %s Hadamard rotation buffer", ggml_backend_buft_name(buft)));
+-                }
+-                ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+-
+-                std::vector<float> data((size_t) block_size * block_size);
+-                const float scale = 1.0f / sqrtf((float) block_size);
+-                for (uint32_t row = 0; row < block_size; ++row) {
+-                    for (uint32_t col = 0; col < block_size; ++col) {
+-                        uint32_t parity = row & col;
+-                        parity ^= parity >> 16;
+-                        parity ^= parity >> 8;
+-                        parity ^= parity >> 4;
+-                        parity ^= parity >> 2;
+-                        parity ^= parity >> 1;
+-                        data[(size_t) row * block_size + col] = (parity & 1) ? -scale : scale;
++                ggml_backend_buffer_ptr buffer;
++                if (no_alloc) {
++                    buffer.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++                    if (!buffer) {
++                        throw std::runtime_error(format("unable to allocate %s Hadamard rotation buffer", ggml_backend_buft_name(buft)));
+                     }
++                    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    rotation->buffer = buffer.get();
++                } else {
++                    buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++                    if (!buffer) {
++                        throw std::runtime_error(format("unable to allocate %s Hadamard rotation buffer", ggml_backend_buft_name(buft)));
++                    }
++                    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++                    std::vector<float> data((size_t) block_size * block_size);
++                    const float scale = 1.0f / sqrtf((float) block_size);
++                    for (uint32_t row = 0; row < block_size; ++row) {
++                        for (uint32_t col = 0; col < block_size; ++col) {
++                            uint32_t parity = row & col;
++                            parity ^= parity >> 16;
++                            parity ^= parity >> 8;
++                            parity ^= parity >> 4;
++                            parity ^= parity >> 2;
++                            parity ^= parity >> 1;
++                            data[(size_t) row * block_size + col] = (parity & 1) ? -scale : scale;
++                        }
++                    }
++                    ggml_backend_tensor_set(rotation, data.data(), 0, data.size() * sizeof(float));
+                 }
+-                ggml_backend_tensor_set(rotation, data.data(), 0, data.size() * sizeof(float));
+ 
+                 std::vector<ggml_backend_buffer_ptr> buffers;
+                 buffers.emplace_back(std::move(buffer));
+@@ -2496,17 +2858,27 @@ void llama_model_base::load_tensors_hadamard() {
+                     snprintf(sign_name, sizeof(sign_name), "prism.hadamard.signs.%u", width);
+                     ggml_set_name(signs, sign_name);
+ 
+-                    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+-                    if (!buffer) {
+-                        throw std::runtime_error(format("unable to allocate %s Hadamard sign buffer", ggml_backend_buft_name(buft)));
+-                    }
+-                    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    ggml_backend_buffer_ptr buffer;
++                    if (no_alloc) {
++                        buffer.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++                        if (!buffer) {
++                            throw std::runtime_error(format("unable to allocate %s Hadamard sign buffer", ggml_backend_buft_name(buft)));
++                        }
++                        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                        signs->buffer = buffer.get();
++                    } else {
++                        buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++                        if (!buffer) {
++                            throw std::runtime_error(format("unable to allocate %s Hadamard sign buffer", ggml_backend_buft_name(buft)));
++                        }
++                        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+ 
+-                    std::vector<float> data(width);
+-                    for (uint32_t i = 0; i < width; ++i) {
+-                        data[i] = (float) sd->second[i];
++                        std::vector<float> data(width);
++                        for (uint32_t i = 0; i < width; ++i) {
++                            data[i] = (float) sd->second[i];
++                        }
++                        ggml_backend_tensor_set(signs, data.data(), 0, data.size() * sizeof(float));
+                     }
+-                    ggml_backend_tensor_set(signs, data.data(), 0, data.size() * sizeof(float));
+ 
+                     std::vector<ggml_backend_buffer_ptr> buffers;
+                     buffers.emplace_back(std::move(buffer));
+@@ -4389,3 +4761,11 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+ 
+     return n_tokens * (uint32_t) tensor->ne[0];
+ }
++
++bool llama_x1_draft_list_ready(const struct llama_model * model) {
++    return model != nullptr && model->x1_dh.ready();
++}
++
++bool llama_x1_draft_list_has(const struct llama_model * model, llama_token token) {
++    return model != nullptr && model->x1_dh.has(token);
++}
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 56f432f..605f8da 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -797,6 +797,17 @@ struct llama_hadamard {
+     llama_hadamard_rotations inv; // latent lookup table -> inverse transform
+ };
+ 
++// Optional vocabulary-shortlisted MTP draft head (X1_DRAFT_VOCAB, adapted from opensetlabs/openset-llm, MIT License)
++struct llama_x1_draft_head {
++    ggml_tensor * weight    = nullptr;
++    ggml_tensor * ids       = nullptr;
++    const ggml_tensor * src = nullptr;
++    std::vector<uint8_t> member;
++
++    bool ready() const { return weight != nullptr && ids != nullptr && src != nullptr; }
++    bool has(int32_t tok) const { return tok >= 0 && (size_t) tok < member.size() && member[(size_t) tok] != 0; }
++};
++
+ struct llama_rope_params {
+     int32_t n_rot      = 0; // 0 if the layer has no RoPE
+     int32_t n_offs     = 0; // first rotated dim in a cached K head
+@@ -828,6 +839,8 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    llama_x1_draft_head x1_dh;
++
+     llama_weight_scales w_scales;
+ 
+     // see llama_model_set_attn_rot
+@@ -1147,7 +1160,10 @@ struct llama_model_base : public llama_model {
+     void load_hparams_hadamard(llama_model_loader & ml);
+ 
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+-    void load_tensors_hadamard();
++    void load_tensors_hadamard(bool no_alloc = false);
++
++    // helper: build optional vocab-shortlisted MTP draft head (X1_DRAFT_VOCAB)
++    void load_tensors_x1_draft_head(llama_model_loader & ml);
+ 
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fc..b80719f 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -637,6 +637,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     cb(cur, "mtp_attn_pregate", il);
+ 
+     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    static const bool x1_anchor_only = [] { const char * e = getenv("X1_MTP_ANCHOR_ONLY"); return e ? atoi(e) != 0 : true; }();
++    const bool x1_cut = x1_anchor_only && crop_before_nextn(inp_out_ids) && h_nextn_dev == nullptr && n_outputs > 0 && n_outputs < n_tokens;
++    if (x1_cut) {
++        cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
++        inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++    }
+     cur = build_lora_mm(layer.wo, cur);
+     cb(cur, "mtp_attn_out", il);
+ 
+@@ -664,10 +670,16 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     GGML_ASSERT(head_norm_w && "QWEN35 MTP: missing both nextn.shared_head_norm and output_norm");
+     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
+ 
++    if (!x1_cut && crop_before_nextn(inp_out_ids)) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++
+     cb(cur, "h_nextn", -1);
+     res->t_h_nextn = cur;
+ 
+-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    if (crop_after_nextn(inp_out_ids)) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
+     cb(cur, "mtp_shared_head_norm", -1);
+ 
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+@@ -675,7 +687,33 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     if (model.d2t) {
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+     }
+-    cur = build_lora_mm(head_w, cur);
++
++    // Skip vocab-shortlisted draft head if any active LoRA adapts the output head
++    bool head_has_lora = false;
++    if (loras) {
++        for (const auto & lora : *loras) {
++            if (lora.first && lora.first->get_weight(head_w) != nullptr) {
++                head_has_lora = true;
++                break;
++            }
++        }
++    }
++
++    // Adapted from opensetlabs/openset-llm (Copyright (c) 2026 Open Set Labs, MIT License)
++    if (model.x1_dh.ready() && !layer.nextn.shared_head_head && !model.d2t && !params.x1_draft_full &&
++            head_w == model.x1_dh.src && !head_has_lora) {
++        const int64_t n_k   = model.x1_dh.weight->ne[1];
++        const int64_t n_out = cur->ne[1];
++        const int64_t n_voc = head_w->ne[1];
++        ggml_tensor * lk   = build_lora_mm(model.x1_dh.weight, cur);
++        ggml_tensor * full = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_voc, n_out);
++        full = ggml_fill(ctx0, full, -INFINITY);
++        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, lk, 1, n_k, n_out),
++                             ggml_reshape_2d(ctx0, model.x1_dh.ids, n_k, 1));
++        cur  = ggml_reshape_2d(ctx0, full, n_voc, n_out);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++    }
+     cb(cur, "result_output", -1);
+ 
+     if (model.d2t) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78a..74086d9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -677,7 +677,32 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    ggml_tensor * head_w = model.output;
++    bool head_has_lora = false;
++    if (loras) {
++        for (const auto & lora : *loras) {
++            if (lora.first && lora.first->get_weight(head_w) != nullptr) {
++                head_has_lora = true;
++                break;
++            }
++        }
++    }
++
++    // Optional X1 vocab-shortlisted draft head (when enabled via X1_DRAFT_VOCAB and no native d2t / LoRA)
++    if (model.x1_dh.ready() && !model.d2t && !params.x1_draft_full &&
++            head_w == model.x1_dh.src && !head_has_lora) {
++        const int64_t n_k   = model.x1_dh.weight->ne[1];
++        const int64_t n_out = cur->ne[1];
++        const int64_t n_voc = head_w->ne[1];
++        ggml_tensor * lk   = build_lora_mm(model.x1_dh.weight, cur);
++        ggml_tensor * full = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_voc, n_out);
++        full = ggml_fill(ctx0, full, -INFINITY);
++        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, lk, 1, n_k, n_out),
++                             ggml_reshape_2d(ctx0, model.x1_dh.ids, n_k, 1));
++        cur  = ggml_reshape_2d(ctx0, full, n_voc, n_out);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+-- 
+2.56.0
+

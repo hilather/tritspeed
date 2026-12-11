@@ -1,0 +1,1283 @@
+From 0fada3539fbfc4fa23bbbd0ba00070c815439d44 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:01:21 -0500
+Subject: [PATCH] tests,licenses: add Open Set Labs MIT notice and
+ test-openset-opt
+
+---
+ ggml/src/CMakeLists.txt      |    5 +
+ licenses/LICENSE-openset-llm |   21 +
+ tests/CMakeLists.txt         |    3 +
+ tests/test-openset-opt.cpp   | 1202 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 1231 insertions(+)
+ create mode 100644 licenses/LICENSE-openset-llm
+ create mode 100644 tests/test-openset-opt.cpp
+
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 20de5a8..2318089 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -596,6 +596,11 @@ elseif (GGML_CPU)
+     ggml_add_cpu_backend_variant_impl("")
+ endif()
+ 
++if ((GGML_CPU OR GGML_CPU_ALL_VARIANTS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../licenses/LICENSE-openset-llm")
++    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../licenses/LICENSE-openset-llm"
++            DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/licenses/ggml)
++endif()
++
+ ggml_add_backend(BLAS)
+ ggml_add_backend(CANN)
+ ggml_add_backend(CUDA)
+diff --git a/licenses/LICENSE-openset-llm b/licenses/LICENSE-openset-llm
+new file mode 100644
+index 0000000..4c38ebc
+--- /dev/null
++++ b/licenses/LICENSE-openset-llm
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Open Set Labs
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6ca6ec9..d42a6db 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -407,6 +407,9 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+         # calls ggml-cpu internal repack kernels, which are not exported on Windows
+         llama_build_and_test(test-q2_0-repack.cpp  LABEL "main behavior backend"  LINK ggml)
+     endif()
++    llama_build_and_test(test-openset-opt.cpp  LABEL "main behavior backend"  LINK llama ggml)
++    llama_test(test-openset-opt NAME test-openset-opt-fast6 LABEL "main behavior backend")
++    set_tests_properties(test-openset-opt-fast6 PROPERTIES ENVIRONMENT "TRITSPEED_FAST=6")
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-openset-opt.cpp b/tests/test-openset-opt.cpp
+new file mode 100644
+index 0000000..5ed2782
+--- /dev/null
++++ b/tests/test-openset-opt.cpp
+@@ -0,0 +1,1202 @@
++// Focused regression tests for Open Set Labs optimizations ported into tritspeed:
++//  1. TRITSPEED_FAST=6 (q2_0_ptq1a): pure ternary accuracy (M=1..17, np=1 odd tail, 4D ne13>1),
++//     K=384 rejection, lossless fallback for code-11 (+2*d) and differing per-64 scales, and 3D MUL_MAT_ID.
++//  2. Fused GQA attention (attn-fast.inc) + GGML_TYPE_Q8_K:
++//     reordered KV rows (src[5]), indexed bias (src[6..7]), masked NaN K/V isolation,
++//     AVX2 Q8_K extreme [-127, 127] non-saturating dot product, Q8_K -> F32 cpy/dequant (K-shift path),
++//     mixed Q8_K/F16 KV and attention sinks fallback.
++//  3. K6 / X1 graph fusions:
++//     RMS_NORM+MUL+FWHT with GGML_TENSOR_FLAG_OUTPUT on intermediate RMS_NORM,
++//     destination read before scheduled CPY (no premature copy reordering),
++//     and row-fused GDN against scalar reference.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "gguf.h"
++#include "llama.h"
++#include "../src/llama-ext.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <limits>
++#include <random>
++#include <string>
++#include <vector>
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...)                                                     \
++    do {                                                                     \
++        g_checks++;                                                          \
++        if (!(cond)) {                                                       \
++            g_failed++;                                                      \
++            fprintf(stderr, "FAIL [%s:%d]: ", __FILE__, __LINE__);           \
++            fprintf(stderr, __VA_ARGS__);                                    \
++            fprintf(stderr, "\n");                                           \
++        }                                                                    \
++    } while (0)
++
++struct block_q2_0_raw {
++    ggml_fp16_t d;
++    uint8_t     qs[16];
++};
++static_assert(sizeof(block_q2_0_raw) == 18, "block_q2_0 size mismatch");
++
++static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++    if (!get_extra_bufts) {
++        return nullptr;
++    }
++    for (ggml_backend_buffer_type_t * b = get_extra_bufts(dev); b && *b; ++b) {
++        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
++            return *b;
++        }
++    }
++    return nullptr;
++}
++
++static void set_q2_code(block_q2_0_raw & b, int idx, int code) {
++    const int byte = idx / 4;
++    const int sh   = 2 * (idx % 4);
++    b.qs[byte] = (uint8_t) ((b.qs[byte] & ~(3u << sh)) | (((uint32_t) code & 3u) << sh));
++}
++
++// Execute a single-output ggml graph on CPU with optional use_ref flag.
++static std::vector<float> eval_graph_cpu(
++        ggml_cgraph * gf,
++        ggml_tensor * out,
++        int           n_threads,
++        bool          use_ref) {
++    struct ggml_cplan cplan = ggml_graph_plan(gf, n_threads, nullptr);
++    cplan.use_ref = use_ref;
++    std::vector<uint8_t> work(cplan.work_size + 64, 0);
++    cplan.work_data = work.data();
++    const enum ggml_status st = ggml_graph_compute(gf, &cplan);
++    CHECK(st == GGML_STATUS_SUCCESS, "ggml_graph_compute failed (status=%d, use_ref=%d)", (int) st, (int) use_ref);
++    const size_t n = (size_t) ggml_nelements(out);
++    std::vector<float> res(n);
++    memcpy(res.data(), out->data, n * sizeof(float));
++    return res;
++}
++
++// ============================================================================
++// 1. TRITSPEED_FAST=6 (q2_0_ptq1a) repack & fallback tests
++// ============================================================================
++
++static bool cpu_supports_q2_0_repack() {
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    if (!cpu) return false;
++    ggml_backend_dev_t dev = ggml_backend_get_device(cpu);
++    ggml_backend_buffer_type_t buft_repack = find_repack_buft(dev);
++    if (!buft_repack) {
++        ggml_backend_free(cpu);
++        return false;
++    }
++    ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q2_0, 512, 8);
++    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 1);
++    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
++    ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(buft_repack, ggml_nbytes(w));
++    bool ok = false;
++    if (bw) {
++        ggml_backend_tensor_alloc(bw, w, ggml_backend_buffer_get_base(bw));
++        ok = (w->extra != nullptr) && ggml_backend_dev_supports_op(dev, y);
++        ggml_backend_buffer_free(bw);
++    }
++    ggml_free(ctx);
++    ggml_backend_free(cpu);
++    return ok;
++}
++
++static void run_repack_mul_mat_case(
++        const char * name,
++        int64_t K, int64_t N, int64_t M, int64_t ne12, int64_t ne13,
++        const std::vector<block_q2_0_raw> & w_blocks,
++        bool expect_exact,
++        float tol_rel,
++        float tol_abs) {
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    ggml_backend_cpu_set_n_threads(cpu, 4);
++    ggml_backend_buffer_type_t buft_plain  = ggml_backend_cpu_buffer_type();
++    ggml_backend_buffer_type_t buft_repack = find_repack_buft(ggml_backend_get_device(cpu));
++    if (!buft_repack) {
++        ggml_backend_free(cpu);
++        return;
++    }
++
++    std::mt19937 rng(12345 + (uint32_t) (K + N * 7 + M * 13 + ne12 * 31 + ne13 * 61));
++    std::uniform_real_distribution<float> udist(-1.5f, 1.5f);
++    std::vector<float> act((size_t) (K * M * ne12 * ne13));
++    for (float & v : act) v = udist(rng);
++
++    auto run_one = [&](ggml_backend_buffer_type_t w_buft) -> std::vector<float> {
++        ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q2_0, K, N);
++        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, K, M, ne12, ne13);
++        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(w));
++        ggml_backend_tensor_alloc(bw, w, ggml_backend_buffer_get_base(bw));
++        ggml_backend_tensor_set(w, w_blocks.data(), 0, w_blocks.size() * sizeof(block_q2_0_raw));
++
++        ggml_backend_buffer_t bx = ggml_backend_buft_alloc_buffer(buft_plain, ggml_nbytes(x));
++        ggml_backend_tensor_alloc(bx, x, ggml_backend_buffer_get_base(bx));
++        ggml_backend_tensor_set(x, act.data(), 0, act.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, y);
++
++        ggml_gallocr_t alloc = ggml_gallocr_new(buft_plain);
++        ggml_gallocr_alloc_graph(alloc, gf);
++        const enum ggml_status st = ggml_backend_graph_compute(cpu, gf);
++        CHECK(st == GGML_STATUS_SUCCESS, "%s: compute failed", name);
++
++        std::vector<float> out((size_t) ggml_nelements(y));
++        ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
++
++        ggml_gallocr_free(alloc);
++        ggml_backend_buffer_free(bx);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++        return out;
++    };
++
++    std::vector<float> ref = run_one(buft_plain);
++    std::vector<float> got = run_one(buft_repack);
++
++    float max_abs = 0.0f;
++    float max_rel = 0.0f;
++    bool  all_bit_exact = true;
++    for (size_t i = 0; i < ref.size(); ++i) {
++        CHECK(std::isfinite(got[i]), "%s: non-finite output at %zu", name, i);
++        const float diff = fabsf(got[i] - ref[i]);
++        const float rel  = diff / std::max(1.0f, fabsf(ref[i]));
++        if (diff > max_abs) max_abs = diff;
++        if (rel  > max_rel) max_rel = rel;
++        uint32_t ua, ub;
++        memcpy(&ua, &ref[i], 4);
++        memcpy(&ub, &got[i], 4);
++        if (ua != ub) all_bit_exact = false;
++    }
++
++    if (expect_exact) {
++        CHECK(all_bit_exact || max_abs <= 1e-5f,
++              "%s: expected lossless fallback, got max_abs=%g max_rel=%g", name, max_abs, max_rel);
++    } else {
++        CHECK(max_abs <= tol_abs || max_rel <= tol_rel,
++              "%s: mismatch max_abs=%g (tol=%g) max_rel=%g (tol=%g)", name, max_abs, tol_abs, max_rel, tol_rel);
++    }
++
++    ggml_backend_free(cpu);
++}
++
++static std::vector<block_q2_0_raw> make_ternary_q2_0(int64_t K, int64_t N, uint32_t seed, bool shared_128_scale) {
++    const int64_t nb64 = K / 64;
++    std::vector<block_q2_0_raw> w((size_t) (N * nb64));
++    std::mt19937 rng(seed);
++    std::uniform_int_distribution<int> cdist(0, 2); // pure ternary {-1, 0, +1}
++    std::uniform_real_distribution<float> sdist(0.02f, 0.25f);
++    for (int64_t r = 0; r < N; ++r) {
++        for (int64_t b = 0; b < nb64; ++b) {
++            auto & blk = w[(size_t) (r * nb64 + b)];
++            if (shared_128_scale && (b & 1)) {
++                blk.d = w[(size_t) (r * nb64 + b - 1)].d;
++            } else {
++                blk.d = ggml_fp32_to_fp16(sdist(rng));
++            }
++            memset(blk.qs, 0, sizeof(blk.qs));
++            for (int e = 0; e < 64; ++e) {
++                set_q2_code(blk, e, cdist(rng));
++            }
++        }
++    }
++    return w;
++}
++
++static bool has_x86_fast6_repack() {
++#if defined(__x86_64__) || defined(_M_X64)
++    const char * fe = getenv("TRITSPEED_FAST");
++    return fe && atoi(fe) == 6 && ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c();
++#else
++    return false;
++#endif
++}
++
++static void test_fast6_repack() {
++    if (!cpu_supports_q2_0_repack()) {
++        printf("Skipping FAST=6 (q2_0_ptq1a) repack tests (CPU_REPACK Q2_0 traits unavailable)\n");
++        return;
++    }
++    printf("Running FAST=6 (q2_0_ptq1a) tests...\n");
++
++    // Pure ternary, odd panel count np=1 (N=8) and multi-panel (N=24), across M=1,2,5,9,17
++    {
++        auto w8 = make_ternary_q2_0(512, 8, 101, true);
++        for (int64_t M : { 1, 2, 5, 9, 17 }) {
++            run_repack_mul_mat_case("fast6_pure_np1", 512, 8, M, 1, 1, w8, false, 2e-3f, 2e-2f);
++        }
++        auto w24 = make_ternary_q2_0(512, 24, 102, true);
++        for (int64_t M : { 1, 4, 11 }) {
++            run_repack_mul_mat_case("fast6_pure_np3", 512, 24, M, 1, 1, w24, false, 2e-3f, 2e-2f);
++        }
++    }
++
++    // 3D/4D broadcast: ne12 = 3 always; ne13 = 2 only when x86 FAST=6 is active (stock 4x8/Arm repack asserts ne13==1)
++    const bool fast6_x86 = has_x86_fast6_repack();
++    {
++        auto w16 = make_ternary_q2_0(512, 16, 103, true);
++        run_repack_mul_mat_case("fast6_3d_broadcast", 512, 16, 4, 3, 1, w16, false, 2e-3f, 2e-2f);
++        if (fast6_x86) {
++            run_repack_mul_mat_case("fast6_4d_broadcast", 512, 16, 4, 3, 2, w16, false, 2e-3f, 2e-2f);
++        }
++    }
++
++    // K=384: panel_stride exceeds raw 8-row Q2_0 size -> must NOT abort, must fall back cleanly (including 4D ne13 > 1 under x86 FAST=6)
++    {
++        auto w384 = make_ternary_q2_0(384, 8, 104, true);
++        run_repack_mul_mat_case("fast6_k384_fallback", 384, 8, 3, 1, 1, w384, true, 0.0f, 0.0f);
++        if (fast6_x86) {
++            run_repack_mul_mat_case("fast6_k384_4d_fallback", 384, 8, 2, 2, 2, w384, true, 0.0f, 0.0f);
++        }
++    }
++
++    // Legal Q2_0 with code 3 (+2*d) -> must fall back losslessly to 4x8 (including 4D ne13 > 1 under x86 FAST=6)
++    {
++        auto w_c3 = make_ternary_q2_0(512, 16, 105, true);
++        set_q2_code(w_c3[7], 19, 3);
++        run_repack_mul_mat_case("fast6_code11_fallback", 512, 16, 4, 1, 1, w_c3, true, 0.0f, 0.0f);
++        if (fast6_x86) {
++            run_repack_mul_mat_case("fast6_code11_4d_fallback", 512, 16, 2, 2, 2, w_c3, true, 0.0f, 0.0f);
++        }
++    }
++
++    // Transposed (non-contiguous dim-0) src1 under x86 FAST=6 (both pure ternary and code-11 fallback)
++    {
++        if (fast6_x86) {
++            auto run_transposed = [&](const char * name, const std::vector<block_q2_0_raw> & w_blocks, bool expect_exact) {
++                const int64_t K = 512, N = 8, M = 2;
++                ggml_backend_t cpu = ggml_backend_cpu_init();
++                ggml_backend_cpu_set_n_threads(cpu, 4);
++                ggml_backend_buffer_type_t buft_plain  = ggml_backend_cpu_buffer_type();
++                ggml_backend_buffer_type_t buft_repack = find_repack_buft(ggml_backend_get_device(cpu));
++                CHECK(buft_repack != nullptr, "%s: repack buft missing", name);
++
++                std::vector<float> act_t((size_t) (K * M));
++                std::vector<float> act_contig((size_t) (K * M));
++                for (int64_t i = 0; i < K; ++i) {
++                    act_t[(size_t) (i * M + 0)] = 1.0f;
++                    act_t[(size_t) (i * M + 1)] = 0.0f;
++                    act_contig[(size_t) (0 * K + i)] = 1.0f;
++                    act_contig[(size_t) (1 * K + i)] = 0.0f;
++                }
++
++                auto eval_one = [&](ggml_backend_buffer_type_t w_buft, bool use_transpose) -> std::vector<float> {
++                    ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++                    ggml_context * ctx = ggml_init(ip);
++                    ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q2_0, K, N);
++                    ggml_tensor * x0 = use_transpose
++                        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, K)
++                        : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
++                    ggml_tensor * x  = use_transpose ? ggml_transpose(ctx, x0) : x0;
++                    ggml_tensor * y  = ggml_mul_mat(ctx, w, x);
++
++                    ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(w));
++                    ggml_backend_tensor_alloc(bw, w, ggml_backend_buffer_get_base(bw));
++                    ggml_backend_tensor_set(w, w_blocks.data(), 0, w_blocks.size() * sizeof(block_q2_0_raw));
++
++                    ggml_backend_buffer_t bx = ggml_backend_buft_alloc_buffer(buft_plain, ggml_nbytes(x0));
++                    ggml_backend_tensor_alloc(bx, x0, ggml_backend_buffer_get_base(bx));
++                    const auto & src_act = use_transpose ? act_t : act_contig;
++                    ggml_backend_tensor_set(x0, src_act.data(), 0, src_act.size() * sizeof(float));
++
++                    ggml_cgraph * gf = ggml_new_graph(ctx);
++                    ggml_build_forward_expand(gf, y);
++                    ggml_gallocr_t alloc = ggml_gallocr_new(buft_plain);
++                    ggml_gallocr_alloc_graph(alloc, gf);
++                    CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s: compute failed", name);
++
++                    std::vector<float> out((size_t) ggml_nelements(y));
++                    ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
++                    ggml_gallocr_free(alloc);
++                    ggml_backend_buffer_free(bx);
++                    ggml_backend_buffer_free(bw);
++                    ggml_free(ctx);
++                    return out;
++                };
++
++                auto ref = eval_one(buft_plain, false);
++                auto got = eval_one(buft_repack, true);
++                float max_abs = 0.0f;
++                for (size_t i = 0; i < ref.size(); ++i) {
++                    CHECK(std::isfinite(got[i]), "%s: non-finite output at %zu", name, i);
++                    max_abs = std::max(max_abs, fabsf(ref[i] - got[i]));
++                }
++                CHECK(max_abs <= (expect_exact ? 1e-5f : 2e-2f),
++                      "%s: transposed src1 mismatch max_abs=%g (ref[0]=%g got[0]=%g ref[N]=%g got[N]=%g)",
++                      name, max_abs, ref[0], got[0], ref[N], got[N]);
++                ggml_backend_free(cpu);
++            };
++            auto wt = make_ternary_q2_0(512, 8, 108, true);
++            run_transposed("fast6_transposed_pure", wt, false);
++            set_q2_code(wt[0], 0, 3);
++            run_transposed("fast6_transposed_fallback", wt, true);
++        }
++    }
++
++    // Legal Q2_0 with differing per-64 scales (s0.d != s1.d) -> must fall back losslessly to 4x8
++    {
++        auto w_sc = make_ternary_q2_0(512, 16, 106, false);
++        w_sc[0].d = ggml_fp32_to_fp16(1.0f);
++        w_sc[1].d = ggml_fp32_to_fp16(2.0f);
++        run_repack_mul_mat_case("fast6_diff_scale_fallback", 512, 16, 4, 1, 1, w_sc, true, 0.0f, 0.0f);
++    }
++
++    // 3D MUL_MAT_ID: must NOT select q2_0_ptq1a (2D-only) and must match plain CPU
++    {
++        const int64_t K = 512, N = 16, n_exp = 3, n_used = 2, n_tok = 3;
++        std::vector<block_q2_0_raw> w3d;
++        for (int64_t e = 0; e < n_exp; ++e) {
++            auto we = make_ternary_q2_0(K, N, 200 + (uint32_t) e, true);
++            w3d.insert(w3d.end(), we.begin(), we.end());
++        }
++        std::mt19937 rng(303);
++        std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
++        std::vector<float> act((size_t) (K * n_tok));
++        for (float & v : act) v = udist(rng);
++        std::vector<int32_t> ids = { 0, 2, 1, 0, 2, 1 };
++
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(cpu, 4);
++        ggml_backend_buffer_type_t buft_plain  = ggml_backend_cpu_buffer_type();
++        ggml_backend_buffer_type_t buft_repack = find_repack_buft(ggml_backend_get_device(cpu));
++        CHECK(buft_repack != nullptr, "CPU_REPACK buffer type unavailable");
++
++        auto run_id = [&](ggml_backend_buffer_type_t w_buft) -> std::vector<float> {
++            ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_tensor * w  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q2_0, K, N, n_exp);
++            ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
++            ggml_tensor * id = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
++            ggml_tensor * y  = ggml_mul_mat_id(ctx, w, x, id);
++
++            ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(w));
++            ggml_backend_tensor_alloc(bw, w, ggml_backend_buffer_get_base(bw));
++            ggml_backend_tensor_set(w, w3d.data(), 0, w3d.size() * sizeof(block_q2_0_raw));
++
++            ggml_backend_buffer_t bx = ggml_backend_buft_alloc_buffer(buft_plain, ggml_nbytes(x));
++            ggml_backend_tensor_alloc(bx, x, ggml_backend_buffer_get_base(bx));
++            ggml_backend_tensor_set(x, act.data(), 0, act.size() * sizeof(float));
++
++            ggml_backend_buffer_t bi = ggml_backend_buft_alloc_buffer(buft_plain, ggml_nbytes(id));
++            ggml_backend_tensor_alloc(bi, id, ggml_backend_buffer_get_base(bi));
++            ggml_backend_tensor_set(id, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++            ggml_cgraph * gf = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, y);
++            ggml_gallocr_t alloc = ggml_gallocr_new(buft_plain);
++            ggml_gallocr_alloc_graph(alloc, gf);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "mul_mat_id compute failed");
++
++            std::vector<float> out((size_t) ggml_nelements(y));
++            ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
++            ggml_gallocr_free(alloc);
++            ggml_backend_buffer_free(bi);
++            ggml_backend_buffer_free(bx);
++            ggml_backend_buffer_free(bw);
++            ggml_free(ctx);
++            return out;
++        };
++
++        auto ref = run_id(buft_plain);
++        auto got = run_id(buft_repack);
++        float max_abs = 0.0f;
++        for (size_t i = 0; i < ref.size(); ++i) {
++            CHECK(std::isfinite(got[i]), "fast6_3d_mul_mat_id: non-finite output at %zu", i);
++            max_abs = std::max(max_abs, fabsf(ref[i] - got[i]));
++        }
++        CHECK(max_abs <= 1e-5f, "fast6_3d_mul_mat_id mismatch: max_abs=%g", max_abs);
++        ggml_backend_free(cpu);
++    }
++}
++
++// ============================================================================
++// 2. Fused GQA Attention + GGML_TYPE_Q8_K tests
++// ============================================================================
++
++static void test_attention_regressions() {
++    printf("Running fused attention + Q8_K regression tests...\n");
++
++    // 2a: F16 attention with reordered KV rows (src[5]) and mask
++    {
++        const int64_t D = 64, n_kv = 4, n_q = 1, n_h = 2, n_hkv = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_h, 1);
++        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
++        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
++
++        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 0.0f;
++        for (int64_t r = 0; r < n_kv; ++r) {
++            for (int64_t d = 0; d < D; ++d) {
++                ((ggml_fp16_t *) k->data)[r * D + d] = ggml_fp32_to_fp16(0.0f);
++                ((ggml_fp16_t *) v->data)[r * D + d] = ggml_fp32_to_fp16((float) (r == 3 ? 9.0f : 1.0f));
++            }
++        }
++        // Only logical position 0 is visible; rows[0] points to physical row 3 (value 9.0)
++        ((ggml_fp16_t *) mask->data)[0] = ggml_fp32_to_fp16(0.0f);
++        ((ggml_fp16_t *) mask->data)[1] = ggml_fp32_to_fp16(-INFINITY);
++        ((ggml_fp16_t *) mask->data)[2] = ggml_fp32_to_fp16(-INFINITY);
++        ((ggml_fp16_t *) mask->data)[3] = ggml_fp32_to_fp16(-INFINITY);
++        ((int32_t *) rows->data)[0] = 3;
++        ((int32_t *) rows->data)[1] = 2;
++        ((int32_t *) rows->data)[2] = 1;
++        ((int32_t *) rows->data)[3] = 0;
++
++        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, 1.0f, 0.0f, 0.0f);
++        ggml_cgraph * gf  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto ref = eval_graph_cpu(gf, out, 2, true);
++        auto got = eval_graph_cpu(gf, out, 2, false);
++        CHECK(fabsf(got[0] - 9.0f) < 1e-3f && fabsf(got[0] - ref[0]) < 1e-4f,
++              "attn_kv_rows: expected 9.0, ref=%g got=%g", ref[0], got[0]);
++        ggml_free(ctx);
++    }
++
++    // 2b: F16 attention with indexed bias (src[6..7])
++    {
++        const int64_t D = 64, n_kv = 2, n_q = 1, n_h = 2, n_hkv = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_h, 1);
++        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
++        ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, n_h, n_q);
++        ggml_tensor * bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_q);
++
++        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 0.0f;
++        for (int64_t r = 0; r < n_kv; ++r) {
++            ((ggml_fp16_t *) mask->data)[r] = ggml_fp32_to_fp16(0.0f);
++            for (int64_t d = 0; d < D; ++d) {
++                ((ggml_fp16_t *) k->data)[r * D + d] = ggml_fp32_to_fp16(0.0f);
++                ((ggml_fp16_t *) v->data)[r * D + d] = ggml_fp32_to_fp16(r == 0 ? 3.0f : 7.0f);
++            }
++        }
++        for (int64_t h = 0; h < n_h; ++h) {
++            ((float *) bias->data)[h * 2 + 0] = -100.0f;
++            ((float *) bias->data)[h * 2 + 1] = +100.0f;
++        }
++        ((int32_t *) bidx->data)[0] = 0;
++        ((int32_t *) bidx->data)[1] = 1;
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
++        ggml_flash_attn_ext_set_bias(out, bias, bidx);
++        ggml_cgraph * gf  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto ref = eval_graph_cpu(gf, out, 2, true);
++        auto got = eval_graph_cpu(gf, out, 2, false);
++        CHECK(fabsf(got[0] - 7.0f) < 1e-3f && fabsf(got[0] - ref[0]) < 1e-4f,
++              "attn_indexed_bias: expected 7.0, ref=%g got=%g", ref[0], got[0]);
++        ggml_free(ctx);
++    }
++
++    // 2c: F16 attention with NaN in masked K and masked V
++    {
++        const int64_t D = 64, n_kv = 4, n_q = 1, n_h = 2, n_hkv = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_h, 1);
++        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
++
++        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 0.25f;
++        for (int64_t r = 0; r < n_kv; ++r) {
++            for (int64_t d = 0; d < D; ++d) {
++                const float kv = (r == 1) ? NAN : 1.0f;
++                const float vv = (r == 1) ? NAN : 1.0f;
++                ((ggml_fp16_t *) k->data)[r * D + d] = ggml_fp32_to_fp16(kv);
++                ((ggml_fp16_t *) v->data)[r * D + d] = ggml_fp32_to_fp16(vv);
++            }
++        }
++        ((ggml_fp16_t *) mask->data)[0] = ggml_fp32_to_fp16(0.0f);
++        ((ggml_fp16_t *) mask->data)[1] = ggml_fp32_to_fp16(-INFINITY);
++        ((ggml_fp16_t *) mask->data)[2] = ggml_fp32_to_fp16(0.0f);
++        ((ggml_fp16_t *) mask->data)[3] = ggml_fp32_to_fp16(-INFINITY);
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.125f, 0.0f, 0.0f);
++        ggml_cgraph * gf  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto ref = eval_graph_cpu(gf, out, 2, true);
++        auto got = eval_graph_cpu(gf, out, 2, false);
++        CHECK(std::isfinite(got[0]) && fabsf(got[0] - 1.0f) < 1e-3f && fabsf(got[0] - ref[0]) < 1e-4f,
++              "attn_masked_nan_f16: expected 1.0, ref=%g got=%g", ref[0], got[0]);
++        ggml_free(ctx);
++    }
++
++    // 2d: AVX2 Q8_K attention with extreme adjacent [-127, 127] codes (checks zero vpmaddubsw saturation!)
++    // Also includes a masked NaN scale key (row 2) to verify Q8_K masked NaN isolation.
++    {
++        const int64_t D = 256, n_kv = 3, n_q = 1, n_h = 2, n_hkv = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32,  D, n_q, n_h, 1);
++        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_K, D, n_kv, n_hkv, 1);
++        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_K, D, n_kv, n_hkv, 1);
++        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,  n_kv, n_q, 1, 1);
++
++        // Q = all +1.0 -> quantizes to all +127 (worst-case saturation if vpmaddubsw is used!)
++        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 1.0f;
++
++        std::vector<float> kf((size_t) (n_kv * D), 0.0f);
++        std::vector<float> vf((size_t) (n_kv * D), 0.0f);
++        // Key 0: all +1/256 -> dot(Q, K0) = 1.0, V0 = 1.0
++        // Key 1: all 0.0    -> dot(Q, K1) = 0.0, V1 = 0.0
++        // Key 2: masked out, NaN
++        for (int64_t d = 0; d < D; ++d) {
++            kf[0 * D + d] = 1.0f / (float) D;
++            vf[0 * D + d] = 1.0f;
++            kf[1 * D + d] = 0.0f;
++            vf[1 * D + d] = 0.0f;
++            kf[2 * D + d] = NAN;
++            vf[2 * D + d] = NAN;
++        }
++        const auto * q8k_traits = ggml_get_type_traits(GGML_TYPE_Q8_K);
++        CHECK(q8k_traits->to_float != nullptr, "Q8_K to_float must be registered");
++        CHECK(q8k_traits->from_float_ref != nullptr, "Q8_K from_float_ref must be registered");
++        // Verify zero-block quantization initializes all bytes including bsums via both from_float_ref and CPU from_float (ggml_cpy)
++        {
++            std::vector<float> zf(256, 0.0f);
++            std::vector<uint8_t> zb(ggml_type_size(GGML_TYPE_Q8_K), 0xA5);
++            q8k_traits->from_float_ref(zf.data(), zb.data(), 256);
++            int nonzero = 0;
++            for (uint8_t b : zb) {
++                if (b != 0) nonzero++;
++            }
++            CHECK(nonzero == 0, "Q8_K from_float_ref zero block must initialize all %zu bytes (left %d non-zero)", zb.size(), nonzero);
++
++            ggml_tensor * z_src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
++            ggml_tensor * z_dst = ggml_new_tensor_1d(ctx, GGML_TYPE_Q8_K, 256);
++            memset(z_src->data, 0, ggml_nbytes(z_src));
++            memset(z_dst->data, 0xA5, ggml_nbytes(z_dst));
++            ggml_tensor * z_cpy = ggml_cpy(ctx, z_src, z_dst);
++            ggml_cgraph * z_gf  = ggml_new_graph(ctx);
++            ggml_build_forward_expand(z_gf, z_cpy);
++            struct ggml_cplan z_plan = ggml_graph_plan(z_gf, 1, nullptr);
++            std::vector<uint8_t> z_work(z_plan.work_size + 64, 0);
++            z_plan.work_data = z_work.data();
++            CHECK(ggml_graph_compute(z_gf, &z_plan) == GGML_STATUS_SUCCESS, "Q8_K CPU from_float zero block compute failed");
++            int nonzero_cpu = 0;
++            const uint8_t * z_bytes = (const uint8_t *) z_dst->data;
++            for (size_t i = 0; i < ggml_nbytes(z_dst); ++i) {
++                if (z_bytes[i] != 0) nonzero_cpu++;
++            }
++            CHECK(nonzero_cpu == 0, "Q8_K CPU from_float zero block must initialize all %zu bytes (left %d non-zero)", ggml_nbytes(z_dst), nonzero_cpu);
++        }
++        q8k_traits->from_float_ref(kf.data(), k->data, n_kv * D);
++        q8k_traits->from_float_ref(vf.data(), v->data, n_kv * D);
++        // Inject explicit NaN scales into the masked key/value block (block 2) and assert the precondition,
++        // since from_float_ref maps an all-NaN input row to a zero block (amax == 0).
++        {
++            const size_t q8k_sz = ggml_type_size(GGML_TYPE_Q8_K);
++            const float nan_val = NAN;
++            memcpy((uint8_t *) k->data + 2 * q8k_sz, &nan_val, sizeof(float));
++            memcpy((uint8_t *) v->data + 2 * q8k_sz, &nan_val, sizeof(float));
++            float kd2 = 0.0f, vd2 = 0.0f;
++            memcpy(&kd2, (const uint8_t *) k->data + 2 * q8k_sz, sizeof(float));
++            memcpy(&vd2, (const uint8_t *) v->data + 2 * q8k_sz, sizeof(float));
++            CHECK(std::isnan(kd2) && std::isnan(vd2), "Q8_K masked block 2 must carry NaN scales");
++        }
++
++        ((ggml_fp16_t *) mask->data)[0] = ggml_fp32_to_fp16(0.0f);
++        ((ggml_fp16_t *) mask->data)[1] = ggml_fp32_to_fp16(0.0f);
++        ((ggml_fp16_t *) mask->data)[2] = ggml_fp32_to_fp16(-INFINITY);
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
++        ggml_cgraph * gf  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto ref = eval_graph_cpu(gf, out, 2, true);
++        auto got = eval_graph_cpu(gf, out, 2, false);
++        const float expected = 1.0f / (1.0f + expf(-1.0f)); // 0.7310586
++        CHECK(std::isfinite(got[0]) && fabsf(got[0] - expected) < 5e-3f && fabsf(got[0] - ref[0]) < 5e-3f,
++              "attn_q8_K_no_sat: expected=%g ref=%g got=%g", expected, ref[0], got[0]);
++        ggml_free(ctx);
++    }
++
++    // 2e: Q8_K -> F32 ggml_cpy (K-shift dequantization path) + mixed Q8_K/F16 + sinks fallback
++    {
++        const int64_t D = 256, n_kv = 4, n_q = 1, n_h = 2, n_hkv = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * src_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_kv);
++        ggml_tensor * dst_q8k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_K, D, n_kv);
++        ggml_tensor * back_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_kv);
++
++        for (int64_t i = 0; i < D * n_kv; ++i) {
++            ((float *) src_f32->data)[i] = sinf((float) i * 0.17f) * 2.0f;
++        }
++        ggml_tensor * q_op = ggml_cpy(ctx, src_f32, dst_q8k);
++        ggml_tensor * d_op = ggml_cpy(ctx, q_op, back_f32);
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, d_op);
++
++        auto got = eval_graph_cpu(gf, d_op, 2, false);
++        float max_err = 0.0f;
++        for (int64_t i = 0; i < D * n_kv; ++i) {
++            CHECK(std::isfinite(got[(size_t) i]), "q8_K_cpy_roundtrip: non-finite at %lld", (long long) i);
++            max_err = std::max(max_err, fabsf(got[(size_t) i] - ((float *) src_f32->data)[i]));
++        }
++        CHECK(max_err < 0.05f, "q8_K_cpy_roundtrip (K-shift): max_err=%g", max_err);
++
++        // CPU GET_ROWS on Q8_K tensor (sparse K/V gather path)
++        {
++            ggml_tensor * r_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
++            ((int32_t *) r_ids->data)[0] = 2;
++            ((int32_t *) r_ids->data)[1] = 0;
++            ggml_tensor * g_op = ggml_get_rows(ctx, dst_q8k, r_ids);
++            ggml_cgraph * gf_g = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf_g, g_op);
++            auto got_g = eval_graph_cpu(gf_g, g_op, 2, false);
++            float max_g_err = 0.0f;
++            const int32_t picked[2] = { 2, 0 };
++            for (int r = 0; r < 2; ++r) {
++                for (int64_t d = 0; d < D; ++d) {
++                    const float gv = got_g[(size_t) (r * D + d)];
++                    CHECK(std::isfinite(gv), "q8_K_get_rows: non-finite at (%d,%lld)", r, (long long) d);
++                    max_g_err = std::max(max_g_err, fabsf(gv - ((float *) src_f32->data)[picked[r] * D + d]));
++                }
++            }
++            CHECK(max_g_err < 0.05f, "q8_K_get_rows: max_err=%g", max_g_err);
++        }
++
++        // Mixed K=Q8_K, V=F16 with sinks -> must fall back cleanly to stock flash_attn_ext
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_h, 1);
++        ggml_tensor * k = ggml_reshape_4d(ctx, dst_q8k, D, n_kv, n_hkv, 1);
++        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
++        ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_h);
++        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 0.1f;
++        for (int64_t i = 0; i < ggml_nelements(v); ++i) ((ggml_fp16_t *) v->data)[i] = ggml_fp32_to_fp16(1.0f);
++        for (int64_t i = 0; i < n_h; ++i) ((float *) sinks->data)[i] = 0.5f;
++
++        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
++        ggml_flash_attn_ext_set_sinks(out, sinks);
++        ggml_cgraph * gf2 = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf2, out);
++
++        auto ref2 = eval_graph_cpu(gf2, out, 2, true);
++        auto got2 = eval_graph_cpu(gf2, out, 2, false);
++        float max_diff = 0.0f;
++        for (size_t i = 0; i < ref2.size(); ++i) {
++            CHECK(std::isfinite(got2[i]), "mixed_q8k_f16_sinks: non-finite");
++            max_diff = std::max(max_diff, fabsf(ref2[i] - got2[i]));
++        }
++        CHECK(max_diff < 1e-4f, "mixed_q8k_f16_sinks: max_diff=%g", max_diff);
++        ggml_free(ctx);
++    }
++
++    // 2f: Multi-chunk (>1024 KV) merging + planned workspace in both split-KV and rows modes (F16 & Q8_K)
++    for (int kv_kind = 0; kv_kind < 2; ++kv_kind) {
++        const ggml_type kv_type = kv_kind == 0 ? GGML_TYPE_F16 : GGML_TYPE_Q8_K;
++        const int64_t D = 256, n_kv = 1100, n_hkv = 2, G = 4, n_h = n_hkv * G;
++        const int64_t q_lens[2] = { 2, 16 }; // M=2 -> split-KV (M*G=8<=48); M=16 -> rows mode (M*G=64>48)
++        for (int mi = 0; mi < 2; ++mi) {
++            const int64_t n_q = q_lens[mi];
++            std::vector<uint8_t> mem(32 * 1024 * 1024);
++            ggml_init_params ip = { mem.size(), mem.data(), false };
++            ggml_context * ctx = ggml_init(ip);
++
++            ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_h, 1);
++            ggml_tensor * k    = ggml_new_tensor_4d(ctx, kv_type, D, n_kv, n_hkv, 1);
++            ggml_tensor * v    = ggml_new_tensor_4d(ctx, kv_type, D, n_kv, n_hkv, 1);
++            ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
++
++            for (int64_t i = 0; i < ggml_nelements(q); ++i) {
++                const int64_t d = i % D;
++                ((float *) q->data)[i] = 0.25f + 0.15f * sinf((float) (i * 13 + 7) * 0.031f) + (d < 64 ? 0.35f : 0.0f);
++            }
++            std::vector<float> kf((size_t) D), vf((size_t) D);
++            for (int64_t h = 0; h < n_hkv; ++h) {
++                for (int64_t t = 0; t < n_kv; ++t) {
++                    const bool in_chunk1 = t >= 1024;
++                    for (int64_t d = 0; d < D; ++d) {
++                        const int64_t idx = (h * n_kv + t) * D + d;
++                        // Give chunk 1 strong Q·K alignment and distinct V so dropping chunk 1 shifts outputs by > 1.0
++                        kf[(size_t) d] = (in_chunk1 && d < 64 ? 0.75f : 0.0f) + cosf((float) (idx * 7 + 3) * 0.019f) * 0.35f;
++                        vf[(size_t) d] = (in_chunk1 ? 3.5f : -1.0f) + sinf((float) (idx * 11 + 5) * 0.023f) * 0.25f;
++                    }
++                    char * kp = (char *) k->data + h * k->nb[2] + t * k->nb[1];
++                    char * vp = (char *) v->data + h * v->nb[2] + t * v->nb[1];
++                    if (kv_type == GGML_TYPE_F16) {
++                        ggml_fp32_to_fp16_row(kf.data(), (ggml_fp16_t *) kp, D);
++                        ggml_fp32_to_fp16_row(vf.data(), (ggml_fp16_t *) vp, D);
++                    } else {
++                        const size_t kb = ggml_quantize_chunk(GGML_TYPE_Q8_K, kf.data(), kp, 0, 1, D, nullptr);
++                        const size_t vb = ggml_quantize_chunk(GGML_TYPE_Q8_K, vf.data(), vp, 0, 1, D, nullptr);
++                        CHECK(kb == ggml_row_size(GGML_TYPE_Q8_K, D) && vb == ggml_row_size(GGML_TYPE_Q8_K, D),
++                              "q8_K_quantize_chunk: kb=%zu vb=%zu", kb, vb);
++                    }
++                }
++            }
++            for (int64_t i = 0; i < n_q; ++i) {
++                // Make causal-like tail across the 1024-key chunk boundary
++                const int64_t vis = n_kv - n_q + 1 + i;
++                for (int64_t t = 0; t < n_kv; ++t) {
++                    ((ggml_fp16_t *) mask->data)[i * n_kv + t] = ggml_fp32_to_fp16(t < vis ? 0.0f : -INFINITY);
++                }
++            }
++
++            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
++            ggml_cgraph * gf  = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, out);
++
++            auto ref = eval_graph_cpu(gf, out, 4, true);
++            // Poison destination buffer with NaN so any skipped head/row in the optimized kernel fails
++            std::fill_n((float *) out->data, ggml_nelements(out), std::numeric_limits<float>::quiet_NaN());
++            auto got = eval_graph_cpu(gf, out, 4, false);
++            float max_diff = 0.0f;
++            for (size_t i = 0; i < ref.size(); ++i) {
++                CHECK(std::isfinite(got[i]), "attn_multichunk(%s,M=%lld): non-finite at %zu",
++                      ggml_type_name(kv_type), (long long) n_q, i);
++                max_diff = std::max(max_diff, fabsf(ref[i] - got[i]));
++            }
++            CHECK(max_diff < 2e-3f, "attn_multichunk(%s,M=%lld): max_diff=%g",
++                  ggml_type_name(kv_type), (long long) n_q, max_diff);
++            ggml_free(ctx);
++        }
++    }
++}
++
++// ============================================================================
++// 3. K6 / X1 graph fusion & GDN regression tests
++// ============================================================================
++
++static void test_k6_x1_regressions() {
++    printf("Running K6/X1 graph fusion regression tests...\n");
++
++    // 3a: K6 FWHT chain with RMS_NORM marked GGML_TENSOR_FLAG_OUTPUT
++    {
++        const int64_t D = 64, blk = 64;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * sg  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, blk, blk);
++        ggml_set_name(rot, "prism.hadamard.64");
++
++        for (int64_t i = 0; i < D; ++i) {
++            ((float *) x->data)[i]  = 1.0f;
++            ((float *) w->data)[i]  = 1.0f;
++            ((float *) sg->data)[i] = 1.0f;
++        }
++        const float sc = 1.0f / sqrtf((float) blk);
++        for (int64_t r = 0; r < blk; ++r) {
++            for (int64_t c = 0; c < blk; ++c) {
++                uint32_t p = (uint32_t) (r & c);
++                p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
++                ((float *) rot->data)[r * blk + c] = (p & 1) ? -sc : sc;
++            }
++        }
++
++        ggml_tensor * rms = ggml_rms_norm(ctx, x, 1e-6f);
++        ggml_set_output(rms); // intermediate node explicitly requested as graph output!
++        ggml_tensor * mul = ggml_mul(ctx, rms, w);
++        ggml_tensor * ms  = ggml_mul(ctx, mul, sg);
++        ggml_tensor * r3  = ggml_reshape_2d(ctx, ms, blk, 1);
++        ggml_tensor * out = ggml_mul_mat(ctx, rot, r3);
++        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        // Zero rms buffer before running optimized path
++        memset(rms->data, 0, ggml_nbytes(rms));
++        auto got_out = eval_graph_cpu(gf, out, 2, false);
++        std::vector<float> got_rms(D);
++        memcpy(got_rms.data(), rms->data, D * sizeof(float));
++
++        memset(rms->data, 0, ggml_nbytes(rms));
++        auto ref_out = eval_graph_cpu(gf, out, 2, true);
++        std::vector<float> ref_rms(D);
++        memcpy(ref_rms.data(), rms->data, D * sizeof(float));
++
++        float err_rms = 0.0f, err_out = 0.0f;
++        for (int64_t i = 0; i < D; ++i) {
++            err_rms = std::max(err_rms, fabsf(got_rms[(size_t) i] - ref_rms[(size_t) i]));
++            err_out = std::max(err_out, fabsf(got_out[(size_t) i] - ref_out[(size_t) i]));
++        }
++        CHECK(fabsf(got_rms[0] - 1.0f) < 1e-4f && err_rms < 1e-5f,
++              "k6_rms_flagged_output: expected rms=1.0, got=%g err=%g", got_rms[0], err_rms);
++        CHECK(err_out < 1e-5f, "k6_rms_flagged_output: fwht err=%g", err_out);
++        ggml_free(ctx);
++    }
++
++    // 3a2: K6 FWHT chain with IN-PLACE RMS_NORM (must NOT skip mutating x in place!)
++    {
++        const int64_t D = 64, blk = 64;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * sg  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, blk, blk);
++
++        for (int64_t i = 0; i < D; ++i) {
++            ((float *) x->data)[i]  = 2.0f;
++            ((float *) w->data)[i]  = 1.0f;
++            ((float *) sg->data)[i] = 1.0f;
++        }
++        const float sc = 1.0f / sqrtf((float) blk);
++        for (int64_t r = 0; r < blk; ++r) {
++            for (int64_t c = 0; c < blk; ++c) {
++                uint32_t p = (uint32_t) (r & c);
++                p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
++                ((float *) rot->data)[r * blk + c] = (p & 1) ? -sc : sc;
++            }
++        }
++
++        ggml_tensor * rms = ggml_rms_norm_inplace(ctx, x, 1e-6f);
++        ggml_tensor * mw  = ggml_mul(ctx, rms, w);
++        ggml_tensor * ms  = ggml_mul(ctx, mw, sg);
++        ggml_tensor * r2  = ggml_reshape_2d(ctx, ms, blk, 1);
++        ggml_tensor * out = ggml_mul_mat(ctx, rot, r2);
++        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto got_out = eval_graph_cpu(gf, out, 2, false);
++        const float got_x0 = ((const float *) x->data)[0];
++        CHECK(fabsf(got_x0 - 1.0f) < 1e-4f,
++              "k6_rms_inplace: x must be mutated in-place to 1.0, got=%g", got_x0);
++        CHECK(fabsf(got_out[0] - 8.0f) < 1e-3f,
++              "k6_rms_inplace: fwht[0] expected 8.0, got=%g", got_out[0]);
++        ggml_free(ctx);
++    }
++
++    // 3b: Graph reading a destination tensor BEFORE scheduled CPYs after a CONCAT (must NOT reorder CPYs)
++    {
++        const int64_t N = 16;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * a    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, N);
++        ggml_tensor * b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, N);
++        ggml_tensor * dst1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, N);
++        ggml_tensor * dst2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, N);
++        ggml_tensor * zero = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, N);
++
++        for (int64_t i = 0; i < 4 * N; ++i) {
++            ((float *) a->data)[i]    = 3.0f;
++            ((float *) b->data)[i]    = 3.0f;
++            ((float *) dst1->data)[i] = 2.0f;
++            ((float *) dst2->data)[i] = 2.0f;
++            ((float *) zero->data)[i] = 0.0f;
++        }
++
++        ggml_tensor * cat  = ggml_concat(ctx, a, b, 0);
++        // Read dst1 BEFORE the later CPY overwrites dst1 with 3.0!
++        ggml_tensor * read_before = ggml_add(ctx, dst1, zero);
++        ggml_set_output(read_before);
++        ggml_tensor * v1   = ggml_view_2d(ctx, cat, 4, N, cat->nb[1], 0);
++        ggml_tensor * v2   = ggml_view_2d(ctx, cat, 4, N, cat->nb[1], 4 * sizeof(float));
++        ggml_tensor * c1   = ggml_cpy(ctx, v1, dst1);
++        ggml_tensor * c2   = ggml_cpy(ctx, v2, dst2);
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, read_before);
++        ggml_build_forward_expand(gf, c1);
++        ggml_build_forward_expand(gf, c2);
++
++        auto got = eval_graph_cpu(gf, read_before, 2, false);
++        CHECK(fabsf(got[0] - 2.0f) < 1e-6f,
++              "x1_no_premature_cpy: expected 2.0 before CPY, got=%g", got[0]);
++        ggml_free(ctx);
++    }
++
++    // 3c: Row-fused GDN (scalar-gate) vs independent scalar reference
++    {
++        const int64_t S = 16, H = 2, n_tok = 3, n_seq = 1;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++
++        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_tok, n_seq);
++        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_tok, n_seq);
++        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_tok, n_seq);
++        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tok, n_seq);
++        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tok, n_seq);
++        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seq);
++
++        std::mt19937 rng(777);
++        std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
++        auto fill = [&](ggml_tensor * t) {
++            for (int64_t i = 0; i < ggml_nelements(t); ++i) ((float *) t->data)[i] = ud(rng);
++        };
++        fill(q); fill(k); fill(v); fill(g); fill(beta); fill(state);
++
++        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
++        ggml_cgraph * gf  = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++
++        auto got = eval_graph_cpu(gf, out, 2, false);
++
++        // Independent scalar reference
++        const float scale = 1.0f / sqrtf((float) S);
++        std::vector<float> ref_attn((size_t) (S * H * n_tok), 0.0f);
++        std::vector<float> ref_st((size_t) (S * S * H), 0.0f);
++        memcpy(ref_st.data(), state->data, ref_st.size() * sizeof(float));
++
++        for (int64_t h = 0; h < H; ++h) {
++            float * st = ref_st.data() + h * S * S;
++            for (int64_t t = 0; t < n_tok; ++t) {
++                const float * qd = (const float *) q->data + (t * H + h) * S;
++                const float * kd = (const float *) k->data + (t * H + h) * S;
++                const float * vd = (const float *) v->data + (t * H + h) * S;
++                const float   gv = ((const float *) g->data)[t * H + h];
++                const float   bv = ((const float *) beta->data)[t * H + h];
++                const float   eg = expf(gv);
++                for (int64_t j = 0; j < S; ++j) {
++                    for (int64_t i = 0; i < S; ++i) st[j * S + i] *= eg;
++                    float dotk = 0.0f;
++                    for (int64_t i = 0; i < S; ++i) dotk += st[j * S + i] * kd[i];
++                    const float dj = (vd[j] - dotk) * bv;
++                    for (int64_t i = 0; i < S; ++i) st[j * S + i] += kd[i] * dj;
++                    float dotq = 0.0f;
++                    for (int64_t i = 0; i < S; ++i) dotq += st[j * S + i] * qd[i];
++                    ref_attn[(size_t) ((t * H + h) * S + j)] = dotq * scale;
++                }
++            }
++        }
++
++        float max_err = 0.0f;
++        for (size_t i = 0; i < ref_attn.size(); ++i) {
++            CHECK(std::isfinite(got[i]), "gdn_rowfused_ref: non-finite attn at %zu", i);
++            max_err = std::max(max_err, fabsf(got[i] - ref_attn[i]));
++        }
++        for (size_t i = 0; i < ref_st.size(); ++i) {
++            CHECK(std::isfinite(got[ref_attn.size() + i]), "gdn_rowfused_ref: non-finite state at %zu", i);
++            max_err = std::max(max_err, fabsf(got[ref_attn.size() + i] - ref_st[i]));
++        }
++        CHECK(max_err < 1e-5f, "gdn_rowfused_ref: max_err=%g", max_err);
++        ggml_free(ctx);
++    }
++}
++
++// ============================================================================
++// 4. Multi-slot (--no-kv-unified) context initialization & workspace accounting
++// ============================================================================
++
++static void test_multislot_kv_init() {
++    printf("Running multi-slot (--no-kv-unified) context init & workspace tests...\n");
++
++    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
++    const std::filesystem::path gguf_path =
++        std::filesystem::temp_directory_path() / ("test-openset-opt-tiny-" + std::to_string(stamp) + ".gguf");
++
++    struct temp_file_guard {
++        std::filesystem::path path;
++        ~temp_file_guard() {
++            std::error_code ec;
++            std::filesystem::remove(path, ec);
++        }
++    } guard { gguf_path };
++
++    // Build a tiny 1-layer F32 Llama GGUF (V=32, D=64, FFN=128, H=2, HKV=2)
++    {
++        const int64_t V = 32, D = 64, FFN = 128;
++        std::vector<uint8_t> mem(4 * 1024 * 1024);
++        ggml_init_params ip = { mem.size(), mem.data(), false };
++        ggml_context * ctx = ggml_init(ip);
++        gguf_context * gctx = gguf_init_empty();
++        CHECK(ctx != nullptr && gctx != nullptr, "multislot_tiny_gguf: alloc failed");
++
++        gguf_set_val_str(gctx, "general.architecture", "llama");
++        gguf_set_val_u32(gctx, "llama.block_count", 1);
++        gguf_set_val_u32(gctx, "llama.context_length", 128);
++        gguf_set_val_u32(gctx, "llama.embedding_length", (uint32_t) D);
++        gguf_set_val_u32(gctx, "llama.feed_forward_length", (uint32_t) FFN);
++        gguf_set_val_u32(gctx, "llama.attention.head_count", 2);
++        gguf_set_val_u32(gctx, "llama.attention.head_count_kv", 2);
++        gguf_set_val_f32(gctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++
++        std::vector<std::string> tok_strs((size_t) V);
++        std::vector<const char *> tok_ptrs((size_t) V);
++        std::vector<int32_t> tok_types((size_t) V, 1);
++        for (int64_t i = 0; i < V; ++i) {
++            tok_strs[(size_t) i] = "t" + std::to_string(i);
++            tok_ptrs[(size_t) i] = tok_strs[(size_t) i].c_str();
++        }
++        gguf_set_val_str(gctx, "tokenizer.ggml.model", "gpt2");
++        gguf_set_arr_str(gctx, "tokenizer.ggml.tokens", tok_ptrs.data(), (size_t) V);
++        gguf_set_arr_data(gctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), (size_t) V);
++        const char * merges[1] = { "t0 t1" };
++        gguf_set_arr_str(gctx, "tokenizer.ggml.merges", merges, 1);
++
++        auto add_tensor = [&](const char * name, int64_t ne0, int64_t ne1, float fill) {
++            ggml_tensor * t = ne1 > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1)
++                                      : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
++            ggml_set_name(t, name);
++            float * p = (float *) t->data;
++            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
++                p[i] = fill;
++            }
++            gguf_add_tensor(gctx, t);
++        };
++
++        add_tensor("token_embd.weight",     D,   V,   0.01f);
++        add_tensor("output_norm.weight",    D,   0,   1.0f);
++        add_tensor("output.weight",         D,   V,   0.01f);
++        add_tensor("blk.0.attn_norm.weight",D,   0,   1.0f);
++        add_tensor("blk.0.attn_q.weight",   D,   D,   0.01f);
++        add_tensor("blk.0.attn_k.weight",   D,   D,   0.01f);
++        add_tensor("blk.0.attn_v.weight",   D,   D,   0.01f);
++        add_tensor("blk.0.attn_output.weight", D, D,  0.01f);
++        add_tensor("blk.0.ffn_norm.weight", D,   0,   1.0f);
++        add_tensor("blk.0.ffn_gate.weight", D,   FFN, 0.01f);
++        add_tensor("blk.0.ffn_up.weight",   D,   FFN, 0.01f);
++        add_tensor("blk.0.ffn_down.weight", FFN, D,   0.01f);
++
++        const bool wrote = gguf_write_to_file(gctx, gguf_path.string().c_str(), false);
++        CHECK(wrote, "multislot_tiny_gguf: gguf_write_to_file failed");
++        gguf_free(gctx);
++        ggml_free(ctx);
++        if (!wrote) return;
++    }
++
++    llama_backend_init();
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    llama_model * model = llama_model_load_from_file(gguf_path.string().c_str(), mparams);
++    CHECK(model != nullptr, "multislot_tiny_gguf: llama_model_load_from_file failed");
++    if (!model) {
++        llama_backend_free();
++        return;
++    }
++
++    auto sum_host_compute = [](llama_context * lctx) -> size_t {
++        size_t total = 0;
++        for (const auto & [buft, mb] : llama_get_memory_breakdown(lctx)) {
++            if (ggml_backend_buft_is_host(buft)) {
++                total += mb.compute;
++            }
++        }
++        return total;
++    };
++
++    auto decode_one = [](llama_context * lctx, llama_token tok) -> int32_t {
++        llama_batch_ext * batch = llama_batch_ext_init(lctx);
++        if (!batch) {
++            return -1;
++        }
++        const int32_t idx = llama_batch_ext_add_token(batch, 0, tok);
++        const llama_pos pos = 0;
++        llama_batch_ext_set_pos(batch, idx, &pos);
++        llama_batch_ext_set_output_logits(batch, idx, true);
++        const int32_t rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch);
++        llama_batch_ext_free(batch);
++        return rc;
++    };
++
++    // Case A: --no-kv-unified (kv_unified=false), n_seq_max=2, FA disabled (must not abort + must reflect gen threads)
++    {
++        llama_context_params cparams = llama_context_default_params();
++        cparams.n_ctx           = 128;
++        cparams.n_batch         = 64;
++        cparams.n_ubatch        = 64;
++        cparams.n_seq_max       = 2;
++        cparams.kv_unified      = false;
++        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++        cparams.n_threads       = 1;
++        cparams.n_threads_batch = 1;
++
++        llama_context * lctx = llama_init_from_model(model, cparams);
++        CHECK(lctx != nullptr, "multislot_nonunified_fa0: init failed");
++        if (lctx) {
++            const size_t compute_1t = sum_host_compute(lctx);
++            llama_set_n_threads(lctx, 8, 1);
++            const size_t compute_8t = sum_host_compute(lctx);
++#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) && !defined(__wasi__)
++            CHECK(compute_8t > compute_1t,
++                  "multislot_nonunified_fa0: expected gen-thread workspace growth (1t=%zu, 8t=%zu)",
++                  compute_1t, compute_8t);
++#else
++            CHECK(compute_8t >= compute_1t,
++                  "multislot_nonunified_fa0: unexpected workspace shrink (1t=%zu, 8t=%zu)",
++                  compute_1t, compute_8t);
++#endif
++
++            const int32_t rc = decode_one(lctx, 1);
++            CHECK(rc == 0, "multislot_nonunified_fa0: single-token decode failed (rc=%d)", rc);
++            llama_free(lctx);
++        }
++    }
++
++    // Case B: --no-kv-unified (kv_unified=false), n_seq_max=2, FA enabled
++    {
++        llama_context_params cparams = llama_context_default_params();
++        cparams.n_ctx           = 128;
++        cparams.n_batch         = 64;
++        cparams.n_ubatch        = 64;
++        cparams.n_seq_max       = 2;
++        cparams.kv_unified      = false;
++        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++        cparams.n_threads       = 4;
++        cparams.n_threads_batch = 2;
++
++        llama_context * lctx = llama_init_from_model(model, cparams);
++        CHECK(lctx != nullptr, "multislot_nonunified_fa1: init failed");
++        if (lctx) {
++            const int32_t rc = decode_one(lctx, 1);
++            CHECK(rc == 0, "multislot_nonunified_fa1: single-token decode failed (rc=%d)", rc);
++            llama_free(lctx);
++        }
++    }
++
++    llama_model_free(model);
++    llama_backend_free();
++}
++
++int main() {
++    test_fast6_repack();
++    test_attention_regressions();
++    test_k6_x1_regressions();
++    test_multislot_kv_init();
++
++    printf("test-openset-opt: %d checks, %d failed\n", g_checks, g_failed);
++    return g_failed == 0 ? 0 : 1;
++}
+-- 
+2.56.0
+
