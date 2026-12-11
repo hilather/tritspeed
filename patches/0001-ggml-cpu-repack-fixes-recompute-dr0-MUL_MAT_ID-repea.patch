@@ -1,0 +1,72 @@
+From 4600850f618562a4b23373d31da57ef70436bbed Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:09:34 -0500
+Subject: [PATCH] ggml-cpu: repack fixes (recompute dr0, MUL_MAT_ID
+ repeated-expert row mapping)
+
+---
+ ggml/src/ggml-cpu/repack.cpp | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index f515c57..9e2991d 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -4567,12 +4567,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+                     size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
+                     size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
+ 
+-                    const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
+-                    const int64_t ne12 = op->src[1]->ne[2]; // n_tokens
++                    const int64_t ne02  = op->src[0]->ne[2]; // n_as, n_expert
++                    const int64_t ne12  = op->src[1]->ne[2]; // n_tokens
++                    const int64_t n_ids = op->src[2]->ne[0]; // n_expert_used
+ 
+                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
+ 
+-                    size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
++                    // a token may list the same expert more than once: up to n_ids*ne12 rows per expert
++                    size += sizeof_mmid_row_mapping*ne02*(n_ids*ne12 + 1);
+ 
+                     return true;
+                 }
+@@ -4740,6 +4742,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         // This prevents creating too many tiny chunks that could overlap after alignment
+         const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
+         nchunk0                  = MIN(nchunk0, max_nchunk);
++        // the clamp can lower nchunk0: recompute dr0 so that nchunk0 * dr0 >= nr0 holds by construction
++        dr0                      = (nr0 + nchunk0 - 1) / nchunk0;
+ 
+         if (ith == 0) {
+             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+@@ -4824,15 +4828,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+         GGML_ASSERT(params->wsize >=
+                 (GGML_PAD(nbw3, sizeof(int64_t)) +
+-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
++                 n_as*(n_ids*ne12 + 1)*sizeof(mmid_row_mapping))
+                 );
+ 
+         auto * wdata          = (char *)params->wdata;
+         auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
+ 
+-        // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
++        // total of [n_as][n_ids*ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
+         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
+-        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
++        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][n_ids*ne12]
+ 
+         // src1: float32 => param type
+         for (int64_t i12 = 0; i12 < ne12; ++i12) {
+@@ -4843,7 +4847,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             }
+         }
+ 
+-#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
++#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * n_ids * ne12 + (i1)]
+ 
+         if (ith == 0) {
+             // initialize matrix_row_counts
+-- 
+2.56.0
+

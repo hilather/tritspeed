@@ -1,0 +1,980 @@
+From 74a69651df0c5fed64faa0632d23c698c9827c9e Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:09:34 -0500
+Subject: [PATCH] tests: add test-q2_0-repack and Q2_0 backend-ops coverage
+
+---
+ tests/CMakeLists.txt       |   4 +
+ tests/test-backend-ops.cpp |   6 +
+ tests/test-q2_0-repack.cpp | 927 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 937 insertions(+)
+ create mode 100644 tests/test-q2_0-repack.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9066008..6ca6ec9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -403,6 +403,10 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
++    if (NOT WIN32)
++        # calls ggml-cpu internal repack kernels, which are not exported on Windows
++        llama_build_and_test(test-q2_0-repack.cpp  LABEL "main behavior backend"  LINK ggml)
++    endif()
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7e6c63a..f6d56b1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14094,6 +14094,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_mul_mat_pos(type_a, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
+         }
+     }
++    // Q2_0 at the input widths of the ternary Bonsai models, decode and prompt batch sizes
++    for (int64_t k : {896, 4864, 5120, 6144, 17408}) {
++        for (int64_t n : {1, 2, 3, 7, 8, 32, 512}) {
++            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_0, GGML_TYPE_F32, 64, n, k, {1, 1}, {1, 1}));
++        }
++    }
+     // CUDA few-row MMQ: 1-3 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units (one unit per ring stage)
+     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
+diff --git a/tests/test-q2_0-repack.cpp b/tests/test-q2_0-repack.cpp
+new file mode 100644
+index 0000000..92ae586
+--- /dev/null
++++ b/tests/test-q2_0-repack.cpp
+@@ -0,0 +1,927 @@
++// Q2_0 4x4 (block_q2_0x4, Arm dotprod), 8x8 (block_q2_0x8, Arm i8mm) and 4x8 (block_q2_0x4 with
++// interleave 8, x86 AVX2) repack GEMV/GEMM against the stock Q2_0 dot product, bit for bit.
++//
++// 4x4 and 8x8 keep the float order of the Arm dotprod ggml_vec_dot_q2_0_q8_0 ("Arm order"), 4x8 that of the
++// x86 AVX2 one ("x86 order"). Checks:
++//  - repack layout round trip (repack, then un-repack, gives the original bytes), all layouts
++//  - ggml_quantize_mat_q8_0_4x4/4x8 (the GEMM activations) against interleaved stock q8_0 rows, byte for
++//    byte, where the layout is repacked (Arm dotprod: 4x4, 8x8; x86 AVX2: 4x8)
++//  - ggml_gemv/gemm_q2_0_<layout>_q8_0 against the stock vec_dot and against the scalar model in the
++//    build's stock order when stock has the layout's order (Arm dotprod / x86 AVX2) and the default kernels
++//    are the SIMD ones, else against the scalar model of the layout's order; the _generic versions (when
++//    they are separate symbols) against the model; elsewhere the stock vec_dot is only a sanity check (it
++//    accumulates in another order)
++//  - the Arm dotprod stock vec_dot against the Arm model: vmlaq_n_f32 unfused (gcc) or contracted to fmla
++//    (clang), one of the two for the whole build; the NEON kernels use the same intrinsics as stock and
++//    follow the compiler the same way, the Arm-order _generic versions are always unfused
++//  - the x86 AVX2 stock vec_dot against the x86 model: fused (_mm256_fmadd_ps) iff the build has FMA; the
++//    AVX2 kernels and the x86-order _generic versions follow the same #if
++//  - MUL_MAT and MUL_MAT_ID with the weight in the CPU_REPACK buffer against the same op with the weight in a
++//    plain CPU buffer, at several thread counts, and which path the repack buffer took, from the stored
++//    bytes: 8x8 (Arm dotprod + i8mm, rows % 8 == 0), 4x4 (Arm dotprod, rows % 4 == 0), 4x8 (x86 AVX2,
++//    rows % 4 == 0) or stock (not repacked); on every build, the plain MUL_MAT_ID against a per-row stock
++//    vec_dot
++// Random codes include code 11 (+2); shapes include single and odd block counts and odd batch sizes.
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++typedef void (*q2_0_kernel_t)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++typedef void (*quantize_mat_t)(const float * x, void * vy, int64_t k);
++
++extern "C" {
++// ggml-cpu internals (repack.h); the _generic names are separate symbols only where a SIMD version exists
++void ggml_gemv_q2_0_4x4_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_gemm_q2_0_4x4_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_gemv_q2_0_8x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_gemm_q2_0_8x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_gemv_q2_0_4x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_gemm_q2_0_4x8_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++void ggml_quantize_mat_q8_0_4x4(const float * x, void * vy, int64_t k);
++void ggml_quantize_mat_q8_0_4x8(const float * x, void * vy, int64_t k);
++#if defined(__ELF__)
++__attribute__((weak)) void ggml_gemv_q2_0_4x4_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++__attribute__((weak)) void ggml_gemm_q2_0_4x4_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++__attribute__((weak)) void ggml_gemv_q2_0_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++__attribute__((weak)) void ggml_gemm_q2_0_8x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++__attribute__((weak)) void ggml_gemv_q2_0_4x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++__attribute__((weak)) void ggml_gemm_q2_0_4x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
++#endif
++}
++
++#if defined(__ELF__)
++#define Q2_0_GENERIC(name) name##_generic
++#else
++#define Q2_0_GENERIC(name) nullptr
++#endif
++
++// byte layouts: block_q2_0 = { fp16 d; uint8 qs[16] }, block_q8_0 = { fp16 d; int8 qs[32] },
++// block_q2_0xR = { fp16 d[R]; qs[16 R] }, block_q8_0x4 = { fp16 d[4]; int8 qs[128] }
++static constexpr int QK2 = 64;
++static constexpr int QK8 = 32;
++static constexpr size_t B_Q2   = 2 + QK2 / 4;
++static constexpr size_t B_Q8   = 2 + QK8;
++static constexpr size_t B_Q8X4 = 4 * B_Q8;
++
++static int n_failed = 0;
++static int n_checks = 0;
++static int n_qmat_checks = 0;
++static int n_qmat_failed = 0;
++
++static uint16_t rd16(const uint8_t * p) {
++    uint16_t v;
++    memcpy(&v, p, 2);
++    return v;
++}
++
++static float fp16(const uint8_t * p) {
++    return ggml_fp16_to_fp32(rd16(p));
++}
++
++static int q2_code(const uint8_t * blk, int e) {
++    return (blk[2 + e / 4] >> (2 * (e % 4))) & 3;
++}
++
++static bool same_bits(float a, float b) {
++    uint32_t ua, ub;
++    memcpy(&ua, &a, 4);
++    memcpy(&ub, &b, 4);
++    return ua == ub;
++}
++
++// Scalar model of the Arm dotprod ggml_vec_dot_q2_0_q8_0: per q8_0 block, lane j gets the integer sum over
++// elements {4j..4j+3, 16+4j..16+4j+3}, then acc[j] += isum * (d_w * d_x) as vmlaq_n_f32: product rounded,
++// then added (ACLE, gcc), or fused (fused = true, clang contracts vmlaq to fmla); vaddvq_f32 =
++// (l0 + l1) + (l2 + l3) at the end.
++static float ref_dot_arm_dotprod(int n, const uint8_t * w, const uint8_t * a, bool fused = false) {
++    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    for (int i = 0; i < n / QK2; i++) {
++        const uint8_t * wb = w + i * B_Q2;
++        const float     d0 = fp16(wb);
++        for (int k = 0; k < 2; k++) {
++            const uint8_t * ab = a + (2 * i + k) * B_Q8;
++            const float     d1 = fp16(ab);
++            for (int lane = 0; lane < 4; lane++) {
++                int isum = 0;
++                for (int h = 0; h < 2; h++) {
++                    for (int t = 0; t < 4; t++) {
++                        const int e = 16 * h + 4 * lane + t;
++                        isum += (q2_code(wb, QK8 * k + e) - 1) * (int8_t) ab[2 + e];
++                    }
++                }
++                if (fused) {
++                    acc[lane] = std::fma((float) isum, d0 * d1, acc[lane]);
++                } else {
++                    // volatile keeps the compiler from contracting the product into an fma
++                    volatile float prod = (float) isum * (d0 * d1);
++                    acc[lane] = acc[lane] + prod;
++                }
++            }
++        }
++    }
++    return (acc[0] + acc[1]) + (acc[2] + acc[3]);
++}
++
++// Scalar model of the x86 AVX2 ggml_vec_dot_q2_0_q8_0: per q8_0 block, lane i gets the integer sum over
++// elements 4i..4i+3, then acc[i] = fma(d_w * d_x, isum, acc[i]) (fused = the build has FMA) or the
++// product rounded, then added; q8_0 blocks of even q2_0 blocks into acc0, of odd ones into acc1 (an odd
++// last block is even); hsum_float_8(acc0 + acc1) = ((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7)).
++static float ref_dot_x86_avx2(int n, const uint8_t * w, const uint8_t * a, bool fused) {
++    float acc[2][8] = {};
++    for (int i = 0; i < n / QK2; i++) {
++        const uint8_t * wb = w + i * B_Q2;
++        float *         c  = acc[i % 2];
++        for (int k = 0; k < 2; k++) {
++            const uint8_t * ab = a + (2 * i + k) * B_Q8;
++            const float     d  = fp16(wb) * fp16(ab);
++            for (int lane = 0; lane < 8; lane++) {
++                int isum = 0;
++                for (int t = 0; t < 4; t++) {
++                    const int e = 4 * lane + t;
++                    isum += (q2_code(wb, QK8 * k + e) - 1) * (int8_t) ab[2 + e];
++                }
++                if (fused) {
++                    c[lane] = std::fma(d, (float) isum, c[lane]);
++                } else {
++                    volatile float prod = d * (float) isum;
++                    c[lane] = c[lane] + prod;
++                }
++            }
++        }
++    }
++    float l[8];
++    for (int i = 0; i < 8; i++) {
++        l[i] = acc[0][i] + acc[1][i];
++    }
++    return ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
++}
++
++// sum of |terms| of the dot, as a scale for the sanity bound against a stock dot in another order
++static double dot_abs_scale(int n, const uint8_t * w, const uint8_t * a) {
++    double s = 0.0;
++    for (int i = 0; i < n / QK2; i++) {
++        const uint8_t * wb = w + i * B_Q2;
++        for (int k = 0; k < 2; k++) {
++            const uint8_t * ab = a + (2 * i + k) * B_Q8;
++            int isum = 0;
++            for (int e = 0; e < QK8; e++) {
++                isum += std::abs((q2_code(wb, QK8 * k + e) - 1) * (int8_t) ab[2 + e]);
++            }
++            s += std::fabs((double) fp16(wb) * fp16(ab)) * isum;
++        }
++    }
++    return s;
++}
++
++// Layouts written from the design, independently of repack.cpp, as (byte, shift) of the code of weight e
++// (0..63) of row r (0..R-1) inside the qs of a block_q2_0xR.
++// 4x4: byte i of row r holds the codes of weights i, 16 + i, 32 + i, 48 + i in bits 0-1, 2-3, 4-5, 6-7.
++static void pos_q2_0x4(int r, int e, int & byte, int & shift) {
++    byte  = 16 * r + e % 16;
++    shift = 2 * (e / 16);
++}
++
++// 8x8: weight e = 32 k + f of q8_0 block k; f is in lane j of ggml_vec_dot_q2_0_q8_0 when
++// f in {4j..4j+3, 16+4j..16+4j+3}. One 16-byte group per (k, row pair): bits 2j of its bytes 0..7 are row 2p's
++// 8 lane-j codes in element order, bytes 8..15 row 2p + 1's.
++static void pos_q2_0x8(int r, int e, int & byte, int & shift) {
++    const int k = e / QK8;
++    const int f = e % QK8;
++    const int j = (f % 16) / 4;
++    byte  = 64 * k + 16 * (r / 2) + 8 * (r % 2) + 4 * (f / 16) + f % 4;
++    shift = 2 * j;
++}
++
++// 4x8: bit-permuted layout: byte e (0..63) holds weight e of rows 0..3 in bits 0-1, 2-3, 4-5, 6-7.
++static void pos_q2_0x4x8(int r, int e, int & byte, int & shift) {
++    byte  = e;
++    shift = 2 * r;
++}
++
++typedef void (*q2_pos_t)(int r, int e, int & byte, int & shift);
++
++static void repack_q2_0xR(q2_pos_t pos, int R, const uint8_t * src, uint8_t * dst, int nrows, int nb) {
++    const size_t bsize = R * B_Q2;
++    for (int rg = 0; rg < nrows / R; rg++) {
++        for (int b = 0; b < nb; b++) {
++            uint8_t * out = dst + (rg * nb + b) * bsize;
++            memset(out, 0, bsize);
++            for (int r = 0; r < R; r++) {
++                const uint8_t * in = src + ((rg * R + r) * nb + b) * B_Q2;
++                memcpy(out + 2 * r, in, 2);
++                for (int e = 0; e < QK2; e++) {
++                    int byte, shift;
++                    pos(r, e, byte, shift);
++                    out[2 * R + byte] |= q2_code(in, e) << shift;
++                }
++            }
++        }
++    }
++}
++
++static void unrepack_q2_0xR(q2_pos_t pos, int R, const uint8_t * src, uint8_t * dst, int nrows, int nb) {
++    const size_t bsize = R * B_Q2;
++    for (int rg = 0; rg < nrows / R; rg++) {
++        for (int b = 0; b < nb; b++) {
++            const uint8_t * in = src + (rg * nb + b) * bsize;
++            for (int r = 0; r < R; r++) {
++                uint8_t * out = dst + ((rg * R + r) * nb + b) * B_Q2;
++                memcpy(out, in + 2 * r, 2);
++                memset(out + 2, 0, QK2 / 4);
++                for (int e = 0; e < QK2; e++) {
++                    int byte, shift;
++                    pos(r, e, byte, shift);
++                    const int c = (in[2 * R + byte] >> shift) & 3;
++                    out[2 + e / 4] |= c << (2 * (e % 4));
++                }
++            }
++        }
++    }
++}
++
++// 4 q8_0 rows -> block_q8_0x4 with interleave 4 or 8 (ggml_quantize_mat_q8_0_4x4 / 4x8 layout)
++static void interleave_q8_0x4(const uint8_t * rows, size_t row_size, uint8_t * dst, int nblk, int blocklen) {
++    for (int b = 0; b < nblk; b++) {
++        uint8_t * out = dst + b * B_Q8X4;
++        for (int m = 0; m < 4; m++) {
++            const uint8_t * in = rows + m * row_size + b * B_Q8;
++            memcpy(out + 2 * m, in, 2);
++            for (int e = 0; e < QK8; e++) {
++                out[8 + (e / blocklen) * 4 * blocklen + m * blocklen + e % blocklen] = in[2 + e];
++            }
++        }
++    }
++}
++
++// one repacked layout and its kernels
++struct q2_layout {
++    const char *   name;
++    int            rows;     // R, rows per block_q2_0xR
++    int            blocklen; // interleave of the GEMM activations (block_q8_0x4)
++    q2_pos_t       pos;
++    q2_0_kernel_t  gemv;
++    q2_0_kernel_t  gemm;
++    q2_0_kernel_t  gemv_generic;
++    q2_0_kernel_t  gemm_generic;
++    quantize_mat_t quantize_mat;
++    bool (*simd)();  // the default gemv/gemm are the SIMD kernels in this build (NEON, AVX2), not the generic C
++    bool x86_order;  // float order of the x86 AVX2 stock dot (else of the Arm dotprod one)
++};
++
++static bool has_neon_dotprod() {
++    return ggml_cpu_has_neon() && ggml_cpu_has_dotprod();
++}
++
++// as the registration of 8x8: dotprod too (without it stock is in another order)
++static bool has_neon_i8mm() {
++    return ggml_cpu_has_neon() && ggml_cpu_has_dotprod() && ggml_cpu_has_matmul_int8();
++}
++
++static bool has_x86_avx2() {
++    return ggml_cpu_has_avx2();
++}
++
++static const q2_layout layout_4x4 = { "4x4", 4, 4, pos_q2_0x4, ggml_gemv_q2_0_4x4_q8_0, ggml_gemm_q2_0_4x4_q8_0,
++                                      Q2_0_GENERIC(ggml_gemv_q2_0_4x4_q8_0), Q2_0_GENERIC(ggml_gemm_q2_0_4x4_q8_0),
++                                      ggml_quantize_mat_q8_0_4x4, has_neon_dotprod, false };
++static const q2_layout layout_8x8 = { "8x8", 8, 8, pos_q2_0x8, ggml_gemv_q2_0_8x8_q8_0, ggml_gemm_q2_0_8x8_q8_0,
++                                      Q2_0_GENERIC(ggml_gemv_q2_0_8x8_q8_0), Q2_0_GENERIC(ggml_gemm_q2_0_8x8_q8_0),
++                                      ggml_quantize_mat_q8_0_4x8, has_neon_i8mm, false };
++static const q2_layout layout_4x8 = { "4x8", 4, 8, pos_q2_0x4x8, ggml_gemv_q2_0_4x8_q8_0, ggml_gemm_q2_0_4x8_q8_0,
++                                      Q2_0_GENERIC(ggml_gemv_q2_0_4x8_q8_0), Q2_0_GENERIC(ggml_gemm_q2_0_4x8_q8_0),
++                                      ggml_quantize_mat_q8_0_4x8, has_x86_avx2, true };
++
++struct rng_t {
++    std::mt19937 gen;
++    explicit rng_t(uint32_t seed) : gen(seed) {}
++    float uniform(float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(gen); }
++    int   below(int n) { return std::uniform_int_distribution<int>(0, n - 1)(gen); }
++    float normal() { return std::normal_distribution<float>(0.0f, 1.0f)(gen); }
++};
++
++enum code_mode { CODES_RANDOM, CODES_TERNARY, CODES_ALL_11 };
++
++// random Q2_0 rows: codes per mode, scales with sign, wide range, repeated pairs and some zeros
++static std::vector<uint8_t> make_q2_0(rng_t & rng, int nrows, int k, code_mode mode, int64_t & n11) {
++    const int nb = k / QK2;
++    std::vector<uint8_t> w(nrows * nb * B_Q2);
++    for (int r = 0; r < nrows; r++) {
++        float prev = 1.0f;
++        for (int b = 0; b < nb; b++) {
++            uint8_t * blk = w.data() + (r * nb + b) * B_Q2;
++            float d;
++            const int pick = rng.below(16);
++            if (pick == 0) {
++                d = 0.0f;
++            } else if (pick < 5) {
++                d = prev;
++            } else {
++                d = std::ldexp(rng.uniform(0.5f, 1.0f), rng.below(16) - 12) * (rng.below(2) ? 1.0f : -1.0f);
++            }
++            prev = d;
++            const ggml_fp16_t h = ggml_fp32_to_fp16(d);
++            memcpy(blk, &h, 2);
++            for (int i = 0; i < QK2 / 4; i++) {
++                uint8_t v = 0;
++                for (int t = 0; t < 4; t++) {
++                    int c = 3;
++                    if (mode == CODES_RANDOM) {
++                        c = rng.below(4);
++                    } else if (mode == CODES_TERNARY) {
++                        c = rng.below(3);
++                    }
++                    n11 += c == 3;
++                    v |= c << (2 * t);
++                }
++                blk[2 + i] = v;
++            }
++        }
++    }
++    return w;
++}
++
++// random activations: normal values, per-32 blocks scaled over a wide range, some outliers and zero blocks
++static std::vector<float> make_act(rng_t & rng, int nrows, int k) {
++    std::vector<float> x((size_t) nrows * k);
++    for (int r = 0; r < nrows; r++) {
++        for (int b = 0; b < k / QK8; b++) {
++            const int   pick  = rng.below(32);
++            const float scale = pick == 0 ? 0.0f : std::ldexp(1.0f, rng.below(17) - 8);
++            for (int e = 0; e < QK8; e++) {
++                float v = rng.normal() * scale;
++                if (rng.below(64) == 0) {
++                    v *= 50.0f;
++                }
++                x[(size_t) r * k + b * QK8 + e] = v;
++            }
++        }
++    }
++    return x;
++}
++
++static void check(bool ok, const char * what, const std::string & where) {
++    n_checks++;
++    if (!ok) {
++        n_failed++;
++        if (n_failed <= 20) {
++            printf("  FAIL %s %s\n", what, where.c_str());
++        }
++    }
++}
++
++// stock vec_dot is the reference only where it is the Arm dotprod one; aarch64 only, like the repack
++// selection: on armv7 stock's vaddvq_f32 shim sums ((l0+l1)+l2)+l3, not (l0+l1)+(l2+l3)
++static bool stock_is_arm_dotprod() {
++#if defined(__aarch64__)
++    return ggml_cpu_has_neon() && ggml_cpu_has_dotprod();
++#else
++    return false;
++#endif
++}
++
++// (ggml_cpu_has_avx2 is 0 on non-x86 builds)
++static bool stock_is_x86_avx2() {
++    return ggml_cpu_has_avx2();
++}
++
++static bool stock_has_order(const q2_layout & lay) {
++    return lay.x86_order ? stock_is_x86_avx2() : stock_is_arm_dotprod();
++}
++
++// which kernels the CPU_REPACK buffer must pick for a Q2_0 weight with these rows (k % 64 == 0)
++enum q2_path { PATH_STOCK, PATH_4X4, PATH_8X8, PATH_4X8, PATH_UNKNOWN };
++static const char * path_name[] = { "stock", "4x4", "8x8", "4x8", "unknown" };
++
++static q2_path expected_path(int nrows) {
++    if (stock_is_arm_dotprod() && ggml_cpu_has_matmul_int8() && nrows % 8 == 0) {
++        return PATH_8X8;
++    }
++    if (stock_is_arm_dotprod() && nrows % 4 == 0) {
++        return PATH_4X4;
++    }
++    if (stock_is_x86_avx2() && nrows % 4 == 0) {
++        return PATH_4X8;
++    }
++    return PATH_STOCK;
++}
++
++// the path taken, from whether the repack buffer accepted the op and from the stored bytes
++static q2_path taken_path(bool used, const std::vector<uint8_t> & w, const std::vector<uint8_t> & stored, int nrows, int nb) {
++    if (!used) {
++        return PATH_STOCK;
++    }
++    std::vector<uint8_t> expect(w.size());
++    for (const q2_layout * lay : { &layout_4x4, &layout_8x8, &layout_4x8 }) {
++        if (nrows % lay->rows == 0) {
++            repack_q2_0xR(lay->pos, lay->rows, w.data(), expect.data(), nrows, nb);
++            if (stored == expect) {
++                return lay == &layout_4x4 ? PATH_4X4 : lay == &layout_8x8 ? PATH_8X8 : PATH_4X8;
++            }
++        }
++    }
++    return PATH_UNKNOWN;
++}
++
++static int path_count[PATH_UNKNOWN + 1];
++
++// thread counts of the op tests; 12 (a common desktop hardware thread count) only for the x86 4x8 path, so the Arm
++// path counts stay comparable with M2
++static std::vector<int> op_threads(q2_path expect) {
++    std::vector<int> nths = { 1, 2, 3, 4, 5, 8 };
++    if (expect == PATH_4X8) {
++        nths.push_back(12);
++    }
++    return nths;
++}
++
++// how the compiler built the stock vmlaq_n_f32, found from the first dot where the two models differ
++enum stock_order_t { STOCK_ORDER_UNKNOWN, STOCK_ORDER_UNFUSED, STOCK_ORDER_FUSED };
++static stock_order_t stock_order = STOCK_ORDER_UNKNOWN;
++
++static bool stock_matches_model(float stock, float unfused, float fused) {
++    const bool u = same_bits(stock, unfused);
++    const bool f = same_bits(stock, fused);
++    if (u && !f && stock_order != STOCK_ORDER_FUSED) {
++        stock_order = STOCK_ORDER_UNFUSED;
++        return true;
++    }
++    if (f && !u && stock_order != STOCK_ORDER_UNFUSED) {
++        stock_order = STOCK_ORDER_FUSED;
++        return true;
++    }
++    return u && f;
++}
++
++static void test_kernels(const q2_layout & lay, rng_t & rng, int k, int nrows, int nact, code_mode mode, int64_t & n11) {
++    const int nb   = k / QK2;
++    const int nblk = k / QK8;
++
++    const ggml_type_traits_cpu * q2_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q2_0);
++    const ggml_type_traits_cpu * q8_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
++
++    std::vector<uint8_t> w = make_q2_0(rng, nrows, k, mode, n11);
++    std::vector<uint8_t> wr(w.size());
++    std::vector<uint8_t> wb(w.size());
++    repack_q2_0xR(lay.pos, lay.rows, w.data(), wr.data(), nrows, nb);
++    unrepack_q2_0xR(lay.pos, lay.rows, wr.data(), wb.data(), nrows, nb);
++    const std::string shape = std::string(lay.name) + " k=" + std::to_string(k) + " rows=" + std::to_string(nrows) +
++                              " act=" + std::to_string(nact);
++    check(memcmp(w.data(), wb.data(), w.size()) == 0, "repack round trip", shape);
++
++    std::vector<float>   x = make_act(rng, nact, k);
++    const size_t         row_q8 = nblk * B_Q8;
++    std::vector<uint8_t> xq(nact * row_q8);
++    for (int m = 0; m < nact; m++) {
++        q8_traits->from_float(x.data() + (size_t) m * k, xq.data() + m * row_q8, k);
++    }
++
++    // references
++    std::vector<float> stock(nact * nrows), model(nact * nrows), model_fused(nact * nrows);
++    for (int m = 0; m < nact; m++) {
++        for (int r = 0; r < nrows; r++) {
++            const uint8_t * wrow = w.data() + r * nb * B_Q2;
++            const uint8_t * arow = xq.data() + m * row_q8;
++            q2_traits->vec_dot(k, &stock[m * nrows + r], 0, wrow, 0, arow, 0, 1);
++            if (lay.x86_order) {
++                // one model: the AVX2 kernels, the x86-order generics and stock all follow __FMA__
++                model[m * nrows + r] = ref_dot_x86_avx2(k, wrow, arow, ggml_cpu_has_fma());
++            } else {
++                model[m * nrows + r]       = ref_dot_arm_dotprod(k, wrow, arow);
++                model_fused[m * nrows + r] = ref_dot_arm_dotprod(k, wrow, arow, true);
++            }
++
++            if (lay.x86_order && stock_is_x86_avx2()) {
++                check(same_bits(stock[m * nrows + r], model[m * nrows + r]), "x86 model vs stock vec_dot", shape);
++            } else if (!lay.x86_order && stock_is_arm_dotprod()) {
++                check(stock_matches_model(stock[m * nrows + r], model[m * nrows + r], model_fused[m * nrows + r]),
++                      "model vs stock vec_dot", shape);
++            } else {
++                const double bound = 1e-5 * dot_abs_scale(k, wrow, arow) + 1e-30;
++                check(std::fabs((double) stock[m * nrows + r] - model[m * nrows + r]) <= bound,
++                      "model vs stock vec_dot (sanity bound)", shape);
++            }
++        }
++    }
++
++    // GEMM activations: where the layout is repacked (Arm dotprod: 4x4, 8x8; x86 AVX2: 4x8),
++    // ggml_quantize_mat_q8_0_4xB gives the interleaved stock q8_0 rows (from_float = quantize_row_q8_0),
++    // byte for byte (on x86 the generic 4x4 one rounds differently from the AVX row quantizer; 4x4 is not
++    // used there)
++    const int nr4 = nact - nact % 4;
++    std::vector<uint8_t> xi((nr4 / 4) * nblk * B_Q8X4);
++    for (int g = 0; g < nr4 / 4; g++) {
++        interleave_q8_0x4(xq.data() + 4 * g * row_q8, row_q8, xi.data() + g * nblk * B_Q8X4, nblk, lay.blocklen);
++        if (stock_has_order(lay)) {
++            std::vector<uint8_t> qm(nblk * B_Q8X4);
++            lay.quantize_mat(x.data() + (size_t) 4 * g * k, qm.data(), k);
++            const bool ok = memcmp(qm.data(), xi.data() + g * nblk * B_Q8X4, qm.size()) == 0;
++            check(ok, "quantize_mat vs stock q8_0 rows", shape);
++            n_qmat_checks++;
++            n_qmat_failed += !ok;
++        }
++    }
++
++    // where stock has the layout's order and the default kernels are the SIMD ones (4x4: NEON dotprod, 8x8:
++    // NEON i8mm, 4x8: AVX2), they are checked against stock and the model in stock's order; otherwise the
++    // default kernels are the generic C, checked against the model (Arm order: unfused)
++    struct impl {
++        const char *               name;
++        q2_0_kernel_t              gemv;
++        q2_0_kernel_t              gemm;
++        const std::vector<float> & ref;
++    };
++    const std::vector<float> & model_stock = !lay.x86_order && stock_order == STOCK_ORDER_FUSED ? model_fused : model;
++    const bool simd_vs_stock = stock_has_order(lay) && lay.simd();
++    std::vector<impl> impls = { { "default", lay.gemv, lay.gemm, simd_vs_stock ? stock : model } };
++    if (simd_vs_stock) {
++        impls.push_back({ "default vs model", lay.gemv, lay.gemm, model_stock });
++    }
++    if (lay.gemv_generic && lay.gemm_generic) {
++        impls.push_back({ "generic", lay.gemv_generic, lay.gemm_generic, model });
++    }
++
++    for (const impl & im : impls) {
++        const std::string where = std::string(im.name) + " " + shape;
++        const std::vector<float> & ref = im.ref;
++
++        // gemv, one activation row at a time
++        std::vector<float> out(nrows);
++        for (int m = 0; m < nact; m++) {
++            im.gemv(k, out.data(), nrows, wr.data(), xq.data() + m * row_q8, 1, nrows);
++            for (int r = 0; r < nrows; r++) {
++                check(same_bits(out[r], ref[m * nrows + r]), "gemv", where + " m=" + std::to_string(m) + " r=" + std::to_string(r));
++            }
++        }
++
++        // gemm over the first nact - nact % 4 rows, with an output stride wider than nrows
++        if (nr4 > 0) {
++            const size_t bs = nrows + 4;
++            std::vector<float> outm(nr4 * bs, NAN);
++            im.gemm(k, outm.data(), bs, wr.data(), xi.data(), nr4, nrows);
++            for (int m = 0; m < nr4; m++) {
++                for (int r = 0; r < nrows; r++) {
++                    check(same_bits(outm[m * bs + r], ref[m * nrows + r]), "gemm", where + " m=" + std::to_string(m) + " r=" + std::to_string(r));
++                }
++            }
++        }
++    }
++}
++
++static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++    if (!get_extra_bufts) {
++        return nullptr;
++    }
++    for (ggml_backend_buffer_type_t * b = get_extra_bufts(dev); b && *b; b++) {
++        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
++            return *b;
++        }
++    }
++    return nullptr;
++}
++
++// MUL_MAT through the backend. Returns false when the CPU backend does not take the repacked path.
++static bool run_mul_mat(ggml_backend_t backend, ggml_backend_buffer_type_t w_buft, const std::vector<uint8_t> & w,
++                        const std::vector<float> & x, int k, int nrows, int nact, int nth,
++                        std::vector<float> & out, std::vector<uint8_t> * w_stored) {
++    ggml_init_params params = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_w = ggml_init(params);
++    ggml_context * ctx   = ggml_init(params);
++
++    ggml_tensor * tw = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q2_0, k, nrows);
++    ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, nact);
++    ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, w_buft);
++    bool ok = buf_w && ggml_backend_dev_supports_op(ggml_backend_get_device(backend), ty);
++    ggml_backend_buffer_t buf = nullptr;
++    if (ok) {
++        ggml_backend_tensor_set(tw, w.data(), 0, w.size());
++        if (w_stored) {
++            // the repack buffer is host memory without get_tensor
++            w_stored->assign((const uint8_t *) tw->data, (const uint8_t *) tw->data + ggml_nbytes(tw));
++        }
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        ggml_backend_cpu_set_n_threads(backend, nth);
++        ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
++
++        out.resize((size_t) nrows * nact);
++        ggml_backend_tensor_get(ty, out.data(), 0, out.size() * sizeof(float));
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_backend_buffer_free(buf_w);
++    ggml_free(ctx);
++    ggml_free(ctx_w);
++    return ok;
++}
++
++static void test_mul_mat(rng_t & rng, ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft,
++                         int k, int nrows, int nact, int64_t & n11, bool & repack_used) {
++    const int nb = k / QK2;
++    std::vector<uint8_t> w = make_q2_0(rng, nrows, k, CODES_RANDOM, n11);
++    std::vector<float>   x = make_act(rng, nact, k);
++    const std::string shape = "mul_mat k=" + std::to_string(k) + " rows=" + std::to_string(nrows) + " act=" + std::to_string(nact);
++
++    std::vector<float> ref;
++    check(run_mul_mat(backend, ggml_backend_cpu_buffer_type(), w, x, k, nrows, nact, 1, ref, nullptr), "stock mul_mat", shape);
++
++    const q2_path expect = expected_path(nrows);
++    for (int nth : op_threads(expect)) {
++        std::vector<float>   out;
++        std::vector<uint8_t> stored;
++        const bool    used  = run_mul_mat(backend, repack_buft, w, x, k, nrows, nact, nth, out, &stored);
++        const q2_path taken = taken_path(used, w, stored, nrows, nb);
++        const std::string where = shape + " nth=" + std::to_string(nth);
++        check(taken == expect, (std::string("path ") + path_name[taken] + ", expected " + path_name[expect]).c_str(), where);
++        path_count[taken]++;
++        if (!used) {
++            return;
++        }
++        repack_used = true;
++
++        bool all_same = out.size() == ref.size();
++        for (size_t i = 0; all_same && i < out.size(); i++) {
++            all_same = same_bits(out[i], ref[i]);
++        }
++        check(all_same, "repacked mul_mat vs stock mul_mat", where);
++    }
++}
++
++// MUL_MAT_ID: weight [k, nrows, n_as], activations [k, ne11, ntok] (ne11 = 1 broadcasts one row to every
++// slot), ids [n_used, ntok], out [nrows, n_used, ntok]. Returns false when the CPU backend does not take the
++// repacked path.
++static bool run_mul_mat_id(ggml_backend_t backend, ggml_backend_buffer_type_t w_buft, const std::vector<uint8_t> & w,
++                           const std::vector<float> & x, const std::vector<int32_t> & ids, int k, int nrows, int n_as,
++                           int n_used, int ne11, int ntok, int nth, std::vector<float> & out, std::vector<uint8_t> * w_stored) {
++    ggml_init_params params = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_w = ggml_init(params);
++    ggml_context * ctx   = ggml_init(params);
++
++    ggml_tensor * tw   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q2_0, k, nrows, n_as);
++    ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, ne11, ntok);
++    ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, ntok);
++    ggml_tensor * ty   = ggml_mul_mat_id(ctx, tw, tx, tids);
++
++    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, w_buft);
++    bool ok = buf_w && ggml_backend_dev_supports_op(ggml_backend_get_device(backend), ty);
++    ggml_backend_buffer_t buf = nullptr;
++    if (ok) {
++        ggml_backend_tensor_set(tw, w.data(), 0, w.size());
++        if (w_stored) {
++            w_stored->assign((const uint8_t *) tw->data, (const uint8_t *) tw->data + ggml_nbytes(tw));
++        }
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
++        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        ggml_backend_cpu_set_n_threads(backend, nth);
++        ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
++
++        out.resize((size_t) nrows * n_used * ntok);
++        ggml_backend_tensor_get(ty, out.data(), 0, out.size() * sizeof(float));
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_backend_buffer_free(buf_w);
++    ggml_free(ctx);
++    ggml_free(ctx_w);
++    return ok;
++}
++
++// expert choices per token: distinct, the same few experts for every token (the others unused), repeats
++// within a token, and some empty slots (-1, output row zeroed)
++enum ids_mode { IDS_DISTINCT, IDS_SAME, IDS_REPEAT, IDS_SKIP };
++
++static std::vector<int32_t> make_ids(rng_t & rng, int n_as, int n_used, int ntok, ids_mode mode) {
++    std::vector<int32_t> ids((size_t) n_used * ntok);
++    std::vector<int32_t> perm(n_as);
++    for (int t = 0; t < ntok; t++) {
++        int32_t * row = ids.data() + (size_t) t * n_used;
++        for (int e = 0; e < n_as; e++) {
++            perm[e] = e;
++        }
++        std::shuffle(perm.begin(), perm.end(), rng.gen);
++        for (int s = 0; s < n_used; s++) {
++            switch (mode) {
++                case IDS_DISTINCT: row[s] = perm[s];                         break;
++                case IDS_SAME:     row[s] = n_as - 1 - s % 2;                break;
++                case IDS_REPEAT:   row[s] = s > 0 && rng.below(2) ? row[s - 1] : rng.below(n_as); break;
++                case IDS_SKIP:     row[s] = rng.below(3) == 0 ? -1 : perm[s]; break;
++            }
++        }
++    }
++    return ids;
++}
++
++static void test_mul_mat_id(rng_t & rng, ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, int k,
++                            int nrows, int n_as, int n_used, bool bcast, int ntok, ids_mode mode, int64_t & n11,
++                            bool & repack_used) {
++    const int nb   = k / QK2;
++    const int ne11 = bcast ? 1 : n_used;
++    std::vector<uint8_t> w   = make_q2_0(rng, nrows * n_as, k, CODES_RANDOM, n11);
++    std::vector<float>   x   = make_act(rng, ne11 * ntok, k);
++    std::vector<int32_t> ids = make_ids(rng, n_as, n_used, ntok, mode);
++    const std::string shape = "mul_mat_id k=" + std::to_string(k) + " rows=" + std::to_string(nrows) +
++                              " n_as=" + std::to_string(n_as) + " n_used=" + std::to_string(n_used) +
++                              " ne11=" + std::to_string(ne11) + " tok=" + std::to_string(ntok) +
++                              " ids=" + std::to_string((int) mode);
++
++    std::vector<float> ref;
++    if (!run_mul_mat_id(backend, ggml_backend_cpu_buffer_type(), w, x, ids, k, nrows, n_as, n_used, ne11, ntok, 1, ref, nullptr)) {
++        check(false, "stock mul_mat_id", shape);
++        return;
++    }
++
++    // the stock op is the stock vec_dot per (token, slot, row) on the selected expert, or 0 for an empty slot
++    const ggml_type_traits_cpu * q2_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q2_0);
++    const ggml_type_traits_cpu * q8_traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
++    const size_t         row_q8 = (k / QK8) * B_Q8;
++    std::vector<uint8_t> xq((size_t) ne11 * ntok * row_q8);
++    for (int m = 0; m < ne11 * ntok; m++) {
++        q8_traits->from_float(x.data() + (size_t) m * k, xq.data() + m * row_q8, k);
++    }
++    bool ref_ok = true;
++    for (int t = 0; t < ntok; t++) {
++        for (int s = 0; s < n_used; s++) {
++            const int32_t e = ids[(size_t) t * n_used + s];
++            for (int r = 0; r < nrows; r++) {
++                float v = 0.0f;
++                if (e >= 0) {
++                    q2_traits->vec_dot(k, &v, 0, w.data() + ((size_t) e * nrows + r) * nb * B_Q2, 0,
++                                       xq.data() + ((size_t) t * ne11 + s % ne11) * row_q8, 0, 1);
++                }
++                ref_ok = ref_ok && same_bits(ref[((size_t) t * n_used + s) * nrows + r], v);
++            }
++        }
++    }
++    check(ref_ok, "stock mul_mat_id vs stock vec_dot", shape);
++
++    // experts are stacked along rows, so the row-group layout of the whole tensor is that of nrows * n_as rows
++    const q2_path expect = expected_path(nrows);
++    for (int nth : op_threads(expect)) {
++        std::vector<float>   out;
++        std::vector<uint8_t> stored;
++        const bool    used  = run_mul_mat_id(backend, repack_buft, w, x, ids, k, nrows, n_as, n_used, ne11, ntok, nth, out, &stored);
++        const q2_path taken = taken_path(used, w, stored, nrows * n_as, nb);
++        const std::string where = shape + " nth=" + std::to_string(nth);
++        check(taken == expect, (std::string("path ") + path_name[taken] + ", expected " + path_name[expect]).c_str(), where);
++        path_count[taken]++;
++        if (!used) {
++            return;
++        }
++        repack_used = true;
++
++        bool all_same = out.size() == ref.size();
++        for (size_t i = 0; all_same && i < out.size(); i++) {
++            all_same = same_bits(out[i], ref[i]);
++        }
++        check(all_same, "repacked mul_mat_id vs stock mul_mat_id", where);
++    }
++}
++
++// drop the per-tensor repack debug lines
++static void log_no_debug(ggml_log_level level, const char * text, void * user_data) {
++    (void) user_data;
++    if (level != GGML_LOG_LEVEL_DEBUG) {
++        fputs(text, stderr);
++    }
++}
++
++int main(int argc, char ** argv) {
++    (void) argc;
++    (void) argv;
++
++    ggml_log_set(log_no_debug, nullptr);
++    ggml_cpu_init();
++    rng_t rng(1234);
++
++    printf("test-q2_0-repack: stock vec_dot is Arm dotprod: %s; i8mm: %s; separate generic kernels: %s\n",
++           stock_is_arm_dotprod() ? "yes" : "no", ggml_cpu_has_matmul_int8() ? "yes" : "no",
++           layout_4x4.gemv_generic && layout_8x8.gemv_generic ? "yes" : "no");
++    printf("test-q2_0-repack: stock vec_dot is x86 AVX2: %s; FMA: %s; separate 4x8 generic kernels: %s\n",
++           stock_is_x86_avx2() ? "yes" : "no", ggml_cpu_has_fma() ? "yes" : "no",
++           layout_4x8.gemv_generic && layout_4x8.gemm_generic ? "yes" : "no");
++
++    int64_t n11 = 0;
++
++    // direct kernel calls
++    for (int k : { 64, 128, 192, 896, 5120 }) {
++        for (int nrows : { 4, 12 }) {
++            for (int nact : { 1, 3, 4, 7, 8 }) {
++                test_kernels(layout_4x4, rng, k, nrows, nact, CODES_RANDOM, n11);
++            }
++        }
++    }
++    test_kernels(layout_4x4, rng, 4864, 8, 5, CODES_RANDOM, n11);
++    test_kernels(layout_4x4, rng, 1024, 8, 8, CODES_TERNARY, n11);
++    test_kernels(layout_4x4, rng, 1024, 8, 8, CODES_ALL_11, n11);
++    test_kernels(layout_4x4, rng, 64, 4, 4, CODES_ALL_11, n11);
++    printf("  kernels 4x4: %d checks, %d failed\n", n_checks, n_failed);
++
++    const int checks8 = n_checks, failed8 = n_failed;
++    for (int k : { 64, 128, 192, 896, 5120, 4864 }) {
++        for (int nrows : { 8, 16, 24 }) {
++            for (int nact : { 1, 3, 4, 7, 8, 9, 16 }) {
++                test_kernels(layout_8x8, rng, k, nrows, nact, CODES_RANDOM, n11);
++            }
++        }
++    }
++    test_kernels(layout_8x8, rng, 1024, 8, 8, CODES_TERNARY, n11);
++    test_kernels(layout_8x8, rng, 4864, 24, 9, CODES_TERNARY, n11);
++    test_kernels(layout_8x8, rng, 1024, 16, 8, CODES_ALL_11, n11);
++    test_kernels(layout_8x8, rng, 64, 8, 4, CODES_ALL_11, n11);
++    printf("  kernels 8x8: %d checks, %d failed\n", n_checks - checks8, n_failed - failed8);
++
++    // 4x8 (x86 order): odd block counts (k = 64, 192, 320, 4928) exercise the odd last block in acc0
++    const int checks48 = n_checks, failed48 = n_failed;
++    for (int k : { 64, 128, 192, 320, 896, 5120, 4864, 4928 }) {
++        for (int nrows : { 4, 8, 12 }) {
++            for (int nact : { 1, 3, 4, 7, 8, 9, 16 }) {
++                test_kernels(layout_4x8, rng, k, nrows, nact, CODES_RANDOM, n11);
++            }
++        }
++    }
++    test_kernels(layout_4x8, rng, 896, 132, 32, CODES_RANDOM, n11);
++    test_kernels(layout_4x8, rng, 1024, 8, 8, CODES_TERNARY, n11);
++    test_kernels(layout_4x8, rng, 4864, 12, 9, CODES_TERNARY, n11);
++    test_kernels(layout_4x8, rng, 1024, 4, 8, CODES_ALL_11, n11);
++    test_kernels(layout_4x8, rng, 192, 8, 5, CODES_ALL_11, n11);
++    test_kernels(layout_4x8, rng, 64, 4, 4, CODES_ALL_11, n11);
++    printf("  kernels 4x8: %d checks, %d failed (%s)\n", n_checks - checks48, n_failed - failed48,
++           layout_4x8.simd() ? "AVX2 kernels" : "generic C only");
++    printf("  quantize_mat vs stock q8_0 rows: %d checks, %d failed (%s)\n", n_qmat_checks, n_qmat_failed,
++           stock_is_x86_avx2() ? "x86 AVX2: ggml_quantize_mat_q8_0_4x8 vs quantize_row_q8_0" :
++           stock_is_arm_dotprod() ? "Arm dotprod: ggml_quantize_mat_q8_0_4x4 / _4x8 for layouts 4x4 / 8x8" :
++                                    "not repacked here, not checked");
++    if (stock_is_arm_dotprod()) {
++        printf("  stock vmlaq_n_f32 in this build: %s\n", stock_order == STOCK_ORDER_FUSED ? "fused (fmla)" :
++               stock_order == STOCK_ORDER_UNFUSED ? "unfused (fmul + fadd)" : "not determined");
++    }
++
++    // backend MUL_MAT and MUL_MAT_ID, plain vs repacked weight buffer
++    ggml_backend_t backend = ggml_backend_cpu_init();
++    ggml_backend_buffer_type_t repack_buft = backend ? find_repack_buft(ggml_backend_get_device(backend)) : nullptr;
++    bool repack_used = false;
++    if (repack_buft) {
++        const int checks0 = n_checks, failed0 = n_failed;
++        struct shape { int k, nrows, nact; };
++        // rows % 8 == 0 (8x8 on i8mm builds), rows % 8 == 4 (4x4 on Arm dotprod builds, i8mm or not), rows % 4 != 0
++        for (const shape & s : std::vector<shape>{
++                 { 64, 4, 1 }, { 192, 12, 3 }, { 896, 36, 1 }, { 896, 36, 7 }, { 5120, 20, 9 },
++                 { 1024, 132, 17 }, { 4864, 8, 32 }, { 128, 6, 5 }, { 64, 8, 1 }, { 192, 16, 3 }, { 896, 40, 7 },
++                 { 5120, 24, 9 }, { 1024, 136, 17 }, { 896, 32, 4 }, { 128, 8, 16 }, { 256, 12, 8 }, { 128, 10, 4 } }) {
++            test_mul_mat(rng, backend, repack_buft, s.k, s.nrows, s.nact, n11, repack_used);
++        }
++        printf("  mul_mat: %d checks, %d failed, repacked path %s\n", n_checks - checks0, n_failed - failed0,
++               repack_used ? "used" : "not used by this build (stock path only)");
++
++        const int checks1 = n_checks, failed1 = n_failed;
++        bool repack_used_id = false;
++        struct id_shape { int k, nrows, n_as, n_used; bool bcast; int ntok; };
++        for (const id_shape & s : std::vector<id_shape>{
++                 { 64, 4, 2, 1, true, 1 }, { 192, 12, 4, 2, false, 3 }, { 128, 8, 8, 2, true, 9 },
++                 { 896, 36, 8, 4, false, 7 }, { 256, 16, 3, 3, false, 5 }, { 1024, 132, 16, 4, false, 17 },
++                 { 128, 6, 4, 2, false, 3 }, { 896, 40, 8, 4, false, 7 }, { 512, 24, 4, 2, true, 5 } }) {
++            for (ids_mode mode : { IDS_DISTINCT, IDS_SAME, IDS_REPEAT, IDS_SKIP }) {
++                test_mul_mat_id(rng, backend, repack_buft, s.k, s.nrows, s.n_as, s.n_used, s.bcast, s.ntok, mode,
++                                n11, repack_used_id);
++            }
++        }
++        printf("  mul_mat_id: %d checks, %d failed, repacked path %s\n", n_checks - checks1, n_failed - failed1,
++               repack_used_id ? "used" : "not used by this build (stock path only)");
++        printf("  paths taken (op runs): 8x8 %d, 4x4 %d, 4x8 %d, stock %d, unknown %d\n", path_count[PATH_8X8],
++               path_count[PATH_4X4], path_count[PATH_4X8], path_count[PATH_STOCK], path_count[PATH_UNKNOWN]);
++        // where Q2_0 is registered, both ops must have taken a repacked path
++        const bool expect_repack = expected_path(4) != PATH_STOCK;
++        check(repack_used == expect_repack, "mul_mat repacked path used where registered", "");
++        check(repack_used_id == expect_repack, "mul_mat_id repacked path used where registered", "");
++    } else {
++        check(!stock_is_arm_dotprod() && !stock_is_x86_avx2(), "Arm dotprod and x86 AVX2 builds must have the CPU_REPACK buffer type", "");
++        printf("  mul_mat, mul_mat_id: no CPU_REPACK buffer type, skipped\n");
++    }
++    ggml_backend_free(backend);
++
++    printf("  code 11 weights generated: %" PRId64 "\n", n11);
++    printf("test-q2_0-repack: %d checks, %d failed: %s\n", n_checks, n_failed, n_failed == 0 ? "OK" : "FAILED");
++    return n_failed == 0 ? 0 : 1;
++}
+-- 
+2.56.0
+
