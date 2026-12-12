@@ -1,13 +1,13 @@
-From bce94129892fe1db11d8d9a3e763cf8e59f76c28 Mon Sep 17 00:00:00 2001
+From 8f20921150d0b83c57468ce6f41f006a7e695584 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 19:18:02 -0500
-Subject: [PATCH 12/12] tests: add test-tritspeed-v2 comprehensive C++
- verification and E2E GGUF test suite
+Subject: [PATCH] tests: add test-tritspeed-v2 comprehensive C++ verification
+ and E2E GGUF test suite
 
 ---
- tests/CMakeLists.txt        |   2 +
- tests/test-tritspeed-v2.cpp | 725 ++++++++++++++++++++++++++++++++++++
- 2 files changed, 727 insertions(+)
+ tests/CMakeLists.txt        |    2 +
+ tests/test-tritspeed-v2.cpp | 1024 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 1026 insertions(+)
  create mode 100644 tests/test-tritspeed-v2.cpp
 
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
@@ -25,10 +25,10 @@ index d42a6db..073116d 100644
  # libmtmd
 diff --git a/tests/test-tritspeed-v2.cpp b/tests/test-tritspeed-v2.cpp
 new file mode 100644
-index 0000000..ffb914f
+index 0000000..c4ebf74
 --- /dev/null
 +++ b/tests/test-tritspeed-v2.cpp
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,1024 @@
 +#include "ggml.h"
 +#include "ggml-backend.h"
 +#include "ggml-cpu.h"
@@ -41,6 +41,7 @@ index 0000000..ffb914f
 +
 +#include <algorithm>
 +#include <cassert>
++#include <chrono>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstdio>
@@ -48,7 +49,16 @@ index 0000000..ffb914f
 +#include <cstring>
 +#include <random>
 +#include <string>
++#include <unordered_set>
 +#include <vector>
++
++#if defined(_WIN32)
++#    include <process.h>
++#    define TS_GETPID() ((long long) _getpid())
++#else
++#    include <unistd.h>
++#    define TS_GETPID() ((long long) getpid())
++#endif
 +
 +#define CHECK(cond, msg, ...) do { \
 +    if (!(cond)) { \
@@ -439,64 +449,211 @@ index 0000000..ffb914f
 +        ggml_free(ctx);
 +    }
 +
-+    // 4. ggml_mul_mat_id sentinel -1 test with TS_LM9 and TS_LM16
++    // 4. Full mixed-gear rotated MoE test:
++    //    - 3 gears (TQ1_0, TS_LM9, TS_LM16) with ASYMMETRIC gate_up vs down gear assignment
++    //    - I32 zero-cast ggml_get_rows routing (no ggml_cast!)
++    //    - ALL-(-1) skipped-gear token (token 1 routes only to TQ1_0 -> LM9 & LM16 see all -1!)
++    //    - 2-block R256 broadcast on I=512 (rot_mid_dim=256) + R256 input rotation
++    //    - Deterministic k=0..K-1 combine verified vs FP64 reference (max |d| <= 1e-4)
 +    {
-+        const int64_t K = 256, N = 32, E = 3, used = 4;
-+        ggml_init_params p = { 16 * 1024 * 1024, NULL, true };
++        const int64_t D = 256, I = 512, E = 6, K_used = 2, T = 2;
++        const int64_t rdim = 256;
++        ggml_init_params p = { 64 * 1024 * 1024, NULL, true };
 +        ggml_context * ctx = ggml_init(p);
-+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_LM9, K, N, E);
-+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 2);
-+        ggml_tensor * ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, 2);
-+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids_t);
++
++        // Asymmetric gear assignment:
++        //   gate_up: e0,e1 -> TQ1_0(0,1); e2,e3 -> LM9(0,1); e4,e5 -> LM16(0,1)
++        //   down:    e0,e2 -> TQ1_0(0,1); e1,e4 -> LM9(0,1); e3,e5 -> LM16(0,1)
++        const int32_t gu_map[3][6] = {
++            {  0,  1, -1, -1, -1, -1 }, // TQ1_0
++            { -1, -1,  0,  1, -1, -1 }, // LM9
++            { -1, -1, -1, -1,  0,  1 }, // LM16
++        };
++        const int32_t dn_map[3][6] = {
++            {  0, -1,  1, -1, -1, -1 }, // TQ1_0
++            { -1,  0, -1, -1,  1, -1 }, // LM9
++            { -1, -1, -1,  0, -1,  1 }, // LM16
++        };
++        // Token 0 picks experts (0, 5) -> spans TQ1_0/LM16 gate_up and TQ1_0/LM16 down (LM9 all -1!)
++        // Token 1 picks experts (0, 1) -> gate_up ONLY in TQ1_0 (LM9 & LM16 all -1!), down in TQ1_0 & LM9 (LM16 all -1!)
++        const int32_t sel_vals[4] = { 0, 5, 0, 1 };
++        const float   w_vals[4]   = { 0.65f, 0.35f, 0.40f, 0.60f };
++
++        const enum ggml_type gtypes[3] = { GGML_TYPE_TQ1_0, GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 };
++        ggml_tensor * gu_w[3], * dn_w[3], * map_gu_t[3], * map_dn_t[3];
++        for (int g = 0; g < 3; ++g) {
++            gu_w[g]     = ggml_new_tensor_3d(ctx, gtypes[g], D, 2 * I, 2);
++            dn_w[g]     = ggml_new_tensor_3d(ctx, gtypes[g], I, D, 2);
++            map_gu_t[g] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, E);
++            map_dn_t[g] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, E);
++        }
++        ggml_tensor * t_cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
++        ggml_tensor * t_sel    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K_used, T);
++        ggml_tensor * t_w      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K_used, T);
++        ggml_tensor * t_sin    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rdim);
++        ggml_tensor * t_smid   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rdim);
++        ggml_tensor * t_h256   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rdim, rdim);
++
++        // Input rotation (sign-first FP32 FWHT)
++        ggml_tensor * x_rot = ggml_mul_mat(ctx, t_h256, ggml_mul(ctx, t_cur, t_sin));
++        ggml_mul_mat_set_hint(x_rot, GGML_HINT_SRC0_IS_HADAMARD);
++        x_rot = ggml_reshape_3d(ctx, x_rot, D, 1, T);
++
++        ggml_tensor * flat_sel = ggml_reshape_1d(ctx, t_sel, K_used * T);
++        ggml_tensor * gate_up = nullptr;
++        for (int g = 0; g < 3; ++g) {
++            ggml_tensor * lid = ggml_reshape_2d(ctx, ggml_get_rows(ctx, map_gu_t[g], flat_sel), K_used, T);
++            CHECK(lid->type == GGML_TYPE_I32, "ggml_get_rows on I32 map must return I32 directly (zero cast)");
++            ggml_tensor * gu_g = ggml_mul_mat_id(ctx, gu_w[g], x_rot, lid);
++            gate_up = gate_up ? ggml_add(ctx, gate_up, gu_g) : gu_g;
++        }
++        ggml_tensor * gate = ggml_view_3d(ctx, gate_up, I, K_used, T, gate_up->nb[1], gate_up->nb[2], 0);
++        ggml_tensor * up   = ggml_view_3d(ctx, gate_up, I, K_used, T, gate_up->nb[1], gate_up->nb[2], I * gate_up->nb[0]);
++        ggml_tensor * mid  = ggml_swiglu_split(ctx, gate, up); // [512, 2, 2]
++
++        // 2-block R256 broadcast on I=512: [512, 2, 2] -> [256, 2*2*2]
++        ggml_tensor * mid_2d = ggml_reshape_2d(ctx, ggml_cont(ctx, mid), rdim, (I / rdim) * K_used * T);
++        ggml_tensor * mid_r  = ggml_mul_mat(ctx, t_h256, ggml_mul(ctx, mid_2d, t_smid));
++        ggml_mul_mat_set_hint(mid_r, GGML_HINT_SRC0_IS_HADAMARD);
++        mid_r = ggml_reshape_3d(ctx, mid_r, I, K_used, T);
++
++        ggml_tensor * exps = nullptr;
++        for (int g = 0; g < 3; ++g) {
++            ggml_tensor * lid = ggml_reshape_2d(ctx, ggml_get_rows(ctx, map_dn_t[g], flat_sel), K_used, T);
++            CHECK(lid->type == GGML_TYPE_I32, "ggml_get_rows on I32 down map must return I32 directly");
++            ggml_tensor * dn_g = ggml_mul_mat_id(ctx, dn_w[g], mid_r, lid);
++            exps = exps ? ggml_add(ctx, exps, dn_g) : dn_g;
++        }
++        exps = ggml_mul(ctx, exps, t_w);
++        ggml_tensor * moe_out = ggml_add(ctx,
++            ggml_view_2d(ctx, exps, D, T, exps->nb[2], 0),
++            ggml_view_2d(ctx, exps, D, T, exps->nb[2], exps->nb[1]));
++
 +        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        CHECK(buf != nullptr, "alloc mixed-gear MoE test buffer failed");
 +
-+        std::vector<float> as_f((size_t)(K * N * E)), b_f((size_t)(K * 2));
-+        for (float & v : as_f) v = ndist(rng) * 0.2f;
-+        for (float & v : b_f)  v = ndist(rng);
-+        std::vector<block_ts_lm9> as_q((size_t)(N * E));
-+        quantize_row_ts_lm9_ref(as_f.data(), as_q.data(), K * N * E);
-+        std::vector<float> as_deq((size_t)(K * N * E));
-+        dequantize_row_ts_lm9(as_q.data(), as_deq.data(), K * N * E);
++        std::vector<float> cur_f((size_t)(D * T)), sin_f(rdim), smid_f(rdim);
++        for (float & v : cur_f) v = ndist(rng) * 0.5f;
++        for (int i = 0; i < rdim; ++i) {
++            sin_f[i]  = (rng() & 1u) ? 1.0f : -1.0f;
++            smid_f[i] = (rng() & 1u) ? 1.0f : -1.0f;
++        }
++        ggml_backend_tensor_set(t_cur,  cur_f.data(),  0, cur_f.size() * sizeof(float));
++        ggml_backend_tensor_set(t_sel,  sel_vals,      0, sizeof(sel_vals));
++        ggml_backend_tensor_set(t_w,    w_vals,        0, sizeof(w_vals));
++        ggml_backend_tensor_set(t_sin,  sin_f.data(),  0, sin_f.size() * sizeof(float));
++        ggml_backend_tensor_set(t_smid, smid_f.data(), 0, smid_f.size() * sizeof(float));
 +
-+        int32_t ids_vals[8] = { 0, -1, 2, -1, -1, 1, -1, 0 };
-+        ggml_backend_tensor_set(as, as_q.data(), 0, as_q.size() * sizeof(block_ts_lm9));
-+        ggml_backend_tensor_set(b, b_f.data(), 0, b_f.size() * sizeof(float));
-+        ggml_backend_tensor_set(ids_t, ids_vals, 0, sizeof(ids_vals));
++        std::vector<float> gu_deq[3], dn_deq[3];
++        for (int g = 0; g < 3; ++g) {
++            ggml_backend_tensor_set(map_gu_t[g], gu_map[g], 0, sizeof(gu_map[g]));
++            ggml_backend_tensor_set(map_dn_t[g], dn_map[g], 0, sizeof(dn_map[g]));
++
++            std::vector<float> gu_src((size_t)(2 * 2 * I * D)), dn_src((size_t)(2 * D * I));
++            for (float & v : gu_src) v = ndist(rng) * 0.15f;
++            for (float & v : dn_src) v = ndist(rng) * 0.15f;
++
++            const size_t gu_bytes = ggml_nbytes(gu_w[g]);
++            const size_t dn_bytes = ggml_nbytes(dn_w[g]);
++            std::vector<uint8_t> gu_q(gu_bytes), dn_q(dn_bytes);
++            ggml_quantize_chunk(gtypes[g], gu_src.data(), gu_q.data(), 0, 2 * 2 * I, D, NULL);
++            ggml_quantize_chunk(gtypes[g], dn_src.data(), dn_q.data(), 0, 2 * D, I, NULL);
++            ggml_backend_tensor_set(gu_w[g], gu_q.data(), 0, gu_q.size());
++            ggml_backend_tensor_set(dn_w[g], dn_q.data(), 0, dn_q.size());
++
++            gu_deq[g].resize(gu_src.size());
++            dn_deq[g].resize(dn_src.size());
++            const auto * traits = ggml_get_type_traits(gtypes[g]);
++            traits->to_float(gu_q.data(), gu_deq[g].data(), (int64_t) gu_deq[g].size());
++            traits->to_float(dn_q.data(), dn_deq[g].data(), (int64_t) dn_deq[g].size());
++        }
 +
 +        ggml_cgraph * gf = ggml_new_graph(ctx);
-+        ggml_build_forward_expand(gf, out);
-+        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "mul_mat_id TS_LM9 failed");
++        ggml_build_forward_expand(gf, moe_out);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "mixed-gear MoE graph compute failed");
 +
-+        std::vector<float> got((size_t)(N * used * 2));
-+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
-+        for (int t = 0; t < 2; ++t) {
-+            for (int slot = 0; slot < used; ++slot) {
-+                int eid = ids_vals[t * used + slot];
-+                for (int r = 0; r < N; ++r) {
-+                    float val = got[(size_t)(t * used * N + slot * N + r)];
-+                    if (eid < 0) {
-+                        CHECK(val == 0.0f, "mul_mat_id sentinel -1 produced non-zero %g", val);
-+                    } else {
-+                        double ref = 0.0;
-+                        for (int k = 0; k < K; ++k) {
-+                            ref += (double) as_deq[(size_t)(eid * N * K + r * K + k)] * (double) b_f[(size_t)(t * K + k)];
-+                        }
-+                        CHECK(fabsf(val - (float) ref) <= 1e-4f, "mul_mat_id TS_LM9 err=%g", fabsf(val - (float) ref));
-+                    }
++        std::vector<float> got_moe((size_t)(D * T));
++        ggml_backend_tensor_get(moe_out, got_moe.data(), 0, got_moe.size() * sizeof(float));
++
++        // Standalone FP64 reference of the exact mixed-gear asymmetric MoE + 2-block R256 broadcast
++        // Note: stock TQ1_0 uses vec_dot_tq1_0_q8_K (Q8_K quantized activations), while TS_LM9/TS_LM16 use exact F32.
++        auto q8k_deq = [](const std::vector<double> & src) -> std::vector<double> {
++            const size_t n = src.size();
++            std::vector<float> xf(n), xdeq(n);
++            for (size_t i = 0; i < n; ++i) xf[i] = (float) src[i];
++            std::vector<block_q8_K> q(n / QK_K);
++            quantize_row_q8_K_ref(xf.data(), q.data(), (int64_t) n);
++            dequantize_row_q8_K(q.data(), xdeq.data(), (int64_t) n);
++            std::vector<double> out(n);
++            for (size_t i = 0; i < n; ++i) out[i] = (double) xdeq[i];
++            return out;
++        };
++
++        double max_moe_err = 0.0;
++        for (int t = 0; t < T; ++t) {
++            std::vector<double> xr(D);
++            for (int i = 0; i < D; ++i) xr[i] = (double) cur_f[t * D + i] * (double) sin_f[i];
++            fwht_f64_ref(xr);
++            std::vector<double> xr_q8 = q8k_deq(xr);
++
++            std::vector<double> acc(D, 0.0);
++            for (int slot = 0; slot < K_used; ++slot) {
++                const int eid = sel_vals[t * K_used + slot];
++                int g_gu = -1, loc_gu = -1, g_dn = -1, loc_dn = -1;
++                for (int g = 0; g < 3; ++g) {
++                    if (gu_map[g][eid] >= 0) { g_gu = g; loc_gu = gu_map[g][eid]; }
++                    if (dn_map[g][eid] >= 0) { g_dn = g; loc_dn = dn_map[g][eid]; }
++                }
++                CHECK(g_gu >= 0 && g_dn >= 0, "invalid gear map");
++
++                const auto & xr_eff = (g_gu == 0) ? xr_q8 : xr;
++                std::vector<double> gu_out(2 * I, 0.0);
++                for (int r = 0; r < 2 * I; ++r) {
++                    double s = 0.0;
++                    const size_t base = (size_t)(loc_gu * (2 * I) + r) * D;
++                    for (int k = 0; k < D; ++k) s += (double) gu_deq[g_gu][base + k] * xr_eff[k];
++                    gu_out[r] = s;
++                }
++                std::vector<double> h_mid(I, 0.0);
++                for (int r = 0; r < I; ++r) {
++                    const double gv = gu_out[r];
++                    const double silu_g = gv / (1.0 + std::exp(-gv));
++                    h_mid[r] = silu_g * gu_out[I + r];
++                }
++                // 2-block R256 broadcast on I=512
++                for (int blk = 0; blk < 2; ++blk) {
++                    std::vector<double> b(rdim);
++                    for (int j = 0; j < rdim; ++j) b[j] = h_mid[blk * rdim + j] * (double) smid_f[j];
++                    fwht_f64_ref(b);
++                    for (int j = 0; j < rdim; ++j) h_mid[blk * rdim + j] = b[j];
++                }
++                const std::vector<double> h_mid_eff = (g_dn == 0) ? q8k_deq(h_mid) : h_mid;
++                for (int r = 0; r < D; ++r) {
++                    double s = 0.0;
++                    const size_t base = (size_t)(loc_dn * D + r) * I;
++                    for (int k = 0; k < I; ++k) s += (double) dn_deq[g_dn][base + k] * h_mid_eff[k];
++                    acc[r] += s * (double) w_vals[t * K_used + slot];
 +                }
 +            }
++            for (int r = 0; r < D; ++r) {
++                max_moe_err = std::max(max_moe_err, std::fabs((double) got_moe[t * D + r] - acc[r]));
++            }
 +        }
++        CHECK(max_moe_err <= 1e-4, "mixed-gear asymmetric MoE (I=512, all-(-1), I32 map) max_err=%g > 1e-4", max_moe_err);
 +        ggml_backend_buffer_free(buf);
 +        ggml_free(ctx);
 +    }
 +
 +    ggml_backend_free(cpu);
-+    printf("[PASS] test_lm16_ptq_tp2_and_ple_get_rows (LM16 SQNR=%.2f dB, PTQ1/2 [128,4096] get_rows+Q_ple^T, mul_mat_id -1 sentinel)\n", sqnr16);
++    printf("[PASS] test_lm16_ptq_tp2_and_ple_get_rows (LM16 SQNR=%.2f dB, PTQ1/2 [128,4096] get_rows+Q_ple^T, asym 3-gear I=512 MoE + I32 map + all-(-1) OK)\n", sqnr16);
 +    return 0;
 +}
 +
 +static int test_type_registry_guard() {
-+    const std::string tmp_path = "/tmp/ts_v2_registry_test.gguf";
++    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
++    static int seq = 0;
++    const std::string tmp_path = "/tmp/ts_v2_registry_test_" + std::to_string(TS_GETPID()) + "_" +
++                                 std::to_string((long long) now_ns) + "_" + std::to_string(++seq) + ".gguf";
 +    auto test_reg = [&](const char * reg_json, bool expect_pass) -> int {
 +        gguf_context * w = gguf_init_empty();
 +        gguf_set_val_str(w, "general.architecture", "qwen4exp");
@@ -529,12 +686,20 @@ index 0000000..ffb914f
 +    if (test_reg("{\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":105}}", false)) return 1;
 +    // Corrupted qk -> HARD FAIL
 +    if (test_reg("{\"TS_LM16\":{\"id\":201,\"qk\":128,\"bytes\":130}}", false)) return 1;
++    // Swapped ID (TS_LM9 pointing to TS_LM16's id=201 with matching qk/bytes!) -> HARD FAIL (P0-4)
++    if (test_reg("{\"TS_LM9\":{\"id\":201,\"qk\":256,\"bytes\":130}}", false)) return 1;
 +    // Reserved gap ID -> HARD FAIL
 +    if (test_reg("{\"BOGUS\":{\"id\":150,\"qk\":256,\"bytes\":106}}", false)) return 1;
++    if (test_reg("{\"RESERVED\":{\"id\":150,\"qk\":0,\"bytes\":0}}", false)) return 1;
++    // Negative number -> HARD FAIL (no signed overflow UB!)
++    if (test_reg("{\"TS_LM9\":{\"id\":-1,\"qk\":256,\"bytes\":106}}", false)) return 1;
++    // Trailing commas (inner & outer) -> HARD FAIL
++    if (test_reg("{\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":106,}}", false)) return 1;
++    if (test_reg("{\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":106},}", false)) return 1;
 +    // Malformed JSON -> HARD FAIL
 +    if (test_reg("{not valid json", false)) return 1;
 +
-+    printf("[PASS] test_type_registry_guard (full + subset PASS; bad bytes/qk/gap/malformed HARD-FAIL)\n");
++    printf("[PASS] test_type_registry_guard (full+subset PASS; bad bytes/qk/swapped-ID/gap/RESERVED/neg/trailing-comma/malformed HARD-FAIL)\n");
 +    return 0;
 +}
 +
@@ -622,16 +787,137 @@ index 0000000..ffb914f
 +    if (run_rot_case(2048, 404)) return 1;
 +    if (run_rot_case(256,  505)) return 1;
 +
++    // 2-block R256 broadcast test (I = 512, rot_mid_dim = 256, shape [512, K=4, T=2])
++    {
++        const int64_t rdim = 256, I = 512, K = 4, T = 2;
++        std::mt19937 rng(5050);
++        std::normal_distribution<float> ndist(0.0f, 1.0f);
++        std::vector<float> signs(rdim), x_in((size_t)(I * K * T));
++        for (int i = 0; i < rdim; ++i) signs[i] = (rng() & 1u) ? 1.0f : -1.0f;
++        for (float & v : x_in) v = ndist(rng);
++
++        ggml_init_params p = { 32 * 1024 * 1024, NULL, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * t_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, I, K, T);
++        ggml_tensor * t_s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rdim);
++        ggml_tensor * t_h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rdim, rdim);
++        ggml_tensor * x2d = ggml_reshape_2d(ctx, t_x, rdim, (I / rdim) * K * T);
++        ggml_tensor * xr  = ggml_mul_mat(ctx, t_h, ggml_mul(ctx, x2d, t_s));
++        ggml_mul_mat_set_hint(xr, GGML_HINT_SRC0_IS_HADAMARD);
++        ggml_tensor * out = ggml_reshape_3d(ctx, xr, I, K, T);
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        ggml_backend_tensor_set(t_x, x_in.data(),  0, x_in.size() * sizeof(float));
++        ggml_backend_tensor_set(t_s, signs.data(), 0, signs.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "2-block R256 broadcast failed");
++
++        std::vector<float> got(x_in.size());
++        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
++
++        double max_err = 0.0;
++        for (int64_t col = 0; col < K * T; ++col) {
++            for (int blk = 0; blk < 2; ++blk) {
++                std::vector<double> ref(rdim);
++                const size_t off = (size_t)(col * I + blk * rdim);
++                for (int j = 0; j < rdim; ++j) ref[j] = (double) x_in[off + j] * (double) signs[j];
++                fwht_f64_ref(ref);
++                for (int j = 0; j < rdim; ++j) {
++                    max_err = std::max(max_err, std::fabs((double) got[off + j] - ref[j]));
++                }
++            }
++        }
++        CHECK(max_err <= 1e-5, "2-block R256 broadcast (I=512) max_err=%g > 1e-5", max_err);
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        printf("[PASS] test_fwht_R256_2block_I512 (max|d|_f64=%.2e, broadcast across [512,4,2] verified)\n", max_err);
++    }
++
 +    ggml_backend_free(cpu);
 +    return 0;
 +}
 +
-+static int run_gguf_e2e(const std::string & model_path, bool test_quant_kv) {
++struct ts_cb_dump_state {
++    std::string dump_dir;
++    std::unordered_set<std::string> dumped;
++};
++
++static bool ts_cb_eval_dump(struct ggml_tensor * t, bool ask, void * user_data) {
++    auto * st = static_cast<ts_cb_dump_state *>(user_data);
++    if (!st || st->dump_dir.empty() || !t || !t->name[0]) return true;
++    const std::string name(t->name);
++    const bool want =
++        name == "ple_embd" ||
++        name == "ffn_moe_logits-0" ||
++        name == "ffn_moe_rot_in-0" ||
++        name == "ffn_moe_gate_up-0" ||
++        name == "ffn_moe_swiglu-0" ||
++        name == "ffn_moe_rot_mid-0" ||
++        name == "ffn_moe_down-0" ||
++        name == "ffn_moe_out-0";
++    auto save_tensor = [&](const std::string & fname, struct ggml_tensor * src) {
++        if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) return;
++        const size_t nb = ggml_nbytes(src);
++        std::vector<uint8_t> buf(nb);
++        ggml_backend_tensor_get(src, buf.data(), 0, nb);
++        const std::string path = st->dump_dir + "/" + fname + ".f32";
++        if (FILE * fp = fopen(path.c_str(), "wb")) {
++            fwrite(buf.data(), 1, nb, fp);
++            fclose(fp);
++        }
++    };
++    // Also capture leaf input `ple_embd` (used by external TSV5PLE2 reader) when consumed by a graph node
++    if (!ask && !st->dumped.count("ple_embd")) {
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            if (t->src[s] && strcmp(t->src[s]->name, "ple_embd") == 0) {
++                st->dumped.insert("ple_embd");
++                save_tensor("ple_embd", t->src[s]);
++                break;
++            }
++        }
++    }
++    if (!want || st->dumped.count(name)) return true;
++    if (ask) return true;
++    st->dumped.insert(name);
++    save_tensor(name, t);
++    // Also dump the unrotated MoE input `cur` feeding ffn_moe_logits-0 so Python can run exact MoE parity!
++    if (name == "ffn_moe_logits-0" && t->src[1] != nullptr) {
++        save_tensor("ffn_moe_cur-0", t->src[1]);
++    }
++    return true;
++}
++
++static int run_gguf_e2e(const std::string & model_path, const std::string & tsv5_path,
++                        const std::string & dump_cb_dir, bool test_quant_kv) {
 +    llama_backend_init();
 +
 +    llama_model_params mparams = llama_model_default_params();
 +    mparams.n_gpu_layers = 0; // CPU reference verification
 +    mparams.check_tensors = true;
++    if (!tsv5_path.empty()) {
++        mparams.ts_ple_tsv5_path = tsv5_path.c_str();
++    }
++
++    // P0-3 test: verify no_alloc == true graph sizing (used by llama_params_fit) does not crash!
++    {
++        llama_model_params no_alloc_mp = mparams;
++        no_alloc_mp.no_alloc      = true;
++        no_alloc_mp.load_mode     = LLAMA_LOAD_MODE_NONE;
++        no_alloc_mp.check_tensors = false;
++        llama_model * dry_model = llama_model_load_from_file(model_path.c_str(), no_alloc_mp);
++        CHECK(dry_model != nullptr, "no_alloc=true load failed on '%s'", model_path.c_str());
++        llama_context_params dry_cp = llama_context_default_params();
++        dry_cp.n_ctx = 64;
++        dry_cp.n_batch = 16;
++        dry_cp.n_threads = 2;
++        dry_cp.no_perf = true;
++        llama_context * dry_ctx = llama_init_from_model(dry_model, dry_cp);
++        CHECK(dry_ctx != nullptr, "no_alloc=true context/graph sizing failed on '%s'", model_path.c_str());
++        llama_free(dry_ctx);
++        llama_model_free(dry_model);
++    }
 +
 +    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
 +    CHECK(model != nullptr, "Failed to load GGUF model '%s'", model_path.c_str());
@@ -640,13 +926,20 @@ index 0000000..ffb914f
 +    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 +    CHECK(n_vocab > 0, "Invalid vocab size %d", n_vocab);
 +
-+    auto run_once = [&](enum ggml_type tk, enum ggml_type tv, std::vector<float> & logits_out) -> int {
++    auto run_once = [&](enum ggml_type tk, enum ggml_type tv, std::vector<float> & logits_out,
++                        const std::string & cb_dir) -> int {
 +        llama_context_params cparams = llama_context_default_params();
 +        cparams.n_ctx     = 256;
 +        cparams.n_batch   = 32;
 +        cparams.n_threads = 4;
 +        cparams.type_k    = tk;
 +        cparams.type_v    = tv;
++
++        ts_cb_dump_state dump_st { cb_dir, {} };
++        if (!cb_dir.empty()) {
++            cparams.cb_eval           = ts_cb_eval_dump;
++            cparams.cb_eval_user_data = &dump_st;
++        }
 +
 +        llama_context * ctx = llama_init_from_model(model, cparams);
 +        CHECK(ctx != nullptr, "Failed to create llama_context (tk=%s, tv=%s)", ggml_type_name(tk), ggml_type_name(tv));
@@ -696,8 +989,8 @@ index 0000000..ffb914f
 +    };
 +
 +    std::vector<float> r1, r2;
-+    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r1)) { llama_model_free(model); llama_backend_free(); return 1; }
-+    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r2)) { llama_model_free(model); llama_backend_free(); return 1; }
++    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r1, dump_cb_dir)) { llama_model_free(model); llama_backend_free(); return 1; }
++    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r2, ""))          { llama_model_free(model); llama_backend_free(); return 1; }
 +
 +    float max_diff = 0.0f;
 +    for (size_t i = 0; i < r1.size(); ++i) {
@@ -709,14 +1002,14 @@ index 0000000..ffb914f
 +    int32_t top1 = (int32_t)(std::max_element(r1.begin(), r1.begin() + n_vocab) - r1.begin());
 +    double l2 = 0.0;
 +    for (int32_t i = 0; i < n_vocab; ++i) l2 += (double) r1[i] * r1[i];
-+    printf("[PASS] e2e_gguf_f16_kv '%s' (n_vocab=%d, top1=%d, logit=%.5f, L2=%.4f, det_diff=%.6f)\n",
++    printf("[PASS] e2e_gguf_f16_kv '%s' (n_vocab=%d, top1=%d, logit=%.5f, L2=%.4f, det_diff=%.6f, no_alloc_fit=OK)\n",
 +           model_path.c_str(), n_vocab, top1, r1[top1], std::sqrt(l2), max_diff);
 +
 +    if (test_quant_kv) {
 +        // Verify strict FP32 DeltaNet state lock holds even when KV cache is Q8_0!
 +        std::vector<float> rq1, rq2;
-+        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq1)) { llama_model_free(model); llama_backend_free(); return 1; }
-+        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq2)) { llama_model_free(model); llama_backend_free(); return 1; }
++        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq1, "")) { llama_model_free(model); llama_backend_free(); return 1; }
++        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq2, "")) { llama_model_free(model); llama_backend_free(); return 1; }
 +        float qdiff = 0.0f;
 +        for (size_t i = 0; i < rq1.size(); ++i) qdiff = std::max(qdiff, fabsf(rq1[i] - rq2[i]));
 +        CHECK(qdiff == 0.0f, "Non-deterministic logits under Q8_0 KV: max|d|=%g", qdiff);
@@ -731,17 +1024,23 @@ index 0000000..ffb914f
 +int main(int argc, char ** argv) {
 +    ggml_cpu_init();
 +    std::string gguf_path;
++    std::string tsv5_path;
++    std::string dump_cb_dir;
 +    bool test_qkv = true;
 +    for (int i = 1; i < argc; ++i) {
 +        if (strcmp(argv[i], "--gguf") == 0 && i + 1 < argc) {
 +            gguf_path = argv[++i];
++        } else if (strcmp(argv[i], "--tsv5") == 0 && i + 1 < argc) {
++            tsv5_path = argv[++i];
++        } else if (strcmp(argv[i], "--dump-cb") == 0 && i + 1 < argc) {
++            dump_cb_dir = argv[++i];
 +        } else if (strcmp(argv[i], "--no-qkv") == 0) {
 +            test_qkv = false;
 +        }
 +    }
 +
 +    if (!gguf_path.empty()) {
-+        return run_gguf_e2e(gguf_path, test_qkv);
++        return run_gguf_e2e(gguf_path, tsv5_path, dump_cb_dir, test_qkv);
 +    }
 +
 +    if (test_type_traits_and_gaps())           return 1;

@@ -1,21 +1,23 @@
-From cf9ef639a561529d8e01b169e1d4840cc09ef40e Mon Sep 17 00:00:00 2001
+From 121ff57d20a7ce90527a08701893b89f0ec10b02 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 19:03:56 -0500
 Subject: [PATCH 10/12] ggml: add TritSpeed v2 types
  (TS_LM9/LM16/TP2_0/PTQ1_0/PTQ2_0), reference kernels, and type_registry guard
 
 ---
- ggml/include/ggml.h          |  20 +-
- ggml/src/ggml-common.h       |  47 ++++
- ggml/src/ggml-cpu/ggml-cpu.c |  31 +++
- ggml/src/ggml-cpu/ops.cpp    |  36 +++
- ggml/src/ggml-cpu/quants.c   | 405 ++++++++++++++++++++++++++++
- ggml/src/ggml-cpu/quants.h   |  18 ++
- ggml/src/ggml-quants.c       | 507 +++++++++++++++++++++++++++++++++++
- ggml/src/ggml-quants.h       |  18 ++
- ggml/src/ggml.c              |  59 +++-
- ggml/src/gguf.cpp            | 207 +++++++++++++-
- 10 files changed, 1339 insertions(+), 9 deletions(-)
+ ggml/include/ggml.h                     |  20 +-
+ ggml/src/ggml-common.h                  |  47 +++
+ ggml/src/ggml-cpu/ggml-cpu.c            |  31 ++
+ ggml/src/ggml-cpu/ops.cpp               |  36 ++
+ ggml/src/ggml-cpu/quants.c              | 405 +++++++++++++++++++
+ ggml/src/ggml-cpu/quants.h              |  18 +
+ ggml/src/ggml-metal/ggml-metal-device.m |  16 +-
+ ggml/src/ggml-quants.c                  | 507 ++++++++++++++++++++++++
+ ggml/src/ggml-quants.h                  |  18 +
+ ggml/src/ggml-sycl/ggml-sycl.cpp        |  21 +-
+ ggml/src/ggml.c                         |  59 ++-
+ ggml/src/gguf.cpp                       | 218 +++++++++-
+ 12 files changed, 1382 insertions(+), 14 deletions(-)
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
 index a223d69..773ad6d 100644
@@ -710,6 +712,46 @@ index 2459b76..87add3f 100644
  void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_iq2_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_iq2_s_q8_K  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index fcec73f..6c69171 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1540,13 +1540,24 @@ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op,
+     return true;
+ }
+ 
++static bool ggml_metal_type_is_unsupported_ts(enum ggml_type t) {
++    return t == GGML_TYPE_TS_LM9    ||
++           t == GGML_TYPE_TS_LM16   ||
++           t == GGML_TYPE_TS_TP2_0  ||
++           t == GGML_TYPE_TS_PTQ1_0 ||
++           t == GGML_TYPE_TS_PTQ2_0 ||
++           t == GGML_TYPE_TS_V5_PLE ||
++           ggml_type_size(t) == 0;
++}
++
+ static bool ggml_metal_supports_mul_mat_op(
+         bool has_simdgroup_reduction,
+         const struct ggml_tensor * op,
+         bool src0_f16_has_mv,
+         bool mm_path) {
+     if (!has_simdgroup_reduction ||
+-        op->src[0]->type == GGML_TYPE_TQ1_0) {
++        op->src[0]->type == GGML_TYPE_TQ1_0 ||
++        ggml_metal_type_is_unsupported_ts(op->src[0]->type)) {
+         return false;
+     }
+ 
+@@ -2068,7 +2079,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
+                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
+         case GGML_OP_GET_ROWS:
+-            return op->src[0]->type != GGML_TYPE_TQ1_0;
++            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
++                   !ggml_metal_type_is_unsupported_ts(op->src[0]->type);
+         case GGML_OP_SET_ROWS:
+             {
+                 if (op->src[0]->type == GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
 index 5f0658d..30d82ce 100644
 --- a/ggml/src/ggml-quants.c
@@ -1278,6 +1320,52 @@ index ca36d13..0e3b7cc 100644
  GGML_API size_t quantize_q2_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
  GGML_API size_t quantize_q3_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
  GGML_API size_t quantize_q4_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 1ed3f87..4ab8d0e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7613,7 +7613,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                     return false;
+                 }
+ 
+-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0) {
++                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0 ||
++                    src0_type == GGML_TYPE_TS_LM9 || src0_type == GGML_TYPE_TS_LM16 ||
++                    src0_type == GGML_TYPE_TS_TP2_0 || src0_type == GGML_TYPE_TS_PTQ1_0 ||
++                    src0_type == GGML_TYPE_TS_PTQ2_0 || src0_type == GGML_TYPE_TS_V5_PLE ||
++                    ggml_type_size(src0_type) == 0) {
+                     return false;
+                 }
+ 
+@@ -7683,7 +7687,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+         case GGML_OP_SET_ROWS:
+             {
+-                if (op->type == GGML_TYPE_TQ2_0 || op->type == GGML_TYPE_TQ1_0) {
++                if (op->type == GGML_TYPE_TQ2_0 || op->type == GGML_TYPE_TQ1_0 ||
++                    op->type == GGML_TYPE_TS_LM9 || op->type == GGML_TYPE_TS_LM16 ||
++                    op->type == GGML_TYPE_TS_TP2_0 || op->type == GGML_TYPE_TS_PTQ1_0 ||
++                    op->type == GGML_TYPE_TS_PTQ2_0 || op->type == GGML_TYPE_TS_V5_PLE ||
++                    ggml_type_size(op->type) == 0) {
+                     return false;
+                 }
+                 auto res = (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+@@ -7811,7 +7819,14 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                 }
+ 
+                 if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
+-                    src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0) {
++                    src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0 ||
++                    src0_type == GGML_TYPE_TS_LM9 || src1_type == GGML_TYPE_TS_LM9 ||
++                    src0_type == GGML_TYPE_TS_LM16 || src1_type == GGML_TYPE_TS_LM16 ||
++                    src0_type == GGML_TYPE_TS_TP2_0 || src1_type == GGML_TYPE_TS_TP2_0 ||
++                    src0_type == GGML_TYPE_TS_PTQ1_0 || src1_type == GGML_TYPE_TS_PTQ1_0 ||
++                    src0_type == GGML_TYPE_TS_PTQ2_0 || src1_type == GGML_TYPE_TS_PTQ2_0 ||
++                    src0_type == GGML_TYPE_TS_V5_PLE || src1_type == GGML_TYPE_TS_V5_PLE ||
++                    ggml_type_size(src0_type) == 0 || ggml_type_size(src1_type) == 0) {
+                     return false;
+                 }
+ 
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
 index 7dc9bae..651d3b2 100644
 --- a/ggml/src/ggml.c
@@ -1363,10 +1451,10 @@ index 7dc9bae..651d3b2 100644
          case GGML_TYPE_IQ2_XS:  result = quantize_iq2_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_IQ3_XXS: result = quantize_iq3_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
 diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
-index 61e9355..bc1c6a2 100644
+index 61e9355..158b3e8 100644
 --- a/ggml/src/gguf.cpp
 +++ b/ggml/src/gguf.cpp
-@@ -620,6 +620,205 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+@@ -620,6 +620,216 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
              gguf_free(ctx);
              return nullptr;
          }
@@ -1409,37 +1497,37 @@ index 61e9355..bc1c6a2 100644
 +                ++p;
 +                return true;
 +            };
-+            auto parse_i64 = [&](int64_t & out) -> bool {
++            auto parse_nonneg_i64 = [&](int64_t & out) -> bool {
 +                skip_ws();
-+                bool neg = false;
-+                if (*p == '-') {
-+                    neg = true;
-+                    ++p;
-+                }
 +                if (*p < '0' || *p > '9') {
 +                    return false;
 +                }
 +                uint64_t v = 0;
 +                while (*p >= '0' && *p <= '9') {
 +                    const uint64_t digit = (uint64_t)(*p - '0');
-+                    if (v > (UINT64_MAX - digit) / 10u) {
++                    if (v > ((uint64_t) INT64_MAX - digit) / 10u) {
 +                        return false;
 +                    }
 +                    v = v * 10u + digit;
 +                    ++p;
 +                }
-+                if (neg) {
-+                    if (v > (uint64_t) INT64_MAX + 1u) {
-+                        return false;
-+                    }
-+                    out = -(int64_t) v;
-+                } else {
-+                    if (v > (uint64_t) INT64_MAX) {
-+                        return false;
-+                    }
-+                    out = (int64_t) v;
-+                }
++                out = (int64_t) v;
 +                return true;
++            };
++            auto ascii_ieq = [](const char * a, const char * b) -> bool {
++                if (!a || !b) {
++                    return false;
++                }
++                while (*a && *b) {
++                    unsigned char ca = (unsigned char) *a++;
++                    unsigned char cb = (unsigned char) *b++;
++                    if (ca >= 'A' && ca <= 'Z') { ca = (unsigned char)(ca + ('a' - 'A')); }
++                    if (cb >= 'A' && cb <= 'Z') { cb = (unsigned char)(cb + ('a' - 'A')); }
++                    if (ca != cb) {
++                        return false;
++                    }
++                }
++                return *a == '\0' && *b == '\0';
 +            };
 +
 +            bool reg_ok = true;
@@ -1491,7 +1579,7 @@ index 61e9355..bc1c6a2 100644
 +                            }
 +                            ++p;
 +                            int64_t num = 0;
-+                            if (!parse_i64(num)) {
++                            if (!parse_nonneg_i64(num)) {
 +                                reg_ok = false;
 +                                break;
 +                            }
@@ -1509,6 +1597,10 @@ index 61e9355..bc1c6a2 100644
 +                            if (*p == ',') {
 +                                ++p;
 +                                skip_ws();
++                                if (*p == '}') {
++                                    reg_ok = false;
++                                    break;
++                                }
 +                            } else if (*p != '}') {
 +                                reg_ok = false;
 +                                break;
@@ -1532,8 +1624,15 @@ index 61e9355..bc1c6a2 100644
 +                            reg_ok = false;
 +                            break;
 +                        }
++                        const char *  compiled_name  = ggml_type_name((enum ggml_type) id_val);
 +                        const int64_t compiled_qk    = ggml_blck_size((enum ggml_type) id_val);
 +                        const size_t  compiled_bytes = ggml_type_size((enum ggml_type) id_val);
++                        if (!compiled_name || ascii_ieq(compiled_name, "RESERVED") || !ascii_ieq(type_name.c_str(), compiled_name)) {
++                            GGML_LOG_ERROR("%s: tritspeed.type_registry name mismatch for '%s' (id=%" PRId64 "): compiled type_name='%s'\n",
++                                __func__, type_name.c_str(), id_val, compiled_name ? compiled_name : "<null>");
++                            reg_ok = false;
++                            break;
++                        }
 +                        if (compiled_qk <= 0 || qk_val != compiled_qk || bytes_val != (int64_t) compiled_bytes) {
 +                            GGML_LOG_ERROR("%s: tritspeed.type_registry mismatch for '%s' (id=%" PRId64 "): "
 +                                "file=(qk=%" PRId64 ", bytes=%" PRId64 ") vs compiled=(qk=%" PRId64 ", bytes=%zu)\n",
@@ -1572,7 +1671,7 @@ index 61e9355..bc1c6a2 100644
      }
  
      // read the tensor info
-@@ -732,11 +931,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+@@ -732,11 +942,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
              const size_t  type_size = ggml_type_size(info.t.type);
              const int64_t blck_size = ggml_blck_size(info.t.type);
  
