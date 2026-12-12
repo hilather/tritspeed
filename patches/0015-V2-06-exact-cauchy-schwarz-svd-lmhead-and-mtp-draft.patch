@@ -1,0 +1,1216 @@
+From 5c298209edf11a729088c6632f07046680137029 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:38:36 -0500
+Subject: [PATCH 1/2] llama: add provably exact Cauchy-Schwarz SVD lm_head
+ (TSSVDLH2) and lossless MTP draft head
+
+---
+ common/arg.cpp              |  45 ++
+ common/common.cpp           |   7 +-
+ common/common.h             |   5 +
+ include/llama.h             |   8 +
+ src/CMakeLists.txt          |   1 +
+ src/llama-model.cpp         |  54 +++
+ src/llama-model.h           |  10 +
+ src/llama-ts-svd-lmhead.cpp | 791 ++++++++++++++++++++++++++++++++++++
+ src/llama-ts-svd-lmhead.h   | 100 +++++
+ src/models/qwen4exp.cpp     |  43 +-
+ 10 files changed, 1060 insertions(+), 4 deletions(-)
+ create mode 100644 src/llama-ts-svd-lmhead.cpp
+ create mode 100644 src/llama-ts-svd-lmhead.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 814ed77..2e5838d 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2717,6 +2717,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.ts_ple_tsv5_path = value;
+         }
+     ).set_env("TRITSPEED_PLE_TSV5"));
++    add_opt(common_arg(
++        {"--ts-svd-lm-head"}, "PATH",
++        "optional provably exact Cauchy-Schwarz SVD lm_head sidecar (TSSVDLH2) for fast exact decode",
++        [](common_params & params, const std::string & value) {
++            params.ts_svd_lm_head_path = value;
++        }
++    ).set_env("TRITSPEED_SVD_LM_HEAD"));
++    add_opt(common_arg(
++        {"--ts-draft-lm-head"}, "PATH",
++        "optional dedicated lossless MTP draft lm_head sidecar (TSSVDLH2; defaults to --ts-svd-lm-head if set)",
++        [](common_params & params, const std::string & value) {
++            params.ts_draft_lm_head_path = value;
++        }
++    ).set_env("TRITSPEED_DRAFT_LM_HEAD"));
++    add_opt(common_arg(
++        {"--ts-svd-lm-head-topk"}, "K",
++        "exact top-K guarantee for --ts-svd-lm-head Cauchy-Schwarz pruning (default: 1)",
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("--ts-svd-lm-head-topk must be >= 1");
++            }
++            params.ts_svd_lm_head_topk = value;
++        }
++    ));
++    add_opt(common_arg(
++        {"--ts-svd-lm-head-minp"}, "P",
++        "exact min-P guarantee for --ts-svd-lm-head Cauchy-Schwarz pruning (default: 0.0 = disabled)",
++        [](common_params & params, const std::string & value) {
++            float p = std::stof(value);
++            if (p < 0.0f || p >= 1.0f) {
++                throw std::invalid_argument("--ts-svd-lm-head-minp must be in [0, 1)");
++            }
++            params.ts_svd_lm_head_minp = p;
++        }
++    ));
++    add_opt(common_arg(
++        {"--ts-svd-lm-head-dense-thresh"}, "N",
++        "dense fallback threshold |S| > N for --ts-svd-lm-head pruning (default: 16384)",
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("--ts-svd-lm-head-dense-thresh must be >= 1");
++            }
++            params.ts_svd_lm_head_dense_thresh = value;
++        }
++    ));
+     add_opt(common_arg(
+         {"--numa"}, "TYPE",
+         "attempt optimizations that help on some NUMA systems\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index f18c2f6..635fe34 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1723,7 +1723,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+ 
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+-    mparams.ts_ple_tsv5_path            = params.ts_ple_tsv5_path.empty() ? nullptr : params.ts_ple_tsv5_path.c_str();
++    mparams.ts_ple_tsv5_path            = params.ts_ple_tsv5_path.empty()      ? nullptr : params.ts_ple_tsv5_path.c_str();
++    mparams.ts_svd_lm_head_path         = params.ts_svd_lm_head_path.empty()   ? nullptr : params.ts_svd_lm_head_path.c_str();
++    mparams.ts_draft_lm_head_path       = params.ts_draft_lm_head_path.empty() ? nullptr : params.ts_draft_lm_head_path.c_str();
++    mparams.ts_svd_lm_head_topk         = params.ts_svd_lm_head_topk;
++    mparams.ts_svd_lm_head_minp         = params.ts_svd_lm_head_minp;
++    mparams.ts_svd_lm_head_dense_thresh = params.ts_svd_lm_head_dense_thresh;
+     mparams.no_alloc                    = params.no_alloc;
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+diff --git a/common/common.h b/common/common.h
+index c2fb7c7..d3ae0ff 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -514,6 +514,11 @@ struct common_params {
+ 
+     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+     std::string ts_ple_tsv5_path;                          // optional external TSV5PLE2 ternary PLE table path
++    std::string ts_svd_lm_head_path;                       // optional exact Cauchy-Schwarz SVD lm_head sidecar (TSSVDLH2)
++    std::string ts_draft_lm_head_path;                     // optional lossless MTP draft lm_head sidecar (TSSVDLH2)
++    int32_t     ts_svd_lm_head_topk         = 1;           // exact top-K guarantee for SVD lm_head pruning
++    float       ts_svd_lm_head_minp         = 0.0f;        // exact min-P guarantee for SVD lm_head pruning (0 = off)
++    int32_t     ts_svd_lm_head_dense_thresh = 16384;       // dense fallback threshold |S| > N for SVD lm_head
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index beffcbe..928f343 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -361,6 +361,14 @@ extern "C" {
+         // optional external TSV5PLE2 ternary PLE table file path (NULL to use GGUF tensor)
+         const char * ts_ple_tsv5_path;
+ 
++        // optional provably exact Cauchy-Schwarz SVD lm_head sidecar (TSSVDLH2)
++        const char * ts_svd_lm_head_path;
++        // optional dedicated lossless MTP draft lm_head sidecar (TSSVDLH2; NULL reuses ts_svd_lm_head_path)
++        const char * ts_draft_lm_head_path;
++        int32_t      ts_svd_lm_head_topk;         // exact top-K guarantee (>= 1, default 1)
++        float        ts_svd_lm_head_minp;         // exact min-P guarantee (0.0f = off)
++        int32_t      ts_svd_lm_head_dense_thresh; // dense fallback if |S| > threshold (default 16384)
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487..7c1d538 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(LLAMA_CORE_SOURCES
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
++    llama-ts-svd-lmhead.cpp
+     llama-vocab.cpp
+     unicode-data.cpp
+     unicode.cpp
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 42c7628..f7df172 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1580,6 +1580,15 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+     if (params.ts_ple_tsv5_path != nullptr && params.ts_ple_tsv5_path[0] != '\0') {
+         ts.ple_tsv5_path = params.ts_ple_tsv5_path;
+     }
++    if (params.ts_svd_lm_head_path != nullptr && params.ts_svd_lm_head_path[0] != '\0') {
++        ts.svd_lm_head_path = params.ts_svd_lm_head_path;
++    }
++    if (params.ts_draft_lm_head_path != nullptr && params.ts_draft_lm_head_path[0] != '\0') {
++        ts.draft_lm_head_path = params.ts_draft_lm_head_path;
++    }
++    ts.svd_lm_head_params.top_k           = params.ts_svd_lm_head_topk > 0 ? params.ts_svd_lm_head_topk : 1;
++    ts.svd_lm_head_params.min_p           = (params.ts_svd_lm_head_minp > 0.0f && params.ts_svd_lm_head_minp < 1.0f) ? params.ts_svd_lm_head_minp : 0.0f;
++    ts.svd_lm_head_params.dense_threshold = params.ts_svd_lm_head_dense_thresh > 0 ? params.ts_svd_lm_head_dense_thresh : 16384;
+ }
+ 
+ llama_model::~llama_model() {
+@@ -3215,6 +3224,46 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+         }
+     }
+ 
++    // Load optional provably exact Cauchy-Schwarz SVD lm_head & lossless MTP draft head (TSSVDLH2)
++    if (!no_alloc) {
++        if (ts.svd_lm_head_path.empty()) {
++            if (const char * env_svd = getenv("TRITSPEED_SVD_LM_HEAD")) {
++                if (env_svd[0] != '\0') ts.svd_lm_head_path = env_svd;
++            }
++        }
++        if (ts.draft_lm_head_path.empty()) {
++            if (const char * env_draft = getenv("TRITSPEED_DRAFT_LM_HEAD")) {
++                if (env_draft[0] != '\0') ts.draft_lm_head_path = env_draft;
++            }
++        }
++        auto load_svd_sidecar = [&](const std::string & spath, const char * label) -> std::shared_ptr<llama_ts_svd_lm_head> {
++            auto svd = llama_ts_svd_lm_head::open(spath);
++            if (output != nullptr) {
++                if ((int64_t) svd->hidden_dim != output->ne[0] || (int64_t) svd->vocab_size != output->ne[1]) {
++                    throw std::runtime_error(format(
++                        "%s '%s' shape mismatch: sidecar [V=%u, D=%u] vs output.weight [V=%lld, D=%lld]",
++                        label, spath.c_str(), svd->vocab_size, svd->hidden_dim,
++                        (long long) output->ne[1], (long long) output->ne[0]));
++                }
++            }
++            LLAMA_LOG_INFO("%s: loaded %s '%s' (V=%u, D=%u, r=%u, U=%s, topk=%d, minp=%.4f, dense_thresh=%d)\n",
++                __func__, label, spath.c_str(), svd->vocab_size, svd->hidden_dim, svd->rank,
++                ggml_type_name(svd->u_type), ts.svd_lm_head_params.top_k,
++                ts.svd_lm_head_params.min_p, ts.svd_lm_head_params.dense_threshold);
++            return svd;
++        };
++        if (!ts.svd_lm_head_path.empty()) {
++            ts.svd_lm_head = load_svd_sidecar(ts.svd_lm_head_path, "TSSVDLH2 lm_head");
++            ts.svd_lm_head_op_ctx.svd    = ts.svd_lm_head.get();
++            ts.svd_lm_head_op_ctx.params = ts.svd_lm_head_params;
++        }
++        if (!ts.draft_lm_head_path.empty()) {
++            ts.draft_lm_head = load_svd_sidecar(ts.draft_lm_head_path, "TSSVDLH2 draft_lm_head");
++            ts.draft_lm_head_op_ctx.svd    = ts.draft_lm_head.get();
++            ts.draft_lm_head_op_ctx.params = ts.svd_lm_head_params;
++        }
++    }
++
+     bool any_ts_layer = false;
+     for (const auto & layer : layers) {
+         if (layer.ffn_exp_map != nullptr) {
+@@ -4647,6 +4696,11 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
+         /*.ts_ple_tsv5_path            =*/ nullptr,
++        /*.ts_svd_lm_head_path         =*/ nullptr,
++        /*.ts_draft_lm_head_path       =*/ nullptr,
++        /*.ts_svd_lm_head_topk         =*/ 1,
++        /*.ts_svd_lm_head_minp         =*/ 0.0f,
++        /*.ts_svd_lm_head_dense_thresh =*/ 16384,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index de220db..85f2b9f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -5,6 +5,7 @@
+ #include "llama-graph.h"
+ #include "llama-hparams.h"
+ #include "llama-memory.h"
++#include "llama-ts-svd-lmhead.h"
+ #include "llama-vocab.h"
+ 
+ #include <map>
+@@ -861,6 +862,15 @@ struct llama_tritspeed_v2 {
+ 
+     std::string           ple_tsv5_path;
+     std::shared_ptr<void> ple_tsv5_reader;
++
++    // Provably exact Cauchy-Schwarz SVD lm_head & lossless MTP draft head (TSSVDLH2)
++    std::string                           svd_lm_head_path;
++    std::string                           draft_lm_head_path;
++    llama_ts_svd_eval_params              svd_lm_head_params;
++    std::shared_ptr<llama_ts_svd_lm_head> svd_lm_head;
++    std::shared_ptr<llama_ts_svd_lm_head> draft_lm_head;
++    llama_ts_svd_op_ctx                   svd_lm_head_op_ctx;
++    llama_ts_svd_op_ctx                   draft_lm_head_op_ctx;
+ };
+ 
+ struct llama_rope_params {
+diff --git a/src/llama-ts-svd-lmhead.cpp b/src/llama-ts-svd-lmhead.cpp
+new file mode 100644
+index 0000000..3151376
+--- /dev/null
++++ b/src/llama-ts-svd-lmhead.cpp
+@@ -0,0 +1,791 @@
++#include "llama-ts-svd-lmhead.h"
++
++#include "ggml-backend.h"
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <mutex>
++#include <stdexcept>
++#include <utility>
++
++#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
++#  include <fcntl.h>
++#  include <sys/mman.h>
++#  include <sys/stat.h>
++#  include <unistd.h>
++#  define TS_SVD_HAS_MMAP 1
++#else
++#  define TS_SVD_HAS_MMAP 0
++#endif
++
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#  include <immintrin.h>
++#  define TS_SVD_HAS_X86_FMV 1
++#else
++#  define TS_SVD_HAS_X86_FMV 0
++#endif
++
++namespace {
++
++static constexpr char     TS_SVD_MAGIC[8]   = { 'T', 'S', 'S', 'V', 'D', 'L', 'H', '2' };
++static constexpr uint32_t TS_SVD_VERSION    = 2u;
++static constexpr size_t   TS_SVD_HDR_BYTES  = 40u;
++
++struct ts_crc32c_table {
++    uint32_t t[256];
++    ts_crc32c_table() {
++        for (uint32_t i = 0; i < 256u; ++i) {
++            uint32_t c = i;
++            for (int b = 0; b < 8; ++b) {
++                c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
++            }
++            t[i] = c;
++        }
++    }
++};
++
++static uint32_t ts_svd_crc32c(const uint8_t * data, size_t len) {
++    static const ts_crc32c_table tbl;
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; ++i) {
++        crc = tbl.t[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
++    }
++    return ~crc;
++}
++
++static inline uint32_t read_u32_le(const uint8_t * p) {
++    uint32_t v;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++static inline uint16_t read_u16_le(const uint8_t * p) {
++    uint16_t v;
++    std::memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++static inline float fp16_to_f32_exact(uint16_t h) {
++    return ggml_fp16_to_fp32((ggml_fp16_t) h);
++}
++
++// Fast exact `U_hat[v] · z` without quantizing `z` (zero extra Cauchy-Schwarz error!)
++static inline float u_row_dot_z_q8_0(const uint8_t * row, const float * z, uint32_t r) {
++    const uint32_t nb = r / 32u;
++    float sum = 0.0f;
++    for (uint32_t b = 0; b < nb; ++b) {
++        const uint8_t * blk = row + (size_t) b * 34u;
++        const float d = fp16_to_f32_exact(read_u16_le(blk));
++        const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
++        const float  * zb = z + (size_t) b * 32u;
++        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++        for (int j = 0; j < 32; j += 4) {
++            s0 += (float) qs[j + 0] * zb[j + 0];
++            s1 += (float) qs[j + 1] * zb[j + 1];
++            s2 += (float) qs[j + 2] * zb[j + 2];
++            s3 += (float) qs[j + 3] * zb[j + 3];
++        }
++        sum += d * ((s0 + s1) + (s2 + s3));
++    }
++    return sum;
++}
++
++static inline float u_row_dot_z_q4_0(const uint8_t * row, const float * z, uint32_t r) {
++    const uint32_t nb = r / 32u;
++    float sum = 0.0f;
++    for (uint32_t b = 0; b < nb; ++b) {
++        const uint8_t * blk = row + (size_t) b * 18u;
++        const float d = fp16_to_f32_exact(read_u16_le(blk));
++        const uint8_t * qs = blk + 2;
++        const float   * zb = z + (size_t) b * 32u;
++        float s0 = 0.0f, s1 = 0.0f;
++        for (int j = 0; j < 16; ++j) {
++            const uint8_t byte = qs[j];
++            const int q0 = (int) (byte & 0x0Fu) - 8;
++            const int q1 = (int) (byte >> 4)    - 8;
++            s0 += (float) q0 * zb[j];
++            s1 += (float) q1 * zb[16 + j];
++        }
++        sum += d * (s0 + s1);
++    }
++    return sum;
++}
++
++static inline float u_row_dot_z_f16(const uint8_t * row, const float * z, uint32_t r) {
++    const uint16_t * p = reinterpret_cast<const uint16_t *>(row);
++    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++    for (uint32_t j = 0; j < r; j += 4) {
++        s0 += fp16_to_f32_exact(p[j + 0]) * z[j + 0];
++        s1 += fp16_to_f32_exact(p[j + 1]) * z[j + 1];
++        s2 += fp16_to_f32_exact(p[j + 2]) * z[j + 2];
++        s3 += fp16_to_f32_exact(p[j + 3]) * z[j + 3];
++    }
++    return (s0 + s1) + (s2 + s3);
++}
++
++static inline float u_row_dot_z_f32(const uint8_t * row, const float * z, uint32_t r) {
++    const float * p = reinterpret_cast<const float *>(row);
++    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++    for (uint32_t j = 0; j < r; j += 4) {
++        s0 += p[j + 0] * z[j + 0];
++        s1 += p[j + 1] * z[j + 1];
++        s2 += p[j + 2] * z[j + 2];
++        s3 += p[j + 3] * z[j + 3];
++    }
++    return (s0 + s1) + (s2 + s3);
++}
++
++static inline float dot_f32(const float * a, const float * b, uint32_t d) {
++    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++    uint32_t j = 0;
++    for (; j + 4 <= d; j += 4) {
++        s0 += a[j + 0] * b[j + 0];
++        s1 += a[j + 1] * b[j + 1];
++        s2 += a[j + 2] * b[j + 2];
++        s3 += a[j + 3] * b[j + 3];
++    }
++    float sum = (s0 + s1) + (s2 + s3);
++    for (; j < d; ++j) {
++        sum += a[j] * b[j];
++    }
++    return sum;
++}
++
++static inline float eval_exact_w_row(
++        const struct ggml_tensor * w_exact,
++        uint32_t row_idx,
++        const float * h,
++        uint32_t d,
++        float * deq_scratch,
++        ggml_to_float_t to_float) {
++    const char * row_ptr = (const char *) w_exact->data + (size_t) row_idx * w_exact->nb[1];
++    if (w_exact->type == GGML_TYPE_F32) {
++        return dot_f32(reinterpret_cast<const float *>(row_ptr), h, d);
++    }
++    GGML_ASSERT(to_float != nullptr);
++    to_float(row_ptr, deq_scratch, (int64_t) d);
++    return dot_f32(deq_scratch, h, d);
++}
++
++struct ts_reusable_barrier {
++    std::mutex              mu;
++    std::condition_variable cv;
++    int                     count = 0;
++    int                     gen   = 0;
++
++    void wait(int nth) {
++        if (nth <= 1) return;
++        std::unique_lock<std::mutex> lk(mu);
++        const int my_gen = gen;
++        if (++count == nth) {
++            count = 0;
++            ++gen;
++            cv.notify_all();
++        } else {
++            cv.wait(lk, [&] { return gen != my_gen; });
++        }
++    }
++};
++
++struct ts_cand_pair {
++    float    score;
++    uint32_t idx;
++};
++
++struct ts_cand_min_cmp {
++    bool operator()(const ts_cand_pair & a, const ts_cand_pair & b) const {
++        return a.score > b.score; // min-heap by score
++    }
++};
++
++#if TS_SVD_HAS_X86_FMV
++static bool ts_svd_cpu_has_avx2_fma_f16c() {
++    static const bool ok = []() {
++        return __builtin_cpu_supports("avx2") &&
++               __builtin_cpu_supports("fma") &&
++               __builtin_cpu_supports("f16c");
++    }();
++    return ok;
++}
++
++__attribute__((target("avx2,fma")))
++static void ts_svd_proj_vr_fp64_avx2(
++        const float * v_r, const float * h, uint32_t r, uint32_t D,
++        float * z_f32, double * norm_z_out, double * norm_h_perp_out) {
++    std::vector<double> z64(r, 0.0);
++    double nz2 = 0.0;
++    for (uint32_t i = 0; i < r; ++i) {
++        const float * vr_row = v_r + (size_t) i * D;
++        __m256d a0 = _mm256_setzero_pd();
++        __m256d a1 = _mm256_setzero_pd();
++        uint32_t j = 0;
++        for (; j + 8 <= D; j += 8) {
++            const __m256 vf = _mm256_loadu_ps(vr_row + j);
++            const __m256 hf = _mm256_loadu_ps(h + j);
++            a0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(vf)),
++                                 _mm256_cvtps_pd(_mm256_castps256_ps128(hf)), a0);
++            a1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(vf, 1)),
++                                 _mm256_cvtps_pd(_mm256_extractf128_ps(hf, 1)), a1);
++        }
++        a0 = _mm256_add_pd(a0, a1);
++        __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(a0), _mm256_extractf128_pd(a0, 1));
++        double acc = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
++        for (; j < D; ++j) acc += (double) vr_row[j] * (double) h[j];
++        z64[i]   = acc;
++        z_f32[i] = (float) acc;
++        nz2 += acc * acc;
++    }
++    *norm_z_out = std::sqrt(nz2);
++
++    std::vector<double> h_proj(D, 0.0);
++    for (uint32_t i = 0; i < r; ++i) {
++        const float * vr_row = v_r + (size_t) i * D;
++        const __m256d vzi = _mm256_set1_pd(z64[i]);
++        uint32_t j = 0;
++        for (; j + 8 <= D; j += 8) {
++            const __m256 vf = _mm256_loadu_ps(vr_row + j);
++            const __m256d p0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(vf)), vzi, _mm256_loadu_pd(h_proj.data() + j));
++            const __m256d p1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(vf, 1)), vzi, _mm256_loadu_pd(h_proj.data() + j + 4));
++            _mm256_storeu_pd(h_proj.data() + j,     p0);
++            _mm256_storeu_pd(h_proj.data() + j + 4, p1);
++        }
++        for (; j < D; ++j) h_proj[j] += (double) vr_row[j] * z64[i];
++    }
++    double hp2 = 0.0;
++    for (uint32_t j = 0; j < D; ++j) {
++        const double diff = (double) h[j] - h_proj[j];
++        hp2 += diff * diff;
++    }
++    *norm_h_perp_out = std::sqrt(hp2);
++}
++
++__attribute__((target("avx2,fma,f16c")))
++static inline float ts_svd_hsum8_avx2(__m256 v) {
++    __m128 lo = _mm256_castps256_ps128(v);
++    __m128 hi = _mm256_extractf128_ps(v, 1);
++    lo = _mm_add_ps(lo, hi);
++    __m128 sh = _mm_movehdup_ps(lo);
++    lo = _mm_add_ps(lo, sh);
++    sh = _mm_movehl_ps(sh, lo);
++    lo = _mm_add_ss(lo, sh);
++    return _mm_cvtss_f32(lo);
++}
++
++__attribute__((target("avx2,fma,f16c")))
++static void ts_svd_scan_rows_avx2(
++        ggml_type u_type, const uint8_t * u_packed, size_t u_row_bytes,
++        const float * z_ptr, uint32_t r,
++        const float * rho_par, const float * rho_perp,
++        float nz_f, float np_f, uint32_t v0, uint32_t v1, uint32_t k0,
++        float * s_hat, float * ub, std::vector<ts_cand_pair> & lheap) {
++    ts_cand_min_cmp cmp;
++    const uint32_t nb = r / 32u;
++    const __m128i mask0f = _mm_set1_epi8(0x0F);
++    const __m256i v8_i32 = _mm256_set1_epi32(8);
++
++    for (uint32_t v = v0; v < v1; ++v) {
++        const uint8_t * row = u_packed + (size_t) v * u_row_bytes;
++        float sh = 0.0f;
++
++        if (u_type == GGML_TYPE_Q8_0) {
++            __m256 acc = _mm256_setzero_ps();
++            for (uint32_t b = 0; b < nb; ++b) {
++                const uint8_t * blk = row + (size_t) b * 34u;
++                const uint16_t d16 = read_u16_le(blk);
++                const __m256 vd = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128((int) d16)));
++                const float * zb = z_ptr + (size_t) b * 32u;
++                const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk +  2));
++                const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk + 18));
++                __m256 bsum = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)),                   _mm256_loadu_ps(zb +  0));
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))),     _mm256_loadu_ps(zb +  8), bsum);
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)),                         _mm256_loadu_ps(zb + 16), bsum);
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))),     _mm256_loadu_ps(zb + 24), bsum);
++                acc = _mm256_fmadd_ps(bsum, vd, acc);
++            }
++            sh = ts_svd_hsum8_avx2(acc);
++        } else if (u_type == GGML_TYPE_Q4_0) {
++            __m256 acc = _mm256_setzero_ps();
++            for (uint32_t b = 0; b < nb; ++b) {
++                const uint8_t * blk = row + (size_t) b * 18u;
++                const uint16_t d16 = read_u16_le(blk);
++                const __m256 vd = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128((int) d16)));
++                const float * zb = z_ptr + (size_t) b * 32u;
++                const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk + 2));
++                const __m128i lo = _mm_and_si128(qb, mask0f);
++                const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
++                __m256 bsum = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(lo), v8_i32)),               _mm256_loadu_ps(zb +  0));
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)), v8_i32)), _mm256_loadu_ps(zb +  8), bsum);
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(hi), v8_i32)),                    _mm256_loadu_ps(zb + 16), bsum);
++                bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)), v8_i32)), _mm256_loadu_ps(zb + 24), bsum);
++                acc = _mm256_fmadd_ps(bsum, vd, acc);
++            }
++            sh = ts_svd_hsum8_avx2(acc);
++        } else if (u_type == GGML_TYPE_F16) {
++            __m256 acc = _mm256_setzero_ps();
++            for (uint32_t j = 0; j < r; j += 8) {
++                const __m256 u8 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(row + (size_t) j * 2u)));
++                acc = _mm256_fmadd_ps(u8, _mm256_loadu_ps(z_ptr + j), acc);
++            }
++            sh = ts_svd_hsum8_avx2(acc);
++        } else {
++            __m256 acc = _mm256_setzero_ps();
++            const float * fp = reinterpret_cast<const float *>(row);
++            for (uint32_t j = 0; j < r; j += 8) {
++                acc = _mm256_fmadd_ps(_mm256_loadu_ps(fp + j), _mm256_loadu_ps(z_ptr + j), acc);
++            }
++            sh = ts_svd_hsum8_avx2(acc);
++        }
++
++        const float err_bound = rho_par[v] * nz_f + rho_perp[v] * np_f;
++        const float eps_fp32  = 1e-4f * (std::fabs(sh) + err_bound + 1.0f);
++        s_hat[v] = sh;
++        ub[v]    = sh + err_bound + eps_fp32;
++
++        if (lheap.size() < k0) {
++            lheap.push_back({ sh, v });
++            std::push_heap(lheap.begin(), lheap.end(), cmp);
++        } else if (sh > lheap.front().score) {
++            std::pop_heap(lheap.begin(), lheap.end(), cmp);
++            lheap.back() = { sh, v };
++            std::push_heap(lheap.begin(), lheap.end(), cmp);
++        }
++    }
++}
++#endif
++
++} // namespace
++
++struct llama_ts_svd_lm_head::impl {
++#if TS_SVD_HAS_MMAP
++    void * map_addr = nullptr;
++    size_t map_size = 0;
++    int    fd       = -1;
++#endif
++    std::vector<uint8_t> owned_buf;
++
++    // Reusable MT synchronization & scratch buffers (synchronized by barrier across ith/nth)
++    mutable ts_reusable_barrier           barrier;
++    mutable std::vector<float>            z_f32;
++    mutable std::vector<float>            s_hat;
++    mutable std::vector<float>            ub;
++    mutable std::vector<std::vector<ts_cand_pair>> local_top;
++    mutable std::vector<uint32_t>         c0_ids;
++    mutable std::vector<float>            c0_exact;
++    mutable std::vector<uint8_t>          in_c0_mark;
++    mutable std::vector<uint32_t>         surv_extra;
++    mutable double                        norm_z      = 0.0;
++    mutable double                        norm_h_perp = 0.0;
++    mutable bool                          use_dense   = false;
++    mutable llama_ts_svd_eval_stats       last_stats;
++
++    ~impl() {
++#if TS_SVD_HAS_MMAP
++        if (map_addr != nullptr && map_addr != MAP_FAILED) {
++            munmap(map_addr, map_size);
++        }
++        if (fd >= 0) {
++            close(fd);
++        }
++#endif
++    }
++};
++
++llama_ts_svd_lm_head::llama_ts_svd_lm_head() : pimpl(std::make_unique<impl>()) {}
++llama_ts_svd_lm_head::~llama_ts_svd_lm_head() = default;
++
++std::shared_ptr<llama_ts_svd_lm_head> llama_ts_svd_lm_head::open(const std::string & path) {
++    auto out = std::make_shared<llama_ts_svd_lm_head>();
++    const uint8_t * base = nullptr;
++    size_t file_size = 0;
++
++#if TS_SVD_HAS_MMAP
++    const int fd = ::open(path.c_str(), O_RDONLY);
++    if (fd < 0) {
++        throw std::runtime_error(format("TSSVDLH2: cannot open '%s'", path.c_str()));
++    }
++    struct stat st {};
++    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t) TS_SVD_HDR_BYTES) {
++        ::close(fd);
++        throw std::runtime_error(format("TSSVDLH2: invalid or truncated file '%s'", path.c_str()));
++    }
++    file_size = (size_t) st.st_size;
++    void * addr = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    if (addr == MAP_FAILED) {
++        ::close(fd);
++        throw std::runtime_error(format("TSSVDLH2: mmap failed on '%s' (%zu bytes)", path.c_str(), file_size));
++    }
++    out->pimpl->fd       = fd;
++    out->pimpl->map_addr = addr;
++    out->pimpl->map_size = file_size;
++    base = static_cast<const uint8_t *>(addr);
++#else
++    FILE * fp = std::fopen(path.c_str(), "rb");
++    if (!fp) {
++        throw std::runtime_error(format("TSSVDLH2: cannot open '%s'", path.c_str()));
++    }
++    std::fseek(fp, 0, SEEK_END);
++    const long fsz = std::ftell(fp);
++    std::fseek(fp, 0, SEEK_SET);
++    if (fsz < (long) TS_SVD_HDR_BYTES) {
++        std::fclose(fp);
++        throw std::runtime_error(format("TSSVDLH2: truncated file '%s'", path.c_str()));
++    }
++    file_size = (size_t) fsz;
++    out->pimpl->owned_buf.resize(file_size);
++    if (std::fread(out->pimpl->owned_buf.data(), 1, file_size, fp) != file_size) {
++        std::fclose(fp);
++        throw std::runtime_error(format("TSSVDLH2: failed to read '%s'", path.c_str()));
++    }
++    std::fclose(fp);
++    base = out->pimpl->owned_buf.data();
++#endif
++
++    // 1. Validate magic, version, reserved, and header CRC32C
++    if (std::memcmp(base, TS_SVD_MAGIC, 8) != 0) {
++        throw std::runtime_error(format("TSSVDLH2: bad magic in '%s'", path.c_str()));
++    }
++    const uint32_t ver      = read_u32_le(base +  8);
++    const uint32_t V        = read_u32_le(base + 12);
++    const uint32_t D        = read_u32_le(base + 16);
++    const uint32_t r        = read_u32_le(base + 20);
++    const uint32_t u_tid    = read_u32_le(base + 24);
++    const uint32_t reserved = read_u32_le(base + 28);
++    const uint32_t hdr_crc  = read_u32_le(base + 32);
++    const uint32_t body_crc = read_u32_le(base + 36);
++
++    if (ver != TS_SVD_VERSION) {
++        throw std::runtime_error(format("TSSVDLH2: unsupported version %u (expected %u) in '%s'", ver, TS_SVD_VERSION, path.c_str()));
++    }
++    if (reserved != 0u) {
++        throw std::runtime_error(format("TSSVDLH2: non-zero reserved/flags field %u in '%s'", reserved, path.c_str()));
++    }
++    const uint32_t calc_hdr_crc = ts_svd_crc32c(base, 32);
++    if (calc_hdr_crc != hdr_crc) {
++        throw std::runtime_error(format("TSSVDLH2: header CRC32C mismatch in '%s' (got 0x%08x, expected 0x%08x)",
++            path.c_str(), calc_hdr_crc, hdr_crc));
++    }
++
++    if (V == 0u || D == 0u || r == 0u || r > std::min(V, D) || (r % 32u) != 0u) {
++        throw std::runtime_error(format("TSSVDLH2: invalid dimensions V=%u D=%u r=%u in '%s'", V, D, r, path.c_str()));
++    }
++
++    const ggml_type ut = static_cast<ggml_type>(u_tid);
++    size_t u_row_b = 0;
++    switch (ut) {
++        case GGML_TYPE_Q8_0: u_row_b = (size_t) (r / 32u) * 34u; break;
++        case GGML_TYPE_Q4_0: u_row_b = (size_t) (r / 32u) * 18u; break;
++        case GGML_TYPE_F16:  u_row_b = (size_t) r * 2u;          break;
++        case GGML_TYPE_F32:  u_row_b = (size_t) r * 4u;          break;
++        default:
++            throw std::runtime_error(format("TSSVDLH2: unsupported U_r dtype id=%u in '%s'", u_tid, path.c_str()));
++    }
++
++    // Overflow-safe exact file size check
++    const uint64_t v_bytes   = (uint64_t) r * (uint64_t) D * 4ull;
++    const uint64_t u_bytes   = (uint64_t) V * (uint64_t) u_row_b;
++    const uint64_t rho_bytes = (uint64_t) V * 2ull;
++    const uint64_t expected_size = (uint64_t) TS_SVD_HDR_BYTES + v_bytes + u_bytes + 2ull * rho_bytes;
++    if (expected_size != (uint64_t) file_size) {
++        throw std::runtime_error(format("TSSVDLH2: file size mismatch in '%s' (got %zu, expected %llu)",
++            path.c_str(), file_size, (unsigned long long) expected_size));
++    }
++
++    // 2. Verify full payload Castagnoli CRC32C
++    const uint32_t calc_body_crc = ts_svd_crc32c(base + TS_SVD_HDR_BYTES, file_size - TS_SVD_HDR_BYTES);
++    if (calc_body_crc != body_crc) {
++        throw std::runtime_error(format("TSSVDLH2: body CRC32C mismatch in '%s' (got 0x%08x, expected 0x%08x)",
++            path.c_str(), calc_body_crc, body_crc));
++    }
++
++    out->vocab_size  = V;
++    out->hidden_dim  = D;
++    out->rank        = r;
++    out->u_type      = ut;
++    out->u_row_bytes = u_row_b;
++
++    size_t off = TS_SVD_HDR_BYTES;
++    out->v_r      = reinterpret_cast<const float *>(base + off); off += (size_t) v_bytes;
++    out->u_packed = base + off;                                  off += (size_t) u_bytes;
++
++    const uint8_t * rp_raw = base + off; off += (size_t) rho_bytes;
++    const uint8_t * ro_raw = base + off;
++
++    out->rho_par.resize(V);
++    out->rho_perp.resize(V);
++    for (uint32_t v = 0; v < V; ++v) {
++        const float rp = fp16_to_f32_exact(read_u16_le(rp_raw + (size_t) v * 2u));
++        const float ro = fp16_to_f32_exact(read_u16_le(ro_raw + (size_t) v * 2u));
++        if (!std::isfinite(rp) || rp < 0.0f || !std::isfinite(ro) || ro < 0.0f) {
++            throw std::runtime_error(format("TSSVDLH2: invalid rho bound at row %u in '%s'", v, path.c_str()));
++        }
++        out->rho_par[v]  = rp;
++        out->rho_perp[v] = ro;
++    }
++
++    return out;
++}
++
++void llama_ts_svd_lm_head::eval_row_dense(
++        const float * h,
++        const struct ggml_tensor * w_exact,
++        float * logits_out,
++        int ith,
++        int nth) {
++    GGML_ASSERT(w_exact != nullptr && w_exact->data != nullptr);
++    const uint32_t D = (uint32_t) w_exact->ne[0];
++    const uint32_t V = (uint32_t) w_exact->ne[1];
++    const ggml_to_float_t to_float = ggml_get_type_traits(w_exact->type)->to_float;
++    std::vector<float> deq_buf(w_exact->type == GGML_TYPE_F32 ? 0u : (size_t) D);
++
++    const uint32_t v0 = (uint32_t) (((uint64_t) ith * V) / (uint64_t) nth);
++    const uint32_t v1 = (uint32_t) (((uint64_t) (ith + 1) * V) / (uint64_t) nth);
++    for (uint32_t v = v0; v < v1; ++v) {
++        logits_out[v] = eval_exact_w_row(w_exact, v, h, D, deq_buf.data(), to_float);
++    }
++}
++
++void llama_ts_svd_lm_head::eval_row(
++        const float * h,
++        const struct ggml_tensor * w_exact,
++        float * logits_out,
++        const llama_ts_svd_eval_params & params,
++        llama_ts_svd_eval_stats * stats_out) const {
++    eval_row_mt(h, w_exact, logits_out, params, 0, 1, stats_out);
++}
++
++void llama_ts_svd_lm_head::eval_row_mt(
++        const float * h,
++        const struct ggml_tensor * w_exact,
++        float * logits_out,
++        const llama_ts_svd_eval_params & params,
++        int ith,
++        int nth,
++        llama_ts_svd_eval_stats * stats_out) const {
++    GGML_ASSERT(w_exact != nullptr && w_exact->data != nullptr);
++    GGML_ASSERT((uint32_t) w_exact->ne[0] == hidden_dim);
++    GGML_ASSERT((uint32_t) w_exact->ne[1] == vocab_size);
++
++    const uint32_t V = vocab_size;
++    const uint32_t D = hidden_dim;
++    const uint32_t r = rank;
++    const int32_t top_k = std::max<int32_t>(1, std::min<int32_t>(params.top_k, (int32_t) V));
++    const uint32_t k0   = std::min<uint32_t>(V, (uint32_t) std::max<int32_t>(params.k0, top_k * 2));
++    const ggml_to_float_t to_float = ggml_get_type_traits(w_exact->type)->to_float;
++    auto & st = *pimpl;
++
++    // Phase 0 (thread 0): Compute z = V_r @ h and DIRECT h_perp = h - V_r^T z in FP64 (zero cancellation!)
++    if (ith == 0) {
++        st.z_f32.resize(r);
++        st.s_hat.resize(V);
++        st.ub.resize(V);
++        if (st.in_c0_mark.size() != V) {
++            st.in_c0_mark.assign(V, 0);
++        }
++        if ((int) st.local_top.size() < nth) {
++            st.local_top.resize((size_t) nth);
++        }
++
++#if TS_SVD_HAS_X86_FMV
++        if (ts_svd_cpu_has_avx2_fma_f16c()) {
++            ts_svd_proj_vr_fp64_avx2(v_r, h, r, D, st.z_f32.data(), &st.norm_z, &st.norm_h_perp);
++        } else
++#endif
++        {
++            std::vector<double> z64(r, 0.0);
++            double nz2 = 0.0;
++            for (uint32_t i = 0; i < r; ++i) {
++                const float * vr_row = v_r + (size_t) i * D;
++                double acc = 0.0;
++                for (uint32_t j = 0; j < D; ++j) {
++                    acc += (double) vr_row[j] * (double) h[j];
++                }
++                z64[i]      = acc;
++                st.z_f32[i] = (float) acc;
++                nz2 += acc * acc;
++            }
++            st.norm_z = std::sqrt(nz2);
++
++            // Direct orthogonal residual norm ||h - V_r^T z||_2 (NEVER sqrt(||h||^2 - ||z||^2)!)
++            std::vector<double> h_proj(D, 0.0);
++            for (uint32_t i = 0; i < r; ++i) {
++                const float * vr_row = v_r + (size_t) i * D;
++                const double zi = z64[i];
++                for (uint32_t j = 0; j < D; ++j) {
++                    h_proj[j] += (double) vr_row[j] * zi;
++                }
++            }
++            double hp2 = 0.0;
++            for (uint32_t j = 0; j < D; ++j) {
++                const double diff = (double) h[j] - h_proj[j];
++                hp2 += diff * diff;
++            }
++            st.norm_h_perp = std::sqrt(hp2);
++        }
++    }
++
++    st.barrier.wait(nth);
++
++    // Phase 1 (all threads): Compute s_hat[v] = U_hat[v] · z, dual upper bound ub[v], and local top-k0 heap
++    const uint32_t v0 = (uint32_t) (((uint64_t) ith * V) / (uint64_t) nth);
++    const uint32_t v1 = (uint32_t) (((uint64_t) (ith + 1) * V) / (uint64_t) nth);
++    const float * z_ptr = st.z_f32.data();
++    const float nz_f    = (float) st.norm_z;
++    const float np_f    = (float) st.norm_h_perp;
++
++    auto & lheap = st.local_top[(size_t) ith];
++    lheap.clear();
++    lheap.reserve(k0 + 1);
++
++#if TS_SVD_HAS_X86_FMV
++    if (ts_svd_cpu_has_avx2_fma_f16c()) {
++        ts_svd_scan_rows_avx2(u_type, u_packed, u_row_bytes, z_ptr, r,
++                              rho_par.data(), rho_perp.data(), nz_f, np_f,
++                              v0, v1, k0, st.s_hat.data(), st.ub.data(), lheap);
++    } else
++#endif
++    {
++        ts_cand_min_cmp cmp;
++        for (uint32_t v = v0; v < v1; ++v) {
++            const uint8_t * u_row = u_packed + (size_t) v * u_row_bytes;
++            float sh = 0.0f;
++            switch (u_type) {
++                case GGML_TYPE_Q8_0: sh = u_row_dot_z_q8_0(u_row, z_ptr, r); break;
++                case GGML_TYPE_Q4_0: sh = u_row_dot_z_q4_0(u_row, z_ptr, r); break;
++                case GGML_TYPE_F16:  sh = u_row_dot_z_f16 (u_row, z_ptr, r); break;
++                case GGML_TYPE_F32:  sh = u_row_dot_z_f32 (u_row, z_ptr, r); break;
++                default: GGML_ABORT("TSSVDLH2: invalid u_type");
++            }
++            const float err_bound = rho_par[v] * nz_f + rho_perp[v] * np_f;
++            const float eps_fp32  = 1e-4f * (std::fabs(sh) + err_bound + 1.0f);
++            st.s_hat[v] = sh;
++            st.ub[v]    = sh + err_bound + eps_fp32;
++
++            if (lheap.size() < k0) {
++                lheap.push_back({ sh, v });
++                std::push_heap(lheap.begin(), lheap.end(), cmp);
++            } else if (sh > lheap.front().score) {
++                std::pop_heap(lheap.begin(), lheap.end(), cmp);
++                lheap.back() = { sh, v };
++                std::push_heap(lheap.begin(), lheap.end(), cmp);
++            }
++        }
++    }
++
++    st.barrier.wait(nth);
++
++    // Phase 2 (thread 0): Merge C_0, evaluate exact logits on C_0, compute exact threshold tau, collect survivors S
++    if (ith == 0) {
++        std::vector<ts_cand_pair> merged;
++        merged.reserve((size_t) nth * k0);
++        for (int t = 0; t < nth; ++t) {
++            merged.insert(merged.end(), st.local_top[(size_t) t].begin(), st.local_top[(size_t) t].end());
++        }
++        if (merged.size() > k0) {
++            std::nth_element(merged.begin(), merged.begin() + k0, merged.end(),
++                [](const ts_cand_pair & a, const ts_cand_pair & b) { return a.score > b.score; });
++            merged.resize(k0);
++        }
++
++        const uint32_t n_c0 = (uint32_t) merged.size();
++        st.c0_ids.resize(n_c0);
++        st.c0_exact.resize(n_c0);
++
++        std::vector<float> deq_buf(w_exact->type == GGML_TYPE_F32 ? 0u : (size_t) D);
++        float max_c0 = -std::numeric_limits<float>::infinity();
++        for (uint32_t i = 0; i < n_c0; ++i) {
++            const uint32_t vid = merged[i].idx;
++            st.c0_ids[i] = vid;
++            st.in_c0_mark[vid] = 1;
++            const float ex = eval_exact_w_row(w_exact, vid, h, D, deq_buf.data(), to_float);
++            st.c0_exact[i] = ex;
++            if (ex > max_c0) max_c0 = ex;
++        }
++
++        float tau = max_c0;
++        if (top_k > 1 && (uint32_t) top_k <= n_c0) {
++            std::vector<float> tmp = st.c0_exact;
++            std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(), std::greater<float>());
++            tau = tmp[(size_t) (top_k - 1)];
++        }
++        if (params.min_p > 0.0f && params.min_p < 1.0f) {
++            const float tau_p = max_c0 + std::log(params.min_p);
++            tau = (top_k > 1) ? std::min(tau, tau_p) : tau_p;
++        }
++
++        st.surv_extra.clear();
++        const float * ub_ptr = st.ub.data();
++        const uint8_t * mark = st.in_c0_mark.data();
++        for (uint32_t v = 0; v < V; ++v) {
++            if (ub_ptr[v] >= tau && !mark[v]) {
++                st.surv_extra.push_back(v);
++            }
++        }
++        // Sparsely clear only the n_c0 marks (O(k0) instead of O(V) memset!)
++        for (uint32_t vid : st.c0_ids) {
++            st.in_c0_mark[vid] = 0;
++        }
++
++        const uint32_t total_surv = n_c0 + (uint32_t) st.surv_extra.size();
++        st.use_dense = (params.dense_threshold > 0 && total_surv > (uint32_t) params.dense_threshold);
++        st.last_stats.n_c0                = n_c0;
++        st.last_stats.n_surviving         = st.use_dense ? V : total_surv;
++        st.last_stats.used_dense_fallback = st.use_dense;
++        st.last_stats.norm_z              = st.norm_z;
++        st.last_stats.norm_h_perp         = st.norm_h_perp;
++    }
++
++    st.barrier.wait(nth);
++
++    // Phase 3 (all threads): Dense fallback OR sparse exact evaluation
++    if (st.use_dense) {
++        eval_row_dense(h, w_exact, logits_out, ith, nth);
++    } else {
++        const float neg_inf = -std::numeric_limits<float>::infinity();
++        for (uint32_t v = v0; v < v1; ++v) {
++            logits_out[v] = neg_inf;
++        }
++        // Wait for all -inf fills before scattered survivor writes
++        st.barrier.wait(nth);
++
++        std::vector<float> deq_buf(w_exact->type == GGML_TYPE_F32 ? 0u : (size_t) D);
++        const size_t n_extra = st.surv_extra.size();
++        for (size_t idx = (size_t) ith; idx < n_extra; idx += (size_t) nth) {
++            const uint32_t vid = st.surv_extra[idx];
++            logits_out[vid] = eval_exact_w_row(w_exact, vid, h, D, deq_buf.data(), to_float);
++        }
++        if (ith == 0) {
++            const size_t n_c0 = st.c0_ids.size();
++            for (size_t i = 0; i < n_c0; ++i) {
++                logits_out[st.c0_ids[i]] = st.c0_exact[i];
++            }
++        }
++    }
++
++    if (stats_out != nullptr && ith == 0) {
++        *stats_out = st.last_stats;
++    }
++    st.barrier.wait(nth);
++}
++
++void llama_ts_svd_lm_head_custom_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_ASSERT(userdata != nullptr);
++    const auto * ctx = static_cast<const llama_ts_svd_op_ctx *>(userdata);
++    GGML_ASSERT(ctx->svd != nullptr);
++
++    const struct ggml_tensor * w_exact = dst->src[0];
++    const struct ggml_tensor * h_in    = dst->src[1];
++    GGML_ASSERT(h_in->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(h_in->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++
++    const int64_t n_out = h_in->ne[1];
++    for (int64_t row = 0; row < n_out; ++row) {
++        const float * h_row   = reinterpret_cast<const float *>((const char *) h_in->data + (size_t) row * h_in->nb[1]);
++        float       * out_row = reinterpret_cast<float       *>((char *)       dst->data  + (size_t) row * dst->nb[1]);
++        ctx->svd->eval_row_mt(h_row, w_exact, out_row, ctx->params, ith, nth, nullptr);
++    }
++}
+diff --git a/src/llama-ts-svd-lmhead.h b/src/llama-ts-svd-lmhead.h
+new file mode 100644
+index 0000000..eb344be
+--- /dev/null
++++ b/src/llama-ts-svd-lmhead.h
+@@ -0,0 +1,100 @@
++#pragma once
++
++#include "ggml.h"
++#include "llama.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++// Byte-exact TSSVDLH2 sidecar binary header (40 bytes, little-endian)
++// Matches PR 6 `export_svd_lm_head()` in `export_qwen4_tritspeed_gguf.py`:
++//   hdr_core = struct.pack("<8sIIIIII", b"TSSVDLH2", 2, V, D, r, int(u_type), 0)
++//   hdr      = hdr_core + struct.pack("<II", hdr_crc, body_crc)
++// Body layout starting at offset 40:
++//   1. V_r      : float32[r * D]              (row-major [r, D], orthonormal rows)
++//   2. U_packed : quantized [V, r] in u_type  (Q8_0, Q4_0, F16, or F32)
++//   3. rho_par  : fp16[V]                     (rounded UP 1 ULP; bounds ||U_exact[v] - U_hat[v]||_2)
++//   4. rho_perp : fp16[V]                     (rounded UP 1 ULP; bounds ||W[v] - U_exact[v] V_r||_2)
++
++struct llama_ts_svd_eval_params {
++    int32_t top_k           = 1;     // exact top-K guarantee (>= 1)
++    float   min_p           = 0.0f;  // exact min-P guarantee (0.0f = disabled; (0,1) = enabled)
++    int32_t k0              = 64;    // initial anchor seed set size |C_0| (>= top_k)
++    int32_t dense_threshold = 16384; // dense fallback if |S| > dense_threshold
++};
++
++struct llama_ts_svd_eval_stats {
++    uint32_t n_c0                = 0;
++    uint32_t n_surviving         = 0;
++    bool     used_dense_fallback = false;
++    double   norm_z              = 0.0;
++    double   norm_h_perp         = 0.0;
++};
++
++struct llama_ts_svd_lm_head {
++    uint32_t  vocab_size = 0;
++    uint32_t  hidden_dim = 0;
++    uint32_t  rank       = 0;
++    ggml_type u_type     = GGML_TYPE_COUNT;
++    size_t    u_row_bytes = 0;
++
++    // Pointers into mmap/owned buffer
++    const float   * v_r      = nullptr; // [rank, hidden_dim] FP32
++    const uint8_t * u_packed = nullptr; // [vocab_size, rank] in u_type
++
++    // Pre-converted FP32 bounds (exact lossless conversion of rounded-UP FP16 norms)
++    std::vector<float> rho_par;  // [vocab_size]
++    std::vector<float> rho_perp; // [vocab_size]
++
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++
++    LLAMA_API llama_ts_svd_lm_head();
++    LLAMA_API ~llama_ts_svd_lm_head();
++
++    llama_ts_svd_lm_head(const llama_ts_svd_lm_head &) = delete;
++    llama_ts_svd_lm_head & operator=(const llama_ts_svd_lm_head &) = delete;
++
++    // Open, mmap, bounds-check, and verify dual Castagnoli CRC32C of a TSSVDLH2 sidecar.
++    // Throws std::runtime_error on any header/magic/version/CRC/bounds error.
++    LLAMA_API static std::shared_ptr<llama_ts_svd_lm_head> open(const std::string & path);
++
++    // Single-threaded exact Cauchy-Schwarz SVD lm_head evaluation for one hidden state `h[D]`.
++    LLAMA_API void eval_row(
++            const float * h,
++            const struct ggml_tensor * w_exact,
++            float * logits_out,
++            const llama_ts_svd_eval_params & params,
++            llama_ts_svd_eval_stats * stats_out = nullptr) const;
++
++    // Multi-threaded exact Cauchy-Schwarz SVD lm_head evaluation (called by ggml_custom_4d worker threads).
++    LLAMA_API void eval_row_mt(
++            const float * h,
++            const struct ggml_tensor * w_exact,
++            float * logits_out,
++            const llama_ts_svd_eval_params & params,
++            int ith,
++            int nth,
++            llama_ts_svd_eval_stats * stats_out = nullptr) const;
++
++    // Dense exact reference evaluation of one row `W_exact @ h` (for benchmarking & verification).
++    LLAMA_API static void eval_row_dense(
++            const float * h,
++            const struct ggml_tensor * w_exact,
++            float * logits_out,
++            int ith = 0,
++            int nth = 1);
++};
++
++// Userdata payload attached to `ggml_custom_4d` graph nodes for exact SVD lm_head / MTP draft head.
++struct llama_ts_svd_op_ctx {
++    const llama_ts_svd_lm_head * svd = nullptr;
++    llama_ts_svd_eval_params     params;
++};
++
++// `ggml_custom_op_t` entry point: dst=[V, n_out], src[0]=W_exact[D, V], src[1]=h[D, n_out].
++LLAMA_API void llama_ts_svd_lm_head_custom_op(
++        struct ggml_tensor * dst, int ith, int nth, void * userdata);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 2335ae4..2b7baba 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1361,7 +1361,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    bool main_head_has_lora = false;
++    if (loras) {
++        for (const auto & lora : *loras) {
++            if (lora.first && lora.first->get_weight(model.output) != nullptr) {
++                main_head_has_lora = true;
++                break;
++            }
++        }
++    }
++    const bool can_use_svd_main =
++        model.ts.svd_lm_head != nullptr && !main_head_has_lora &&
++        cur->ne[1] <= 4 && model.output != nullptr && model.output->buffer != nullptr &&
++        ggml_backend_buft_is_host(ggml_backend_buffer_get_type(model.output->buffer)) && model.output->extra == nullptr;
++    if (can_use_svd_main) {
++        ggml_tensor * svd_args[2] = { model.output, cur };
++        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1], 1, 1,
++                svd_args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX,
++                const_cast<llama_ts_svd_op_ctx *>(&model.ts.svd_lm_head_op_ctx));
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -1467,8 +1487,25 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+         }
+     }
+ 
+-    // Optional X1 vocab-shortlisted draft head (when enabled via X1_DRAFT_VOCAB and no native d2t / LoRA)
+-    if (model.x1_dh.ready() && !model.d2t && !params.x1_draft_full &&
++    // Lossless MTP draft lm_head: prefer dedicated --ts-draft-lm-head (TSSVDLH2) or shared --ts-svd-lm-head,
++    // else optional X1 vocab-shortlisted draft head (X1_DRAFT_VOCAB), else dense lm_head.
++    const llama_ts_svd_op_ctx * mtp_svd_ctx = nullptr;
++    if (model.ts.draft_lm_head != nullptr) {
++        mtp_svd_ctx = &model.ts.draft_lm_head_op_ctx;
++    } else if (model.ts.svd_lm_head != nullptr) {
++        mtp_svd_ctx = &model.ts.svd_lm_head_op_ctx;
++    }
++    const bool can_use_svd_draft =
++        mtp_svd_ctx != nullptr && !model.d2t && !head_has_lora &&
++        cur->ne[1] <= 4 && head_w != nullptr && head_w->buffer != nullptr &&
++        ggml_backend_buft_is_host(ggml_backend_buffer_get_type(head_w->buffer)) && head_w->extra == nullptr;
++
++    if (can_use_svd_draft) {
++        ggml_tensor * svd_args[2] = { head_w, cur };
++        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, head_w->ne[1], cur->ne[1], 1, 1,
++                svd_args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX,
++                const_cast<llama_ts_svd_op_ctx *>(mtp_svd_ctx));
++    } else if (model.x1_dh.ready() && !model.d2t && !params.x1_draft_full &&
+             head_w == model.x1_dh.src && !head_has_lora) {
+         const int64_t n_k   = model.x1_dh.weight->ne[1];
+         const int64_t n_out = cur->ne[1];
+-- 
+2.56.0
+
