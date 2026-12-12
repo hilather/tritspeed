@@ -10,6 +10,9 @@
 #include "tritspeed_direct_io.h"
 
 #include <windows.h>
+#if !defined(_MSC_VER)
+#include <initguid.h>
+#endif
 #include <dxgi1_4.h>
 
 #include <algorithm>
@@ -76,7 +79,11 @@ int ts_win_query_wddm_vram_budget(uint32_t adapter_index, ts_win_vram_budget_t* 
     out->adapter_index = adapter_index;
 
     IDXGIFactory4* factory = nullptr;
-    HRESULT hr = ::CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory));
+#if defined(_MSC_VER)
+    HRESULT hr = ::CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+#else
+    HRESULT hr = ::CreateDXGIFactory1(IID_IDXGIFactory4, reinterpret_cast<void**>(&factory));
+#endif
     if (FAILED(hr) || !factory) {
         return TS_IO_ERR_UNSUPPORTED;
     }
@@ -89,7 +96,11 @@ int ts_win_query_wddm_vram_budget(uint32_t adapter_index, ts_win_vram_budget_t* 
     }
 
     IDXGIAdapter3* adapter3 = nullptr;
-    hr = adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3));
+#if defined(_MSC_VER)
+    hr = adapter1->QueryInterface(IID_PPV_ARGS(&adapter3));
+#else
+    hr = adapter1->QueryInterface(IID_IDXGIAdapter3, reinterpret_cast<void**>(&adapter3));
+#endif
     adapter1->Release();
     factory->Release();
     if (FAILED(hr) || !adapter3) {

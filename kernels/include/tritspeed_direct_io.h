@@ -715,6 +715,7 @@ public:
     static void unrotate_h128_signed(const float* in_rot, const int8_t* signs, uint32_t hdim, float* out_fp32) noexcept;
 
     const DirectPleStats& stats() const noexcept { return stats_; }
+    void reset_stats() noexcept { stats_ = {}; }
     uint32_t row_bytes() const noexcept { return row_bytes_; }
     ts_io_ctx_t* io_ctx() const noexcept { return io_; }
 

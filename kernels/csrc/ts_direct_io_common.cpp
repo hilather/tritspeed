@@ -2446,10 +2446,10 @@ void DirectPleStreamer::dequant_row(PleRowFormat fmt, const uint8_t* raw, uint32
             float* dst = out_fp32 + b * 64u;
             for (uint32_t j = 0; j < 16u; ++j) {
                 const uint8_t q = blk[2u + j];
-                dst[4u * j + 0u] = (static_cast<float>((q >> 0) & 3u) - 1.5f) * d;
-                dst[4u * j + 1u] = (static_cast<float>((q >> 2) & 3u) - 1.5f) * d;
-                dst[4u * j + 2u] = (static_cast<float>((q >> 4) & 3u) - 1.5f) * d;
-                dst[4u * j + 3u] = (static_cast<float>((q >> 6) & 3u) - 1.5f) * d;
+                dst[4u * j + 0u] = (static_cast<float>((q >> 0) & 3u) - 1.0f) * d;
+                dst[4u * j + 1u] = (static_cast<float>((q >> 2) & 3u) - 1.0f) * d;
+                dst[4u * j + 2u] = (static_cast<float>((q >> 4) & 3u) - 1.0f) * d;
+                dst[4u * j + 3u] = (static_cast<float>((q >> 6) & 3u) - 1.0f) * d;
             }
         }
     }

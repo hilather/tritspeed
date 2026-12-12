@@ -42,6 +42,7 @@ ifeq ($(UNAME_S),Linux)
   endif
   DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.so
   DIRECT_IO_LINK := -shared
+  DIRECT_IO_RPATH := -Wl,-rpath,'$$ORIGIN'
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/ts_direct_io_linux_uring.cpp csrc/tsv5_ple2_reader.cpp
   DIRECT_IO_OBJS :=
 else ifeq ($(UNAME_S),Darwin)
@@ -50,6 +51,7 @@ else ifeq ($(UNAME_S),Darwin)
   DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.dylib
   INSTALL_NAME   ?= @rpath/libts_direct_io.dylib
   DIRECT_IO_LINK := -dynamiclib -install_name $(INSTALL_NAME)
+  DIRECT_IO_RPATH := -Wl,-rpath,@loader_path
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/tsv5_ple2_reader.cpp
   DIRECT_IO_OBJS := $(BUILD_DIR)/ts_direct_io_apple_mtlio.o
 else
@@ -57,6 +59,7 @@ else
   DIRECT_IO_LIBS := -lpthread -lm
   DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.so
   DIRECT_IO_LINK := -shared
+  DIRECT_IO_RPATH := -Wl,-rpath,'$$ORIGIN'
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/tsv5_ple2_reader.cpp
   DIRECT_IO_OBJS :=
 endif
@@ -92,7 +95,7 @@ $(DIRECT_IO_LIB): $(DIRECT_IO_SRCS) $(DIRECT_IO_OBJS) $(DIRECT_IO_HDRS) | $(BUIL
 	$(CXX) -std=c++17 -O3 $(MARCH_FLAGS) -fPIC $(DIRECT_IO_LINK) -Wall -Wextra -Werror -Iinclude $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) $(DIRECT_IO_SRCS) $(DIRECT_IO_OBJS) -o $@ $(DIRECT_IO_LIBS)
 
 $(BUILD_DIR)/test_direct_io_s3fifo_ple: tests/test_direct_io_s3fifo_ple.cpp $(DIRECT_IO_LIB) $(DIRECT_IO_HDRS) | $(BUILD_DIR)
-	$(CXX) -std=c++17 $(EXE_CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) tests/test_direct_io_s3fifo_ple.cpp -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lts_direct_io $(DIRECT_IO_LIBS) -o $@
+	$(CXX) -std=c++17 $(EXE_CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) tests/test_direct_io_s3fifo_ple.cpp -L$(BUILD_DIR) $(DIRECT_IO_RPATH) -lts_direct_io $(DIRECT_IO_LIBS) -o $@
 
 test_direct_io_s3fifo_ple: $(BUILD_DIR)/test_direct_io_s3fifo_ple
 

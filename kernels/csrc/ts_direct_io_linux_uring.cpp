@@ -165,6 +165,7 @@ void preadv2_worker_loop(ts_io_ctx_t* ctx) {
     }
 }
 
+#if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
 int32_t find_registered_iov(const ts_io_ctx_t* ctx, int32_t slab_index,
                             const void* dst, uint32_t len) noexcept {
     if (slab_index < 0 || !dst || ctx->iov_spans.empty()) {
@@ -183,7 +184,6 @@ int32_t find_registered_iov(const ts_io_ctx_t* ctx, int32_t slab_index,
     return -1;
 }
 
-#if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
 void decode_uring_cqe(ts_io_ctx_t* ctx, struct io_uring_cqe* raw_cqe, ts_io_cqe_t* out) noexcept {
     const uint64_t slot = ::io_uring_cqe_get_data64(raw_cqe);
     UringOpMeta meta{};
