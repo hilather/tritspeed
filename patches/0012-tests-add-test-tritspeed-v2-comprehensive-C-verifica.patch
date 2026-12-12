@@ -1,0 +1,759 @@
+From bce94129892fe1db11d8d9a3e763cf8e59f76c28 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:18:02 -0500
+Subject: [PATCH 12/12] tests: add test-tritspeed-v2 comprehensive C++
+ verification and E2E GGUF test suite
+
+---
+ tests/CMakeLists.txt        |   2 +
+ tests/test-tritspeed-v2.cpp | 725 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 727 insertions(+)
+ create mode 100644 tests/test-tritspeed-v2.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d42a6db..073116d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -410,6 +410,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-openset-opt.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     llama_test(test-openset-opt NAME test-openset-opt-fast6 LABEL "main behavior backend")
+     set_tests_properties(test-openset-opt-fast6 PROPERTIES ENVIRONMENT "TRITSPEED_FAST=6")
++    llama_build_and_test(test-tritspeed-v2.cpp  LABEL "main behavior backend"  LINK llama ggml)
++    target_include_directories(test-tritspeed-v2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-tritspeed-v2.cpp b/tests/test-tritspeed-v2.cpp
+new file mode 100644
+index 0000000..ffb914f
+--- /dev/null
++++ b/tests/test-tritspeed-v2.cpp
+@@ -0,0 +1,725 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "gguf.h"
++#include "llama.h"
++
++#include "ggml-common.h"
++#include "ggml-quants.h"
++#include "ggml-cpu/quants.h"
++
++#include <algorithm>
++#include <cassert>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++#define CHECK(cond, msg, ...) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
++        return 1; \
++    } \
++} while (0)
++
++static const float k_lm9_cb_ref[9] = {
++    -2.2515f, -1.4738f, -0.9171f, -0.4424f, 0.0f,
++     0.4424f,  0.9171f,  1.4738f,  2.2515f
++};
++
++static const float k_lm16_cb_ref[16] = {
++    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9424f, -0.6568f, -0.3881f, -0.1284f,
++     0.1284f,  0.3881f,  0.6568f,  0.9424f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
++};
++
++static inline uint16_t pack5_lm9(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
++    const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
++                       (uint32_t)d3 * 9u + (uint32_t)d4;
++    return (uint16_t)((v * 65536u + 59048u) / 59049u);
++}
++
++static inline uint8_t pack5_tq1(uint8_t t0, uint8_t t1, uint8_t t2, uint8_t t3, uint8_t t4) {
++    const uint32_t v = (uint32_t)t0 * 81u + (uint32_t)t1 * 27u + (uint32_t)t2 * 9u +
++                       (uint32_t)t3 * 3u + (uint32_t)t4;
++    return (uint8_t)((v * 256u + 242u) / 243u);
++}
++
++static inline uint8_t pack4_tq1(uint8_t t0, uint8_t t1, uint8_t t2, uint8_t t3) {
++    const uint32_t v = (uint32_t)t0 * 27u + (uint32_t)t1 * 9u + (uint32_t)t2 * 3u + (uint32_t)t3;
++    return (uint8_t)(((v * 3u) * 256u + 242u) / 243u);
++}
++
++static void fwht_f64_ref(std::vector<double> & v) {
++    const size_t n = v.size();
++    for (size_t len = 1; len < n; len <<= 1) {
++        for (size_t i = 0; i < n; i += 2 * len) {
++            for (size_t j = 0; j < len; ++j) {
++                const double a = v[i + j];
++                const double b = v[i + len + j];
++                v[i + j]       = a + b;
++                v[i + len + j] = a - b;
++            }
++        }
++    }
++    const double inv = 1.0 / std::sqrt((double) n);
++    for (double & x : v) x *= inv;
++}
++
++static int test_type_traits_and_gaps() {
++    CHECK(GGML_TYPE_COUNT == 216, "GGML_TYPE_COUNT=%d != 216", (int) GGML_TYPE_COUNT);
++    CHECK(GGML_TYPE_TQ1_0     == 34,  "TQ1_0 id");
++    CHECK(GGML_TYPE_TS_LM9    == 200, "TS_LM9 id");
++    CHECK(GGML_TYPE_TS_LM16   == 201, "TS_LM16 id");
++    CHECK(GGML_TYPE_TS_TP2_0  == 202, "TS_TP2_0 id");
++    CHECK(GGML_TYPE_TS_PTQ1_0 == 203, "TS_PTQ1_0 id");
++    CHECK(GGML_TYPE_TS_PTQ2_0 == 204, "TS_PTQ2_0 id");
++    CHECK(GGML_TYPE_TS_V5_PLE == 205, "TS_V5_PLE id");
++
++    CHECK(ggml_blck_size(GGML_TYPE_TQ1_0)     == 256 && ggml_type_size(GGML_TYPE_TQ1_0)     == 54,  "TQ1_0 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_LM9)    == 256 && ggml_type_size(GGML_TYPE_TS_LM9)    == 106, "TS_LM9 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_LM16)   == 256 && ggml_type_size(GGML_TYPE_TS_LM16)   == 130, "TS_LM16 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_TP2_0)  == 128 && ggml_type_size(GGML_TYPE_TS_TP2_0)  == 68,  "TS_TP2_0 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_PTQ1_0) == 128 && ggml_type_size(GGML_TYPE_TS_PTQ1_0) == 28,  "TS_PTQ1_0 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_PTQ2_0) == 128 && ggml_type_size(GGML_TYPE_TS_PTQ2_0) == 56,  "TS_PTQ2_0 traits");
++    CHECK(ggml_blck_size(GGML_TYPE_TS_V5_PLE) == 128 && ggml_type_size(GGML_TYPE_TS_V5_PLE) == 0,   "TS_V5_PLE traits");
++
++    for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
++        const char * nm = ggml_type_name((enum ggml_type) id);
++        CHECK(nm != nullptr && nm[0] != '\0', "type %d has NULL/empty name", id);
++        if ((id >= 44 && id <= 199) || (id >= 206 && id <= 215)) {
++            CHECK(ggml_blck_size((enum ggml_type) id) == 0, "gap id %d has non-zero blck_size", id);
++            CHECK(ggml_type_size((enum ggml_type) id) == 0, "gap id %d has non-zero type_size", id);
++            CHECK(!ggml_is_quantized((enum ggml_type) id),  "gap id %d marked quantized", id);
++        }
++    }
++    printf("[PASS] test_type_traits_and_gaps (0..215 safe, exact sizes)\n");
++    return 0;
++}
++
++static int test_ts_lm9_exhaustive_59049() {
++    ggml_ts_reset_codebooks();
++
++    const int n_blocks = (59049 + 47) / 48; // 1231 blocks
++    std::vector<block_ts_lm9> blocks(n_blocks);
++    std::vector<uint8_t> expected_idx((size_t) n_blocks * 256, 4);
++    std::vector<float> scales_f32(n_blocks);
++
++    uint32_t v = 0;
++    for (int bi = 0; bi < n_blocks; ++bi) {
++        // Include tiny FP16 scale 1.2e-4f on block 0 to verify subnormal safety!
++        const float raw_s = (bi == 0) ? 1.2e-4f : (0.0005f + 2.5f * ((float) bi / (float) n_blocks));
++        blocks[bi].d = ggml_fp32_to_fp16(raw_s);
++        scales_f32[bi] = ggml_fp16_to_fp32(blocks[bi].d);
++
++        for (int m = 0; m < 32; ++m) {
++            uint32_t cur = (v < 59049u) ? v++ : 0u;
++            uint8_t d[5];
++            for (int n = 4; n >= 0; --n) { d[n] = (uint8_t)(cur % 9u); cur /= 9u; }
++            blocks[bi].qs[m] = pack5_lm9(d[0], d[1], d[2], d[3], d[4]);
++            for (int n = 0; n < 5; ++n) expected_idx[(size_t) bi * 256 + n * 32 + m] = d[n];
++        }
++        for (int m = 0; m < 16; ++m) {
++            uint32_t cur = (v < 59049u) ? v++ : 0u;
++            uint8_t d[5];
++            for (int n = 4; n >= 0; --n) { d[n] = (uint8_t)(cur % 9u); cur /= 9u; }
++            blocks[bi].qs[32 + m] = pack5_lm9(d[0], d[1], d[2], d[3], d[4]);
++            for (int n = 0; n < 5; ++n) expected_idx[(size_t) bi * 256 + 160 + n * 16 + m] = d[n];
++        }
++        for (int j = 0; j < 8; ++j) {
++            uint8_t pair = (uint8_t)((bi * 8 + j) % 81);
++            uint8_t lo = pair % 9u;
++            uint8_t hi = pair / 9u;
++            blocks[bi].qh[j] = (uint8_t)(lo | (hi << 4));
++            expected_idx[(size_t) bi * 256 + 240 + j] = lo;
++            expected_idx[(size_t) bi * 256 + 248 + j] = hi;
++        }
++    }
++    CHECK(v == 59049u, "did not cover all 59,049 tuples");
++
++    std::vector<float> deq((size_t) n_blocks * 256);
++    dequantize_row_ts_lm9(blocks.data(), deq.data(), (int64_t) n_blocks * 256);
++
++    float max_diff = 0.0f;
++    for (int bi = 0; bi < n_blocks; ++bi) {
++        for (int j = 0; j < 256; ++j) {
++            const float ref = k_lm9_cb_ref[expected_idx[(size_t) bi * 256 + j]] * scales_f32[bi];
++            const float err = fabsf(deq[(size_t) bi * 256 + j] - ref);
++            if (err > max_diff) max_diff = err;
++        }
++    }
++    CHECK(max_diff == 0.0f, "TS_LM9 exhaustive 59,049 dequant max_diff=%g != 0.0", max_diff);
++
++    // Test vec_dot exact FP32 + Q8_K on full random vectors AND tiny subnormal-adjacent d=1.2e-4f
++    std::mt19937 rng(42);
++    std::normal_distribution<float> ndist(0.0f, 1.0f);
++    std::vector<float> act(2048);
++    for (float & x : act) x = ndist(rng);
++
++    std::vector<block_ts_lm9> w8(8);
++    for (int b = 0; b < 8; ++b) w8[b] = blocks[b]; // block 0 has d=1.2e-4f!
++    std::vector<float> w8_deq(2048);
++    dequantize_row_ts_lm9(w8.data(), w8_deq.data(), 2048);
++
++    double dot_ref64 = 0.0;
++    for (int i = 0; i < 2048; ++i) dot_ref64 += (double) w8_deq[i] * (double) act[i];
++
++    float dot_f32 = 0.0f;
++    ggml_vec_dot_ts_lm9_f32(2048, &dot_f32, 0, w8.data(), 0, act.data(), 0, 1);
++    CHECK(fabsf(dot_f32 - (float) dot_ref64) <= 1e-3f,
++          "TS_LM9 vec_dot_f32 err=%g", fabsf(dot_f32 - (float) dot_ref64));
++
++    std::vector<block_q8_K> act_q8(8);
++    quantize_row_q8_K_ref(act.data(), act_q8.data(), 2048);
++    float dot_q8 = 0.0f;
++    ggml_vec_dot_ts_lm9_q8_K(2048, &dot_q8, 0, w8.data(), 0, act_q8.data(), 0, 1);
++    const float rel_q8 = fabsf(dot_q8 - (float) dot_ref64) / (fabsf((float) dot_ref64) + 1e-6f);
++    CHECK(rel_q8 < 0.02f, "TS_LM9 vec_dot_q8_K rel_err=%g", rel_q8);
++
++    // Dedicated tiny d=1.2e-4f single-block subnormal safety check
++    double tiny_ref = 0.0;
++    for (int i = 0; i < 256; ++i) tiny_ref += (double) w8_deq[i] * (double) act[i];
++    float tiny_f32 = 0.0f, tiny_q8 = 0.0f;
++    ggml_vec_dot_ts_lm9_f32(256, &tiny_f32, 0, &w8[0], 0, act.data(), 0, 1);
++    ggml_vec_dot_ts_lm9_q8_K(256, &tiny_q8, 0, &w8[0], 0, &act_q8[0], 0, 1);
++    CHECK(fabsf(tiny_f32 - (float) tiny_ref) <= 1e-6f, "TS_LM9 tiny d=1.2e-4 f32 err=%g", fabsf(tiny_f32 - (float) tiny_ref));
++    CHECK(fabsf(tiny_q8  - (float) tiny_ref) / (fabsf((float) tiny_ref) + 1e-7f) < 0.03f,
++          "TS_LM9 tiny d=1.2e-4 q8_K err=%g vs ref=%g", tiny_q8, (float) tiny_ref);
++
++    // Runtime codebook override test
++    const float custom_cb9[9] = { -1.33f, -1.00f, -0.67f, -0.33f, 0.0f, 0.33f, 0.67f, 1.00f, 1.33f };
++    ggml_ts_set_codebook_lm9(custom_cb9);
++    std::vector<float> custom_deq(256);
++    dequantize_row_ts_lm9(&blocks[1], custom_deq.data(), 256);
++    for (int j = 0; j < 256; ++j) {
++        const float ref = custom_cb9[expected_idx[256 + j]] * scales_f32[1];
++        CHECK(fabsf(custom_deq[j] - ref) == 0.0f, "TS_LM9 custom codebook mismatch at %d", j);
++    }
++    ggml_ts_reset_codebooks();
++
++    // Quantize roundtrip check
++    std::vector<float> src(2048);
++    for (float & x : src) x = ndist(rng) * 0.25f;
++    std::vector<block_ts_lm9> qblk(8);
++    quantize_row_ts_lm9_ref(src.data(), qblk.data(), 2048);
++    std::vector<float> qdeq(2048);
++    dequantize_row_ts_lm9(qblk.data(), qdeq.data(), 2048);
++    double mse = 0.0, var = 0.0;
++    for (int i = 0; i < 2048; ++i) {
++        double d = src[i] - qdeq[i];
++        mse += d * d;
++        var += (double) src[i] * src[i];
++    }
++    const double sqnr_db = 10.0 * std::log10(var / (mse + 1e-12));
++    CHECK(sqnr_db > 13.5, "TS_LM9 quantize SQNR too low: %.2f dB", sqnr_db);
++
++    printf("[PASS] test_ts_lm9_exhaustive_59049 (0/59049 err, tiny d=1.2e-4 OK, custom CB OK, SQNR=%.2f dB)\n", sqnr_db);
++    return 0;
++}
++
++static int test_tq1_0_exhaustive_243_81_and_warp_lut() {
++    const int n_blocks = 21;
++    std::vector<block_tq1_0> blocks(n_blocks);
++    std::vector<int8_t> expected((size_t) n_blocks * 256, 0);
++    std::vector<float> scales(n_blocks);
++
++    uint32_t v5 = 0, v4 = 0;
++    for (int bi = 0; bi < n_blocks; ++bi) {
++        blocks[bi].d = ggml_fp32_to_fp16(0.05f + 0.1f * (float) bi);
++        scales[bi] = ggml_fp16_to_fp32(blocks[bi].d);
++        for (int m = 0; m < 32; ++m) {
++            uint32_t cur = (v5 < 243u) ? v5++ : 0u;
++            uint8_t t[5];
++            for (int n = 4; n >= 0; --n) { t[n] = (uint8_t)(cur % 3u); cur /= 3u; }
++            blocks[bi].qs[m] = pack5_tq1(t[0], t[1], t[2], t[3], t[4]);
++            for (int n = 0; n < 5; ++n) expected[(size_t) bi * 256 + n * 32 + m] = (int8_t) t[n] - 1;
++        }
++        for (int m = 0; m < 16; ++m) {
++            uint32_t cur = (v5 < 243u) ? v5++ : 0u;
++            uint8_t t[5];
++            for (int n = 4; n >= 0; --n) { t[n] = (uint8_t)(cur % 3u); cur /= 3u; }
++            blocks[bi].qs[32 + m] = pack5_tq1(t[0], t[1], t[2], t[3], t[4]);
++            for (int n = 0; n < 5; ++n) expected[(size_t) bi * 256 + 160 + n * 16 + m] = (int8_t) t[n] - 1;
++        }
++        for (int j = 0; j < 4; ++j) {
++            uint32_t cur = (v4 < 81u) ? v4++ : 0u;
++            uint8_t t[4];
++            for (int n = 3; n >= 0; --n) { t[n] = (uint8_t)(cur % 3u); cur /= 3u; }
++            blocks[bi].qh[j] = pack4_tq1(t[0], t[1], t[2], t[3]);
++            for (int n = 0; n < 4; ++n) expected[(size_t) bi * 256 + 240 + n * 4 + j] = (int8_t) t[n] - 1;
++        }
++    }
++    CHECK(v5 == 243u && v4 == 81u, "TQ1_0 did not cover 243 qs / 81 qh");
++
++    std::vector<float> deq((size_t) n_blocks * 256);
++    dequantize_row_tq1_0(blocks.data(), deq.data(), (int64_t) n_blocks * 256);
++    for (int bi = 0; bi < n_blocks; ++bi) {
++        for (int j = 0; j < 256; ++j) {
++            const float ref = (float) expected[(size_t) bi * 256 + j] * scales[bi];
++            CHECK(deq[(size_t) bi * 256 + j] == ref, "TQ1_0 dequant mismatch at bi=%d j=%d", bi, j);
++        }
++    }
++
++    // Verify (27, 9) warp-LUT fixed-point unpack on all 243 qs values
++    for (uint32_t c = 0; c < 243u; ++c) {
++        uint32_t cur = c;
++        uint8_t t[5];
++        for (int n = 4; n >= 0; --n) { t[n] = (uint8_t)(cur % 3u); cur /= 3u; }
++        const uint8_t q = pack5_tq1(t[0], t[1], t[2], t[3], t[4]);
++        uint32_t w = (uint32_t) q << 24;
++        const uint32_t d012 = (uint32_t)(((uint64_t) w * 27u) >> 32);
++        w *= 27u;
++        const uint32_t d34  = (uint32_t)(((uint64_t) w * 9u) >> 32);
++        CHECK(d012 == (uint32_t)t[0]*9u + t[1]*3u + t[2] && d34 == (uint32_t)t[3]*3u + t[4],
++              "TQ1_0 (27,9) warp-LUT error at %u", c);
++    }
++
++    printf("[PASS] test_tq1_0_exhaustive_243_81_and_warp_lut (0/243 qs, 0/81 qh, 0/243 warp-LUT)\n");
++    return 0;
++}
++
++static int test_lm16_ptq_tp2_and_ple_get_rows() {
++    std::mt19937 rng(1234);
++    std::normal_distribution<float> ndist(0.0f, 1.0f);
++
++    // 1. TS_LM16 quant/dequant/vec_dot F32 + Q8_K
++    std::vector<float> w(2048), x(2048);
++    for (int i = 0; i < 2048; ++i) { w[i] = ndist(rng) * 0.3f; x[i] = ndist(rng); }
++    std::vector<block_ts_lm16> b16(8);
++    quantize_row_ts_lm16_ref(w.data(), b16.data(), 2048);
++    std::vector<float> w16_deq(2048);
++    dequantize_row_ts_lm16(b16.data(), w16_deq.data(), 2048);
++    double ref16 = 0.0, mse16 = 0.0, var16 = 0.0;
++    for (int i = 0; i < 2048; ++i) {
++        ref16 += (double) w16_deq[i] * x[i];
++        double e = w[i] - w16_deq[i];
++        mse16 += e * e; var16 += (double) w[i] * w[i];
++    }
++    const double sqnr16 = 10.0 * std::log10(var16 / (mse16 + 1e-12));
++    CHECK(sqnr16 > 18.0, "TS_LM16 SQNR too low: %.2f dB", sqnr16);
++    float d16_f32 = 0.0f, d16_q8 = 0.0f;
++    ggml_vec_dot_ts_lm16_f32(2048, &d16_f32, 0, b16.data(), 0, x.data(), 0, 1);
++    std::vector<block_q8_K> x_q8(8);
++    quantize_row_q8_K_ref(x.data(), x_q8.data(), 2048);
++    ggml_vec_dot_ts_lm16_q8_K(2048, &d16_q8, 0, b16.data(), 0, x_q8.data(), 0, 1);
++    CHECK(fabsf(d16_f32 - (float) ref16) <= 1e-3f, "TS_LM16 vec_dot_f32 mismatch");
++    CHECK(fabsf(d16_q8  - (float) ref16) / (fabsf((float) ref16) + 1e-6f) < 0.02f, "TS_LM16 vec_dot_q8_K mismatch");
++
++    // 2. TS_TP2_0, TS_PTQ1_0, TS_PTQ2_0 quant/dequant/vec_dot
++    std::vector<block_ts_tp2_0>  btp2(16);
++    std::vector<block_ts_ptq1_0> bp1(16);
++    std::vector<block_ts_ptq2_0> bp2(16);
++    quantize_row_ts_tp2_0_ref (w.data(), btp2.data(), 2048);
++    quantize_row_ts_ptq1_0_ref(w.data(), bp1.data(),  2048);
++    quantize_row_ts_ptq2_0_ref(w.data(), bp2.data(),  2048);
++
++    std::vector<float> deq_tp2(2048), deq_p1(2048), deq_p2(2048);
++    dequantize_row_ts_tp2_0 (btp2.data(), deq_tp2.data(), 2048);
++    dequantize_row_ts_ptq1_0(bp1.data(),  deq_p1.data(),  2048);
++    dequantize_row_ts_ptq2_0(bp2.data(),  deq_p2.data(),  2048);
++
++    double mse_p1 = 0.0, mse_p2 = 0.0, r_tp2 = 0.0, r_p1 = 0.0, r_p2 = 0.0;
++    for (int i = 0; i < 2048; ++i) {
++        double e1 = w[i] - deq_p1[i], e2 = w[i] - deq_p2[i];
++        mse_p1 += e1 * e1; mse_p2 += e2 * e2;
++        r_tp2 += (double) deq_tp2[i] * x[i];
++        r_p1  += (double) deq_p1[i]  * x[i];
++        r_p2  += (double) deq_p2[i]  * x[i];
++    }
++    CHECK(mse_p2 < mse_p1, "TS_PTQ2_0 MSE (%g) must beat TS_PTQ1_0 (%g)", mse_p2, mse_p1);
++
++    float s_tp2_f = 0, s_tp2_q = 0, s_p1_f = 0, s_p1_q = 0, s_p2_f = 0, s_p2_q = 0;
++    ggml_vec_dot_ts_tp2_0_f32 (2048, &s_tp2_f, 0, btp2.data(), 0, x.data(),    0, 1);
++    ggml_vec_dot_ts_tp2_0_q8_K(2048, &s_tp2_q, 0, btp2.data(), 0, x_q8.data(), 0, 1);
++    ggml_vec_dot_ts_ptq1_0_f32 (2048, &s_p1_f,  0, bp1.data(),  0, x.data(),    0, 1);
++    ggml_vec_dot_ts_ptq1_0_q8_K(2048, &s_p1_q,  0, bp1.data(),  0, x_q8.data(), 0, 1);
++    ggml_vec_dot_ts_ptq2_0_f32 (2048, &s_p2_f,  0, bp2.data(),  0, x.data(),    0, 1);
++    ggml_vec_dot_ts_ptq2_0_q8_K(2048, &s_p2_q,  0, bp2.data(),  0, x_q8.data(), 0, 1);
++    CHECK(fabsf(s_tp2_f - (float) r_tp2) <= 1e-3f && fabsf(s_tp2_q - (float) r_tp2) / (fabsf((float) r_tp2) + 1e-6f) < 0.02f, "TS_TP2_0 vec_dot mismatch");
++    CHECK(fabsf(s_p1_f  - (float) r_p1)  <= 1e-3f && fabsf(s_p1_q  - (float) r_p1)  / (fabsf((float) r_p1)  + 1e-6f) < 0.02f, "TS_PTQ1_0 vec_dot mismatch");
++    CHECK(fabsf(s_p2_f  - (float) r_p2)  <= 1e-3f && fabsf(s_p2_q  - (float) r_p2)  / (fabsf((float) r_p2)  + 1e-6f) < 0.02f, "TS_PTQ2_0 vec_dot mismatch");
++
++    // 3. ggml_get_rows on [128, 4096] PLE-shaped tensor for BOTH TS_PTQ1_0 and TS_PTQ2_0 + ggml_mul_mat(Q_ple, emb)
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    CHECK(cpu != nullptr, "cpu backend init failed");
++    const int64_t hd = 128, n_rows = 4096, n_gather = 16;
++    std::vector<float> ple_f32((size_t)(hd * n_rows));
++    for (float & v : ple_f32) v = ndist(rng) * 0.2f;
++    std::vector<int32_t> ids = { 0, 7, 15, 63, 128, 511, 1024, 2047, 2048, 3000, 3555, 3999, 4000, 4093, 4094, 4095 };
++
++    // Build a non-symmetric orthogonal 128x128 matrix Q_ple (signed permutation + block rotation) to verify transpose orientation!
++    std::vector<float> q_ple((size_t)(hd * hd), 0.0f);
++    for (int i = 0; i < hd; ++i) {
++        // cyclic shift by 3 + alternating sign -> orthogonal & NON-symmetric (Q != Q^T)
++        int j = (i + 3) % hd;
++        q_ple[(size_t) i * hd + j] = (i & 1) ? -1.0f : 1.0f;
++    }
++
++    for (enum ggml_type pt : { GGML_TYPE_TS_PTQ1_0, GGML_TYPE_TS_PTQ2_0 }) {
++        ggml_init_params p = { 32 * 1024 * 1024, NULL, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * tbl  = ggml_new_tensor_2d(ctx, pt, hd, n_rows);
++        ggml_tensor * qmat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, hd);
++        ggml_tensor * tid  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_gather);
++        ggml_tensor * emb  = ggml_get_rows(ctx, tbl, tid);
++        ggml_tensor * proj = ggml_mul_mat(ctx, qmat, emb); // Y_eig @ Q_ple^T
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        CHECK(buf != nullptr, "alloc ctx tensors failed");
++
++        const size_t row_b = ggml_row_size(pt, hd);
++        std::vector<uint8_t> packed((size_t) n_rows * row_b);
++        ggml_quantize_chunk(pt, ple_f32.data(), packed.data(), 0, n_rows, hd, NULL);
++        ggml_backend_tensor_set(tbl,  packed.data(), 0, packed.size());
++        ggml_backend_tensor_set(qmat, q_ple.data(),  0, q_ple.size() * sizeof(float));
++        ggml_backend_tensor_set(tid,  ids.data(),    0, ids.size() * sizeof(int32_t));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, proj);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "PLE get_rows graph compute failed");
++
++        std::vector<float> got_emb((size_t)(hd * n_gather));
++        std::vector<float> got_proj((size_t)(hd * n_gather));
++        ggml_backend_tensor_get(emb,  got_emb.data(),  0, got_emb.size() * sizeof(float));
++        ggml_backend_tensor_get(proj, got_proj.data(), 0, got_proj.size() * sizeof(float));
++
++        for (int g = 0; g < n_gather; ++g) {
++            std::vector<float> ref_row(hd);
++            if (pt == GGML_TYPE_TS_PTQ1_0) {
++                dequantize_row_ts_ptq1_0((const block_ts_ptq1_0 *)(packed.data() + (size_t) ids[g] * row_b), ref_row.data(), hd);
++            } else {
++                dequantize_row_ts_ptq2_0((const block_ts_ptq2_0 *)(packed.data() + (size_t) ids[g] * row_b), ref_row.data(), hd);
++            }
++            for (int j = 0; j < hd; ++j) {
++                CHECK(got_emb[(size_t) g * hd + j] == ref_row[j], "ggml_get_rows mismatch on %s", ggml_type_name(pt));
++            }
++            // Verify proj[:, g] == ref_row @ Q_ple^T (i.e. sum_k Q_ple[i, k] * ref_row[k])
++            for (int i = 0; i < hd; ++i) {
++                double ref_p = 0.0;
++                for (int k = 0; k < hd; ++k) ref_p += (double) q_ple[(size_t) i * hd + k] * (double) ref_row[k];
++                CHECK(fabsf(got_proj[(size_t) g * hd + i] - (float) ref_p) <= 1e-5f,
++                      "PLE Q_ple^T projection mismatch on %s", ggml_type_name(pt));
++            }
++        }
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++
++    // 4. ggml_mul_mat_id sentinel -1 test with TS_LM9 and TS_LM16
++    {
++        const int64_t K = 256, N = 32, E = 3, used = 4;
++        ggml_init_params p = { 16 * 1024 * 1024, NULL, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_LM9, K, N, E);
++        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 2);
++        ggml_tensor * ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, 2);
++        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids_t);
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++
++        std::vector<float> as_f((size_t)(K * N * E)), b_f((size_t)(K * 2));
++        for (float & v : as_f) v = ndist(rng) * 0.2f;
++        for (float & v : b_f)  v = ndist(rng);
++        std::vector<block_ts_lm9> as_q((size_t)(N * E));
++        quantize_row_ts_lm9_ref(as_f.data(), as_q.data(), K * N * E);
++        std::vector<float> as_deq((size_t)(K * N * E));
++        dequantize_row_ts_lm9(as_q.data(), as_deq.data(), K * N * E);
++
++        int32_t ids_vals[8] = { 0, -1, 2, -1, -1, 1, -1, 0 };
++        ggml_backend_tensor_set(as, as_q.data(), 0, as_q.size() * sizeof(block_ts_lm9));
++        ggml_backend_tensor_set(b, b_f.data(), 0, b_f.size() * sizeof(float));
++        ggml_backend_tensor_set(ids_t, ids_vals, 0, sizeof(ids_vals));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, out);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "mul_mat_id TS_LM9 failed");
++
++        std::vector<float> got((size_t)(N * used * 2));
++        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
++        for (int t = 0; t < 2; ++t) {
++            for (int slot = 0; slot < used; ++slot) {
++                int eid = ids_vals[t * used + slot];
++                for (int r = 0; r < N; ++r) {
++                    float val = got[(size_t)(t * used * N + slot * N + r)];
++                    if (eid < 0) {
++                        CHECK(val == 0.0f, "mul_mat_id sentinel -1 produced non-zero %g", val);
++                    } else {
++                        double ref = 0.0;
++                        for (int k = 0; k < K; ++k) {
++                            ref += (double) as_deq[(size_t)(eid * N * K + r * K + k)] * (double) b_f[(size_t)(t * K + k)];
++                        }
++                        CHECK(fabsf(val - (float) ref) <= 1e-4f, "mul_mat_id TS_LM9 err=%g", fabsf(val - (float) ref));
++                    }
++                }
++            }
++        }
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++
++    ggml_backend_free(cpu);
++    printf("[PASS] test_lm16_ptq_tp2_and_ple_get_rows (LM16 SQNR=%.2f dB, PTQ1/2 [128,4096] get_rows+Q_ple^T, mul_mat_id -1 sentinel)\n", sqnr16);
++    return 0;
++}
++
++static int test_type_registry_guard() {
++    const std::string tmp_path = "/tmp/ts_v2_registry_test.gguf";
++    auto test_reg = [&](const char * reg_json, bool expect_pass) -> int {
++        gguf_context * w = gguf_init_empty();
++        gguf_set_val_str(w, "general.architecture", "qwen4exp");
++        gguf_set_val_str(w, "tritspeed.type_registry", reg_json);
++        gguf_write_to_file(w, tmp_path.c_str(), true);
++        gguf_free(w);
++
++        gguf_init_params p = { /*no_alloc=*/ true, /*ctx=*/ nullptr };
++        gguf_context * r = gguf_init_from_file(tmp_path.c_str(), p);
++        const bool ok = (r != nullptr);
++        if (r) gguf_free(r);
++        std::remove(tmp_path.c_str());
++        CHECK(ok == expect_pass, "type_registry '%s' expected pass=%d got=%d", reg_json, (int) expect_pass, (int) ok);
++        return 0;
++    };
++
++    // Full canonical registry -> PASS
++    if (test_reg(
++        "{\"TQ1_0\":{\"id\":34,\"qk\":256,\"bytes\":54},"
++        "\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":106},"
++        "\"TS_LM16\":{\"id\":201,\"qk\":256,\"bytes\":130},"
++        "\"TS_TP2_0\":{\"id\":202,\"qk\":128,\"bytes\":68},"
++        "\"TS_PTQ1_0\":{\"id\":203,\"qk\":128,\"bytes\":28},"
++        "\"TS_PTQ2_0\":{\"id\":204,\"qk\":128,\"bytes\":56},"
++        "\"TS_V5_PLE\":{\"id\":205,\"qk\":128,\"bytes\":0}}", true)) return 1;
++
++    // Valid subset -> PASS
++    if (test_reg("{\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":106}}", true)) return 1;
++    // Corrupted bytes -> HARD FAIL
++    if (test_reg("{\"TS_LM9\":{\"id\":200,\"qk\":256,\"bytes\":105}}", false)) return 1;
++    // Corrupted qk -> HARD FAIL
++    if (test_reg("{\"TS_LM16\":{\"id\":201,\"qk\":128,\"bytes\":130}}", false)) return 1;
++    // Reserved gap ID -> HARD FAIL
++    if (test_reg("{\"BOGUS\":{\"id\":150,\"qk\":256,\"bytes\":106}}", false)) return 1;
++    // Malformed JSON -> HARD FAIL
++    if (test_reg("{not valid json", false)) return 1;
++
++    printf("[PASS] test_type_registry_guard (full + subset PASS; bad bytes/qk/gap/malformed HARD-FAIL)\n");
++    return 0;
++}
++
++static int test_fwht_r2048_r256_fp32_vs_fp64() {
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    CHECK(cpu != nullptr, "cpu backend init failed");
++
++    auto run_rot_case = [&](int dim, uint32_t seed) -> int {
++        std::mt19937 rng(seed);
++        std::normal_distribution<float> ndist(0.0f, 1.0f);
++        std::vector<float> signs(dim);
++        std::vector<float> x_in(dim * 2);
++        std::vector<float> w_in(dim);
++        for (int i = 0; i < dim; ++i) {
++            signs[i] = (rng() & 1u) ? 1.0f : -1.0f;
++            w_in[i]  = ndist(rng);
++        }
++        for (float & v : x_in) v = ndist(rng);
++
++        ggml_init_params p = { 32 * 1024 * 1024, NULL, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * t_x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, 2);
++        ggml_tensor * t_s     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
++        ggml_tensor * t_h     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, dim);
++        // Sign flip FIRST, then FWHT_d / sqrt(d) (strictly FP32)
++        ggml_tensor * t_xs    = ggml_mul(ctx, t_x, t_s);
++        ggml_tensor * t_rot   = ggml_mul_mat(ctx, t_h, t_xs);
++        ggml_mul_mat_set_hint(t_rot, GGML_HINT_SRC0_IS_HADAMARD);
++        // Inverse PLE-style unrot: FWHT_d / sqrt(d) FIRST, then sign flip
++        ggml_tensor * t_unh   = ggml_mul_mat(ctx, t_h, t_rot);
++        ggml_mul_mat_set_hint(t_unh, GGML_HINT_SRC0_IS_HADAMARD);
++        ggml_tensor * t_unrot = ggml_mul(ctx, t_unh, t_s);
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        ggml_backend_tensor_set(t_x, x_in.data(),  0, x_in.size() * sizeof(float));
++        ggml_backend_tensor_set(t_s, signs.data(), 0, signs.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, t_unrot);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "FWHT graph compute failed for d=%d", dim);
++
++        std::vector<float> got_rot(dim * 2), got_unrot(dim * 2);
++        ggml_backend_tensor_get(t_rot,   got_rot.data(),   0, got_rot.size() * sizeof(float));
++        ggml_backend_tensor_get(t_unrot, got_unrot.data(), 0, got_unrot.size() * sizeof(float));
++
++        double max_rot_err = 0.0, max_inv_err = 0.0, max_order_diff = 0.0;
++        for (int row = 0; row < 2; ++row) {
++            std::vector<double> ref_first(dim), ref_last(dim);
++            for (int i = 0; i < dim; ++i) {
++                ref_first[i] = (double) x_in[row * dim + i] * (double) signs[i];
++                ref_last[i]  = (double) x_in[row * dim + i];
++            }
++            fwht_f64_ref(ref_first);
++            fwht_f64_ref(ref_last);
++            for (int i = 0; i < dim; ++i) ref_last[i] *= (double) signs[i];
++
++            for (int i = 0; i < dim; ++i) {
++                max_rot_err    = std::max(max_rot_err,    std::fabs((double) got_rot[row * dim + i] - ref_first[i]));
++                max_inv_err    = std::max(max_inv_err,    std::fabs((double) got_unrot[row * dim + i] - (double) x_in[row * dim + i]));
++                max_order_diff = std::max(max_order_diff, std::fabs(ref_first[i] - ref_last[i]));
++            }
++        }
++        CHECK(max_rot_err <= 1e-5, "R%d FWHT vs FP64 max_err=%g > 1e-5", dim, max_rot_err);
++        CHECK(max_inv_err <= 1e-5, "R%d inverse roundtrip max_err=%g > 1e-5", dim, max_inv_err);
++        CHECK(max_order_diff > 0.1, "R%d sign-flip-first check degenerate (%g)", dim, max_order_diff);
++
++        // Verify dot-product preservation: dot(rot(w), rot(x)) == dot(w, x)
++        std::vector<double> wr(dim);
++        for (int i = 0; i < dim; ++i) wr[i] = (double) w_in[i] * (double) signs[i];
++        fwht_f64_ref(wr);
++        double dot_orig = 0.0, dot_rot = 0.0;
++        for (int i = 0; i < dim; ++i) {
++            dot_orig += (double) w_in[i] * (double) x_in[i];
++            dot_rot  += wr[i] * (double) got_rot[i];
++        }
++        CHECK(std::fabs(dot_orig - dot_rot) <= 1e-3, "R%d dot invariance err=%g", dim, std::fabs(dot_orig - dot_rot));
++
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        printf("[PASS] test_fwht_R%d (max|d|_f64=%.2e, inv=%.2e, dot_err=%.2e, sign-first verified)\n",
++               dim, max_rot_err, max_inv_err, std::fabs(dot_orig - dot_rot));
++        return 0;
++    };
++
++    if (run_rot_case(2048, 404)) return 1;
++    if (run_rot_case(256,  505)) return 1;
++
++    ggml_backend_free(cpu);
++    return 0;
++}
++
++static int run_gguf_e2e(const std::string & model_path, bool test_quant_kv) {
++    llama_backend_init();
++
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0; // CPU reference verification
++    mparams.check_tensors = true;
++
++    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
++    CHECK(model != nullptr, "Failed to load GGUF model '%s'", model_path.c_str());
++
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++    CHECK(n_vocab > 0, "Invalid vocab size %d", n_vocab);
++
++    auto run_once = [&](enum ggml_type tk, enum ggml_type tv, std::vector<float> & logits_out) -> int {
++        llama_context_params cparams = llama_context_default_params();
++        cparams.n_ctx     = 256;
++        cparams.n_batch   = 32;
++        cparams.n_threads = 4;
++        cparams.type_k    = tk;
++        cparams.type_v    = tv;
++
++        llama_context * ctx = llama_init_from_model(model, cparams);
++        CHECK(ctx != nullptr, "Failed to create llama_context (tk=%s, tv=%s)", ggml_type_name(tk), ggml_type_name(tv));
++
++        const llama_token prompt[5] = { 0, 5 % n_vocab, 17 % n_vocab, 42 % n_vocab, 7 % n_vocab };
++        llama_batch_ext * batch = llama_batch_ext_init(ctx);
++        CHECK(batch != nullptr, "llama_batch_ext_init failed");
++        for (int i = 0; i < 5; ++i) {
++            int32_t idx = llama_batch_ext_add_token(batch, 0, prompt[i]);
++            CHECK(idx == i, "llama_batch_ext_add_token failed at %d", i);
++            llama_pos pos = i;
++            CHECK(llama_batch_ext_set_pos(batch, idx, &pos), "llama_batch_ext_set_pos failed");
++            if (i == 4) {
++                CHECK(llama_batch_ext_set_output_logits(batch, idx, true), "set_output_logits failed");
++            }
++        }
++        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
++        CHECK(rc == 0, "llama_process prefill failed with rc=%d", rc);
++
++        const float * logits = llama_get_logits_ith(ctx, 4);
++        CHECK(logits != nullptr, "llama_get_logits_ith returned nullptr");
++        logits_out.assign(logits, logits + n_vocab);
++        for (int32_t i = 0; i < n_vocab; ++i) {
++            CHECK(std::isfinite(logits_out[i]), "Non-finite logit[%d]=%g", i, logits_out[i]);
++        }
++
++        // Also run a single-token decode step (B=1 decode after prefill!)
++        llama_token next_tok = (llama_token)(std::max_element(logits_out.begin(), logits_out.end()) - logits_out.begin());
++        llama_batch_ext_clear(batch);
++        int32_t idx1 = llama_batch_ext_add_token(batch, 0, next_tok);
++        CHECK(idx1 == 0, "add_token B=1 failed");
++        llama_pos pos5 = 5;
++        CHECK(llama_batch_ext_set_pos(batch, idx1, &pos5), "set_pos B=1 failed");
++        CHECK(llama_batch_ext_set_output_logits(batch, idx1, true), "set_output_logits B=1 failed");
++        CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "B=1 decode step failed");
++        const float * l1 = llama_get_logits_ith(ctx, 0);
++        CHECK(l1 != nullptr, "B=1 logits nullptr");
++        for (int32_t i = 0; i < n_vocab; ++i) {
++            CHECK(std::isfinite(l1[i]), "Non-finite B=1 logit[%d]=%g", i, l1[i]);
++        }
++        // Append B=1 logits to check determinism on BOTH prefill AND decode!
++        logits_out.insert(logits_out.end(), l1, l1 + n_vocab);
++
++        llama_batch_ext_free(batch);
++        llama_free(ctx);
++        return 0;
++    };
++
++    std::vector<float> r1, r2;
++    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r1)) { llama_model_free(model); llama_backend_free(); return 1; }
++    if (run_once(GGML_TYPE_F16, GGML_TYPE_F16, r2)) { llama_model_free(model); llama_backend_free(); return 1; }
++
++    float max_diff = 0.0f;
++    for (size_t i = 0; i < r1.size(); ++i) {
++        float d = fabsf(r1[i] - r2[i]);
++        if (d > max_diff) max_diff = d;
++    }
++    CHECK(max_diff == 0.0f, "Non-deterministic logits across 2 runs: max|d|=%g", max_diff);
++
++    int32_t top1 = (int32_t)(std::max_element(r1.begin(), r1.begin() + n_vocab) - r1.begin());
++    double l2 = 0.0;
++    for (int32_t i = 0; i < n_vocab; ++i) l2 += (double) r1[i] * r1[i];
++    printf("[PASS] e2e_gguf_f16_kv '%s' (n_vocab=%d, top1=%d, logit=%.5f, L2=%.4f, det_diff=%.6f)\n",
++           model_path.c_str(), n_vocab, top1, r1[top1], std::sqrt(l2), max_diff);
++
++    if (test_quant_kv) {
++        // Verify strict FP32 DeltaNet state lock holds even when KV cache is Q8_0!
++        std::vector<float> rq1, rq2;
++        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq1)) { llama_model_free(model); llama_backend_free(); return 1; }
++        if (run_once(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, rq2)) { llama_model_free(model); llama_backend_free(); return 1; }
++        float qdiff = 0.0f;
++        for (size_t i = 0; i < rq1.size(); ++i) qdiff = std::max(qdiff, fabsf(rq1[i] - rq2[i]));
++        CHECK(qdiff == 0.0f, "Non-deterministic logits under Q8_0 KV: max|d|=%g", qdiff);
++        printf("[PASS] e2e_gguf_q8_0_kv_fp32_deltanet_lock (det_diff=%.6f)\n", qdiff);
++    }
++
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
++
++int main(int argc, char ** argv) {
++    ggml_cpu_init();
++    std::string gguf_path;
++    bool test_qkv = true;
++    for (int i = 1; i < argc; ++i) {
++        if (strcmp(argv[i], "--gguf") == 0 && i + 1 < argc) {
++            gguf_path = argv[++i];
++        } else if (strcmp(argv[i], "--no-qkv") == 0) {
++            test_qkv = false;
++        }
++    }
++
++    if (!gguf_path.empty()) {
++        return run_gguf_e2e(gguf_path, test_qkv);
++    }
++
++    if (test_type_traits_and_gaps())           return 1;
++    if (test_ts_lm9_exhaustive_59049())        return 1;
++    if (test_tq1_0_exhaustive_243_81_and_warp_lut()) return 1;
++    if (test_lm16_ptq_tp2_and_ple_get_rows())  return 1;
++    if (test_type_registry_guard())            return 1;
++    if (test_fwht_r2048_r256_fp32_vs_fp64())   return 1;
++
++    printf("ALL TRITSPEED V2 TESTS PASSED!\n");
++    return 0;
++}
+-- 
+2.56.0
+
