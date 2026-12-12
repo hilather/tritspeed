@@ -22,6 +22,10 @@
 #include <unistd.h>
 #include <vector>
 
+#if !defined(TS_HAVE_LIBURING) && defined(TS_DIRECT_IO_HAVE_URING)
+#define TS_HAVE_LIBURING TS_DIRECT_IO_HAVE_URING
+#endif
+
 #if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
 #include <liburing.h>
 #endif
