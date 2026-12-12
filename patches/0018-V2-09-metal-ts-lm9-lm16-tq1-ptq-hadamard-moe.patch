@@ -1,4 +1,4 @@
-From 5c7aeecdb41b50f83af8b07f487d997b351820af Mon Sep 17 00:00:00 2001
+From bb12f98f55d4ebb466dd5176e0b8c9889a6b5da2 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:56:24 -0500
 Subject: [PATCH] V2-09: add native Apple Silicon Metal MSL kernels for
@@ -9,11 +9,11 @@ Subject: [PATCH] V2-09: add native Apple Silicon Metal MSL kernels for
  ggml/src/ggml-metal/ggml-metal-common.cpp   |   5 +
  ggml/src/ggml-metal/ggml-metal-device.cpp   |  62 ++
  ggml/src/ggml-metal/ggml-metal-device.h     |   4 +
- ggml/src/ggml-metal/ggml-metal-device.m     |  48 +-
- ggml/src/ggml-metal/ggml-metal-impl.h       |  44 +
- ggml/src/ggml-metal/ggml-metal-ops.cpp      | 131 +++
- ggml/src/ggml-metal/kernels/tritspeed.metal | 928 ++++++++++++++++++++
- 8 files changed, 1213 insertions(+), 10 deletions(-)
+ ggml/src/ggml-metal/ggml-metal-device.m     |  59 +-
+ ggml/src/ggml-metal/ggml-metal-impl.h       |  49 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      | 144 +++
+ ggml/src/ggml-metal/kernels/tritspeed.metal | 931 ++++++++++++++++++++
+ 8 files changed, 1245 insertions(+), 10 deletions(-)
  create mode 100644 ggml/src/ggml-metal/kernels/tritspeed.metal
 
 diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
@@ -133,7 +133,7 @@ index 32ac36e..381abc0 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 6c69171..b919edd 100644
+index 6c69171..58cd2ec 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -151,7 +151,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
@@ -158,7 +158,7 @@ index 6c69171..b919edd 100644
  #endif
  
                  dev->props.use_shared_buffers = dev->props.has_unified_memory;
-@@ -1541,26 +1547,43 @@ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op,
+@@ -1541,26 +1547,46 @@ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op,
  }
  
  static bool ggml_metal_type_is_unsupported_ts(enum ggml_type t) {
@@ -202,6 +202,9 @@ index 6c69171..b919edd 100644
 +        return op->src[1]->type == GGML_TYPE_F32 &&
 +               op->type == GGML_TYPE_F32 &&
 +               (op->src[0]->ne[0] % 256) == 0 &&
++               op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++               op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
++               op->nb[0] == ggml_type_size(op->type) &&
 +               !ggml_is_transposed(op->src[0]) &&
 +               !ggml_is_transposed(op->src[1]);
 +    }
@@ -209,27 +212,35 @@ index 6c69171..b919edd 100644
      if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
          return true;
      }
-@@ -2079,8 +2102,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2079,8 +2105,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                     ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
          case GGML_OP_GET_ROWS:
 -            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
 -                   !ggml_metal_type_is_unsupported_ts(op->src[0]->type);
 +            if (ggml_metal_type_is_ts_mat(op->src[0]->type)) {
-+                return op->type == GGML_TYPE_F32 && (op->src[0]->ne[0] % 256) == 0;
++                return op->type == GGML_TYPE_F32 &&
++                       (op->src[0]->ne[0] % 256) == 0 &&
++                       op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++                       op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
++                       op->nb[0] == ggml_type_size(op->type);
 +            }
 +            if (ggml_metal_type_is_ts_ple(op->src[0]->type)) {
-+                return op->type == GGML_TYPE_F32 && (op->src[0]->ne[0] % 128) == 0;
++                return op->type == GGML_TYPE_F32 &&
++                       (op->src[0]->ne[0] % 128) == 0 &&
++                       op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++                       op->src[1]->nb[0] == ggml_type_size(op->src[1]->type) &&
++                       op->nb[0] == ggml_type_size(op->type);
 +            }
 +            return !ggml_metal_type_is_unsupported_ts(op->src[0]->type);
          case GGML_OP_SET_ROWS:
              {
                  if (op->src[0]->type == GGML_TYPE_F16) {
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index 79c0c49..6021229 100644
+index 79c0c49..23d5f61 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
-@@ -1328,6 +1328,50 @@ typedef struct {
+@@ -1328,6 +1328,55 @@ typedef struct {
      int32_t nrows;
  } ggml_metal_kargs_fwht;
  
@@ -243,6 +254,8 @@ index 79c0c49..6021229 100644
 +    uint64_t nb03;
 +    int32_t  ne11;
 +    int32_t  ne12;
++    int32_t  r2;
++    int32_t  r3;
 +    uint64_t nb11;
 +    uint64_t nb12;
 +    uint64_t nb13;
@@ -256,6 +269,9 @@ index 79c0c49..6021229 100644
 +
 +typedef struct {
 +    int32_t  ne00;
++    int32_t  ne02;
++    int32_t  ne03;
++    int32_t  pad0;
 +    uint64_t nb01;
 +    uint64_t nb02;
 +    uint64_t nb03;
@@ -281,13 +297,19 @@ index 79c0c49..6021229 100644
      int64_t  ne0;
      float    start;
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 1cac80f..98176f2 100644
+index 1cac80f..a88f9a0 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -1241,6 +1241,31 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
+@@ -1241,6 +1241,37 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
      return 1;
  }
  
++static_assert(offsetof(ggml_metal_kargs_ts_mm, nb01) == 16, "ggml_metal_kargs_ts_mm nb01 alignment");
++static_assert(offsetof(ggml_metal_kargs_ts_mm, nb11) == 56, "ggml_metal_kargs_ts_mm nb11 alignment");
++static_assert(sizeof(ggml_metal_kargs_ts_mm) == 184,         "ggml_metal_kargs_ts_mm exact packed size");
++static_assert(offsetof(ggml_metal_kargs_ts_get_rows, nb01) == 16, "ggml_metal_kargs_ts_get_rows nb01 alignment");
++static_assert(sizeof(ggml_metal_kargs_ts_get_rows) == 152,        "ggml_metal_kargs_ts_get_rows exact packed size");
++
 +static bool ggml_metal_ts_is_mat_type(enum ggml_type type) {
 +    return type == GGML_TYPE_TQ1_0 ||
 +           type == GGML_TYPE_TS_LM9 ||
@@ -316,7 +338,7 @@ index 1cac80f..98176f2 100644
  int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
      ggml_tensor * op = ctx->node(idx);
  
-@@ -1254,6 +1279,30 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
+@@ -1254,6 +1285,33 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
      GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
      GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
  
@@ -324,6 +346,9 @@ index 1cac80f..98176f2 100644
 +        auto pipeline = ggml_metal_library_get_pipeline_ts_get_rows(lib, op->src[0]->type);
 +        ggml_metal_kargs_ts_get_rows args = {};
 +        args.ne00 = ne00;
++        args.ne02 = ne02;
++        args.ne03 = ne03;
++        args.pad0 = 0;
 +        args.nb01 = nb01;
 +        args.nb02 = nb02;
 +        args.nb03 = nb03;
@@ -347,7 +372,7 @@ index 1cac80f..98176f2 100644
      auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
  
      ggml_metal_kargs_get_rows args = {
-@@ -2527,6 +2576,29 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
+@@ -2527,6 +2585,29 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
      const int64_t n = src1->ne[0];
      const int64_t nrows = ggml_nrows(src1);
  
@@ -377,7 +402,7 @@ index 1cac80f..98176f2 100644
      ggml_metal_kargs_fwht args = {
          /*.nrows = */ (int32_t) nrows,
      };
-@@ -2835,6 +2907,42 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2835,6 +2916,44 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
          return ggml_metal_op_fwht(ctx, idx);
      }
  
@@ -393,6 +418,8 @@ index 1cac80f..98176f2 100644
 +        args.ne00 = ne00; args.ne01 = ne01; args.ne02 = ne02; args.ne03 = ne03;
 +        args.nb01 = nb01; args.nb02 = nb02; args.nb03 = nb03;
 +        args.ne11 = ne11; args.ne12 = ne12;
++        args.r2   = ne12 / ne02;
++        args.r3   = ne13 / ne03;
 +        args.nb11 = nb11; args.nb12 = nb12; args.nb13 = nb13;
 +        args.nb1  = nb1;  args.nb2  = nb2;  args.nb3  = nb3;
 +        ggml_metal_ts_fill_cb(op->src[0]->type, args.cb);
@@ -420,7 +447,7 @@ index 1cac80f..98176f2 100644
      if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
          return ggml_metal_op_mul_mat_mma(ctx, idx);
      }
-@@ -3087,6 +3195,29 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3087,6 +3206,31 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
      ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
      ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
  
@@ -431,6 +458,8 @@ index 1cac80f..98176f2 100644
 +        args.ne00 = ne00; args.ne01 = ne01; args.ne02 = ne02; args.ne03 = ne03;
 +        args.nb01 = nb01; args.nb02 = nb02; args.nb03 = nb03;
 +        args.ne11 = ne11; args.ne12 = ne12;
++        args.r2   = 1;
++        args.r3   = 1;
 +        args.nb11 = nb11; args.nb12 = nb12; args.nb13 = nb13;
 +        args.nb20 = nb20; args.nb21 = nb21;
 +        args.nb1  = nb1;  args.nb2  = nb2;  args.nb3  = nb3;
@@ -452,10 +481,10 @@ index 1cac80f..98176f2 100644
  
 diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
 new file mode 100644
-index 0000000..058dcf0
+index 0000000..803ce43
 --- /dev/null
 +++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,931 @@
 +#include "common.h"
 +#include "dequantize.h"
 +
@@ -631,7 +660,7 @@ index 0000000..058dcf0
 +        device const int32_t * ids_i32 = (device const int32_t *)(ids + y_idx * args.nb20 + z_idx * args.nb21);
 +        const int32_t expert = *ids_i32;
 +        d_out = (device float *)(dst + y_idx * args.nb1 + z_idx * args.nb2) + row;
-+        if (expert < 0) {
++        if (expert < 0 || expert >= args.ne02) {
 +            if (tiisg == 0) {
 +                *d_out = 0.0f;
 +            }
@@ -643,8 +672,8 @@ index 0000000..058dcf0
 +    } else {
 +        const int64_t i12 = z_idx % args.ne12;
 +        const int64_t i13 = z_idx / args.ne12;
-+        const int64_t i02 = i12 % args.ne02;
-+        const int64_t i03 = (args.ne03 > 1) ? (i13 % args.ne03) : 0;
++        const int64_t i02 = i12 / args.r2;
++        const int64_t i03 = i13 / args.r3;
 +        w_row = src0 + uint64_t(i03) * args.nb03 + uint64_t(i02) * args.nb02 + uint64_t(row) * args.nb01;
 +        x_vec = (device const float *)(src1 + uint64_t(i13) * args.nb13 + uint64_t(i12) * args.nb12 + uint64_t(y_idx) * args.nb11);
 +        d_out = (device float *)(dst + uint64_t(i13) * args.nb3 + uint64_t(i12) * args.nb2 + uint64_t(y_idx) * args.nb1) + row;
@@ -854,8 +883,8 @@ index 0000000..058dcf0
 +    const int64_t z   = int64_t(tgpig.z);
 +    const int64_t i12 = z % args.ne12;
 +    const int64_t i13 = z / args.ne12;
-+    const int64_t i02 = i12 % args.ne02;
-+    const int64_t i03 = (args.ne03 > 1) ? (i13 % args.ne03) : 0;
++    const int64_t i02 = i12 / args.r2;
++    const int64_t i03 = i13 / args.r3;
 +
 +    const ushort tid = sgitg * 32 + tiisg;
 +    device const char * w_base = src0 + uint64_t(i03) * args.nb03 + uint64_t(i02) * args.nb02;
@@ -1103,7 +1132,9 @@ index 0000000..058dcf0
 +    const int64_t i12 = int64_t(tgpig.z);
 +
 +    const int32_t i01 = *(device const int32_t *)(src1 + i10 * args.nb10 + i11 * args.nb11 + i12 * args.nb12);
-+    device const char * srow = src0 + uint64_t(i01) * args.nb01 + uint64_t(i11) * args.nb02 + uint64_t(i12) * args.nb03;
++    const int64_t i02 = (args.ne02 == 1) ? 0 : i11;
++    const int64_t i03 = (args.ne03 == 1) ? 0 : i12;
++    device const char * srow = src0 + uint64_t(i01) * args.nb01 + uint64_t(i02) * args.nb02 + uint64_t(i03) * args.nb03;
 +    device float *      drow = (device float *)(dst + uint64_t(i10) * args.nb1 + uint64_t(i11) * args.nb2 + uint64_t(i12) * args.nb3);
 +
 +    if (TS_KIND == 3) {
@@ -1140,6 +1171,7 @@ index 0000000..058dcf0
 +            FOR_UNROLL (int k = 0; k < 8; ++k) {
 +                drow[ib * 256 + k * 32 + tiisg] = buf[k * 32 + tiisg];
 +            }
++            simdgroup_barrier(mem_flags::mem_threadgroup);
 +        }
 +    }
 +}

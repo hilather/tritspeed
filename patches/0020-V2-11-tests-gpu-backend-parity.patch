@@ -1,13 +1,13 @@
-From 9720f06cb8648d2c5b899ffb6d21a707fa5998cb Mon Sep 17 00:00:00 2001
+From c1a48e424a7d16695bcf2363ac5c02c727514a2e Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 22:09:48 -0500
 Subject: [PATCH] V2-11: add cross-backend GPU/CPU parity and shader math
  verification suite (test-tritspeed-v2-gpu)
 
 ---
- tests/CMakeLists.txt            |   2 +
- tests/test-tritspeed-v2-gpu.cpp | 869 ++++++++++++++++++++++++++++++++
- 2 files changed, 871 insertions(+)
+ tests/CMakeLists.txt            |    2 +
+ tests/test-tritspeed-v2-gpu.cpp | 1164 +++++++++++++++++++++++++++++++
+ 2 files changed, 1166 insertions(+)
  create mode 100644 tests/test-tritspeed-v2-gpu.cpp
 
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
@@ -25,10 +25,10 @@ index 5d6e231..1414228 100644
  # libmtmd
 diff --git a/tests/test-tritspeed-v2-gpu.cpp b/tests/test-tritspeed-v2-gpu.cpp
 new file mode 100644
-index 0000000..d0b976f
+index 0000000..6fa4afe
 --- /dev/null
 +++ b/tests/test-tritspeed-v2-gpu.cpp
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,1164 @@
 +// test-tritspeed-v2-gpu.cpp: Cross-backend GPU/CPU parity & shader math verification suite
 +// for TritSpeed v2 PR 4 (CUDA, Metal, Vulkan kernels + host bit-exact mathematical proofs).
 +
@@ -722,6 +722,225 @@ index 0000000..d0b976f
 +    return 0;
 +}
 +
++static int run_backend_fwht_signed_fusion_test(ggml_backend_t backend, const char * bname,
++                                               int64_t d, int64_t nrows) {
++    std::mt19937 rng((uint32_t)(12000 + d + nrows));
++    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
++    std::vector<float> x((size_t)(d * nrows));
++    std::vector<float> signs((size_t)d);
++    for (float & v : x) v = dist(rng);
++    for (float & s : signs) s = (rng() & 1u) ? 1.0f : -1.0f;
++
++    std::vector<float> H((size_t)(d * d), 0.0f);
++    const float inv_s = 1.0f / std::sqrt((float)d);
++    for (int64_t r = 0; r < d; ++r) {
++        for (int64_t c = 0; c < d; ++c) {
++            int pop = __builtin_popcount((unsigned)(r & c));
++            H[(size_t)(r * d + c)] = (pop & 1) ? -inv_s : inv_s;
++        }
++    }
++
++    ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * tH = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, d);
++    ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, nrows);
++    ggml_tensor * ts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
++    ggml_tensor * tm = ggml_mul(ctx, tx, ts);
++    ggml_tensor * ty = ggml_mul_mat(ctx, tH, tm);
++    ggml_set_op_params_i32(ty, 1, GGML_HINT_SRC0_IS_HADAMARD);
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (!ggml_backend_dev_supports_op(dev, tm) || !ggml_backend_dev_supports_op(dev, ty)) {
++        printf("  [SKIP] %s does not advertise MUL->FWHT(d=%lld)\n", bname, (long long)d);
++        ggml_free(ctx);
++        return 0;
++    }
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(buf != nullptr, "%s alloc failed for MUL->FWHT(d=%lld)", bname, (long long)d);
++    ggml_backend_tensor_set(tH, H.data(), 0, H.size() * sizeof(float));
++    ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
++    ggml_backend_tensor_set(ts, signs.data(), 0, signs.size() * sizeof(float));
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, ty);
++    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS,
++          "%s graph_compute failed for MUL->FWHT(d=%lld)", bname, (long long)d);
++
++    std::vector<float> got((size_t)(d * nrows));
++    ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++
++    double max_err = 0.0;
++    for (int64_t r = 0; r < nrows; ++r) {
++        std::vector<float> row(x.begin() + r * d, x.begin() + (r + 1) * d);
++        auto ref = fwht_fp64_ref(row, &signs);
++        for (int64_t c = 0; c < d; ++c) {
++            max_err = std::max(max_err, std::abs((double)got[(size_t)(r * d + c)] - ref[(size_t)c]));
++        }
++    }
++    CHECK(max_err < 1e-4, "%s MUL->FWHT(d=%lld, nrows=%lld) max_err=%.3e",
++          bname, (long long)d, (long long)nrows, max_err);
++    return 0;
++}
++
++static int run_backend_mul_mat_4d_gqa_test(ggml_backend_t backend, const char * bname,
++                                           enum ggml_type wtype, bool is_gpu) {
++    // Regression test for 3D/4D GQA broadcast (i02 = i12 / r2, i03 = i13 / r3):
++    // src0: [K=256, N=16, ne02=2, ne03=2], src1: [K=256, M=3, ne12=4, ne13=4]
++    const int64_t K = 256, N = 16, M = 3;
++    const int64_t ne02 = 2, ne03 = 2, ne12 = 4, ne13 = 4;
++    const int64_t r2 = ne12 / ne02;
++    const int64_t r3 = ne13 / ne03;
++
++    std::mt19937 rng(7771 + (uint32_t)wtype);
++    std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
++    std::vector<float> W((size_t)(ne03 * ne02 * N * K));
++    std::vector<float> X((size_t)(ne13 * ne12 * M * K));
++    for (float & v : W) v = dist(rng);
++    for (float & v : X) v = dist(rng);
++
++    const auto wq = quantize_host(wtype, W, ne03 * ne02 * N, K);
++    const auto wd = dequantize_host(wtype, wq, ne03 * ne02 * N, K);
++
++    std::vector<float> ref((size_t)(ne13 * ne12 * M * N), 0.0f);
++    for (int64_t i13 = 0; i13 < ne13; ++i13) {
++        const int64_t i03 = i13 / r3;
++        for (int64_t i12 = 0; i12 < ne12; ++i12) {
++            const int64_t i02 = i12 / r2;
++            for (int64_t m = 0; m < M; ++m) {
++                for (int64_t n = 0; n < N; ++n) {
++                    double acc = 0.0;
++                    const size_t w_off = (size_t)(((i03 * ne02 + i02) * N + n) * K);
++                    const size_t x_off = (size_t)(((i13 * ne12 + i12) * M + m) * K);
++                    for (int64_t k = 0; k < K; ++k) {
++                        acc += (double)wd[w_off + (size_t)k] * (double)X[x_off + (size_t)k];
++                    }
++                    ref[(size_t)(((i13 * ne12 + i12) * M + m) * N + n)] = (float)acc;
++                }
++            }
++        }
++    }
++
++    ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * tw = ggml_new_tensor_4d(ctx, wtype, K, N, ne02, ne03);
++    ggml_tensor * tx = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, K, M, ne12, ne13);
++    ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (!ggml_backend_dev_supports_op(dev, ty)) {
++        ggml_free(ctx);
++        return 0;
++    }
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(buf != nullptr, "%s alloc failed for 4D GQA MUL_MAT(%s)", bname, ggml_type_name(wtype));
++    ggml_backend_tensor_set(tw, wq.data(), 0, wq.size());
++    ggml_backend_tensor_set(tx, X.data(), 0, X.size() * sizeof(float));
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, ty);
++    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS,
++          "%s graph_compute failed for 4D GQA MUL_MAT(%s)", bname, ggml_type_name(wtype));
++
++    std::vector<float> got(ref.size());
++    ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++
++    const float tol = (!is_gpu && wtype == GGML_TYPE_TQ1_0) ? 0.5f : 5e-3f;
++    float max_err = 0.0f;
++    for (size_t i = 0; i < got.size(); ++i) {
++        max_err = std::max(max_err, std::abs(got[i] - ref[i]));
++    }
++    CHECK(max_err <= tol, "%s 4D GQA MUL_MAT(%s) max_err=%.6f > tol=%.6f",
++          bname, ggml_type_name(wtype), max_err, tol);
++    return 0;
++}
++
++static int run_backend_mul_mat_id_down_proj_test(ggml_backend_t backend, const char * bname,
++                                                 enum ggml_type wtype, bool is_gpu) {
++    // Regression test for MoE down-projection layout where src1 has ne11 == top_k
++    const int64_t K = 256, N = 32, n_exp = 6, top_k = 4, n_tok = 2;
++    std::mt19937 rng(8881 + (uint32_t)wtype);
++    std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
++    std::vector<float> W((size_t)(n_exp * N * K));
++    std::vector<float> X((size_t)(n_tok * top_k * K));
++    for (float & v : W) v = dist(rng);
++    for (float & v : X) v = dist(rng);
++    const std::vector<int32_t> ids = { 3, -1, 0, 5, 1, 2, -1, 4 };
++
++    const auto wq = quantize_host(wtype, W, n_exp * N, K);
++    const auto wd = dequantize_host(wtype, wq, n_exp * N, K);
++
++    std::vector<float> ref((size_t)(n_tok * top_k * N), 0.0f);
++    for (int64_t t = 0; t < n_tok; ++t) {
++        for (int64_t s = 0; s < top_k; ++s) {
++            const int32_t eid = ids[(size_t)(t * top_k + s)];
++            if (eid < 0) continue;
++            for (int64_t n = 0; n < N; ++n) {
++                double acc = 0.0;
++                for (int64_t k = 0; k < K; ++k) {
++                    acc += (double)wd[(size_t)((eid * N + n) * K + k)] *
++                           (double)X[(size_t)((t * top_k + s) * K + k)];
++                }
++                ref[(size_t)((t * top_k + s) * N + n)] = (float)acc;
++            }
++        }
++    }
++
++    ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * tw   = ggml_new_tensor_3d(ctx, wtype, K, N, n_exp);
++    ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, top_k, n_tok);
++    ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tok);
++    ggml_tensor * ty   = ggml_mul_mat_id(ctx, tw, tx, tids);
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (!ggml_backend_dev_supports_op(dev, ty)) {
++        ggml_free(ctx);
++        return 0;
++    }
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    CHECK(buf != nullptr, "%s alloc failed for down-proj MUL_MAT_ID(%s)", bname, ggml_type_name(wtype));
++    ggml_backend_tensor_set(tw, wq.data(), 0, wq.size());
++    ggml_backend_tensor_set(tx, X.data(), 0, X.size() * sizeof(float));
++    ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, ty);
++    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS,
++          "%s graph_compute failed for down-proj MUL_MAT_ID(%s)", bname, ggml_type_name(wtype));
++
++    std::vector<float> got(ref.size());
++    ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++
++    const float tol = (!is_gpu && wtype == GGML_TYPE_TQ1_0) ? 0.5f : 5e-3f;
++    float max_err = 0.0f;
++    for (int64_t t = 0; t < n_tok; ++t) {
++        for (int64_t s = 0; s < top_k; ++s) {
++            const int32_t eid = ids[(size_t)(t * top_k + s)];
++            for (int64_t n = 0; n < N; ++n) {
++                const size_t idx = (size_t)((t * top_k + s) * N + n);
++                if (eid < 0) {
++                    CHECK(got[idx] == 0.0f, "%s down-proj MUL_MAT_ID(%s) -1 sentinel != 0",
++                          bname, ggml_type_name(wtype));
++                } else {
++                    max_err = std::max(max_err, std::abs(got[idx] - ref[idx]));
++                }
++            }
++        }
++    }
++    CHECK(max_err <= tol, "%s down-proj MUL_MAT_ID(%s) max_err=%.6f > tol=%.6f",
++          bname, ggml_type_name(wtype), max_err, tol);
++    return 0;
++}
++
 +static int test_live_multibackend_parity() {
 +    ggml_backend_load_all();
 +    const size_t ndev = ggml_backend_dev_count();
@@ -853,17 +1072,90 @@ index 0000000..d0b976f
 +                                            wq_moe, X_moe, moe_ids, ref_moe, tol_moe) != 0) return 1;
 +        }
 +
-+        // Custom codebook override test on TS_LM9
++        // Custom codebook override test on TS_LM9 (restore via ggml_ts_reset_codebooks!)
 +        {
-+            const float default_cb9[9] = { -1.6f, -1.1f, -0.7f, -0.32f, 0.0f, 0.32f, 0.7f, 1.1f, 1.6f };
-+            const float custom_cb9[9]  = { -2.0f, -1.5f, -1.0f, -0.5f,  0.0f, 0.5f,  1.0f, 1.5f, 2.0f };
++            const float custom_cb9[9] = { -2.0f, -1.5f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f };
 +            ggml_ts_set_codebook_lm9(custom_cb9);
 +            const auto wq   = quantize_host(GGML_TYPE_TS_LM9, W, N, K);
 +            const auto wd   = dequantize_host(GGML_TYPE_TS_LM9, wq, N, K);
 +            const auto ref1 = compute_mm_ref(wd, X1, K, N, M1);
 +            const int rc = run_backend_mul_mat_test(backend, name, GGML_TYPE_TS_LM9, K, N, M1, wq, X1, ref1, 2e-3f);
-+            ggml_ts_set_codebook_lm9(default_cb9);
++            ggml_ts_reset_codebooks();
++            CHECK(ggml_ts_get_codebook_lm9()[0] == -2.2515f, "ggml_ts_reset_codebooks() did not restore default TS_LM9");
 +            if (rc != 0) return 1;
++        }
++
++        // Prefill MMA / mul_mm / edge-tile tests: M=16 (aligned) and M=19, N=53 (non-tile-multiple)
++        // Plus K=256 (1 block) & K=1280 (5 blocks) regression for Vulkan subgroupShuffle uniformity!
++        for (ggml_type wt : mm_types) {
++            const bool cpu_q8k_act = (!is_gpu && wt == GGML_TYPE_TQ1_0);
++            const float tol_prefill = cpu_q8k_act ? 0.6f : (is_gpu ? 0.35f : 5e-3f); // BF16/F16 MMA prefill tolerance
++
++            // M=16, N=64, K=512
++            {
++                std::vector<float> X16((size_t)(16 * K));
++                for (float & v : X16) v = dist(rng);
++                const auto wq    = quantize_host(wt, W, N, K);
++                const auto wd    = dequantize_host(wt, wq, N, K);
++                const auto ref16 = compute_mm_ref(wd, X16, K, N, 16);
++                if (run_backend_mul_mat_test(backend, name, wt, K, N, 16, wq, X16, ref16, tol_prefill) != 0) return 1;
++            }
++            // Non-tile-multiple M=19, N=53, K=256 (1 block)
++            {
++                const int64_t K1 = 256, N53 = 53, M19 = 19;
++                std::vector<float> W1((size_t)(N53 * K1)), X19((size_t)(M19 * K1));
++                for (float & v : W1)  v = dist(rng);
++                for (float & v : X19) v = dist(rng);
++                const auto wq    = quantize_host(wt, W1, N53, K1);
++                const auto wd    = dequantize_host(wt, wq, N53, K1);
++                const auto ref19 = compute_mm_ref(wd, X19, K1, N53, M19);
++                if (run_backend_mul_mat_test(backend, name, wt, K1, N53, M19, wq, X19, ref19, tol_prefill) != 0) return 1;
++                // Decode M=1 with K=256 (1 block)
++                std::vector<float> X_1b(X19.begin(), X19.begin() + K1);
++                const auto ref_1b = compute_mm_ref(wd, X_1b, K1, N53, 1);
++                if (run_backend_mul_mat_test(backend, name, wt, K1, N53, 1, wq, X_1b, ref_1b, cpu_q8k_act ? 0.5f : 2e-3f) != 0) return 1;
++            }
++            // K=1280 (5 blocks, num_blocks_per_row % 4 == 1 regression test for Vulkan subgroupShuffle)
++            {
++                const int64_t K5 = 1280, N16 = 16;
++                std::vector<float> W5((size_t)(N16 * K5)), X5((size_t)K5);
++                for (float & v : W5) v = dist(rng);
++                for (float & v : X5) v = dist(rng);
++                const auto wq   = quantize_host(wt, W5, N16, K5);
++                const auto wd   = dequantize_host(wt, wq, N16, K5);
++                const auto ref5 = compute_mm_ref(wd, X5, K5, N16, 1);
++                if (run_backend_mul_mat_test(backend, name, wt, K5, N16, 1, wq, X5, ref5, cpu_q8k_act ? 0.8f : 5e-3f) != 0) return 1;
++            }
++            // 3D/4D GQA broadcast (ne02=2, ne12=4, ne03=2, ne13=4)
++            if (run_backend_mul_mat_4d_gqa_test(backend, name, wt, is_gpu) != 0) return 1;
++            // MoE down-projection layout (ne11 == top_k)
++            if (run_backend_mul_mat_id_down_proj_test(backend, name, wt, is_gpu) != 0) return 1;
++        }
++
++        // TRITSPEED_FAST_INT8=1 parity check on TS_LM9 & TS_LM16
++        {
++            const int prev_fast = ggml_ts_get_fast_int8();
++            ggml_ts_set_fast_int8(1);
++            for (ggml_type wt : { GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 }) {
++                const auto wq   = quantize_host(wt, W, N, K);
++                const auto wd   = dequantize_host(wt, wq, N, K);
++                const auto ref1 = compute_mm_ref(wd, X1, K, N, M1);
++                const int rc1   = run_backend_mul_mat_test(backend, name, wt, K, N, M1, wq, X1, ref1, 0.5f);
++                if (rc1 != 0) {
++                    ggml_ts_set_fast_int8(prev_fast);
++                    return 1;
++                }
++                const auto wq_moe  = quantize_host(wt, W_moe, n_exp * N, K);
++                const auto wd_moe  = dequantize_host(wt, wq_moe, n_exp * N, K);
++                const auto ref_moe = compute_mmid_ref(wd_moe, X_moe, moe_ids, K, N, top_k, n_tok);
++                const int rc2      = run_backend_mul_mat_id_test(backend, name, wt, K, N, n_exp, top_k, n_tok,
++                                                                 wq_moe, X_moe, moe_ids, ref_moe, 0.5f);
++                if (rc2 != 0) {
++                    ggml_ts_set_fast_int8(prev_fast);
++                    return 1;
++                }
++            }
++            ggml_ts_set_fast_int8(prev_fast);
 +        }
 +
 +        // GET_ROWS (TS_PTQ1_0, TS_PTQ2_0, TS_LM9, TS_LM16, TQ1_0)
@@ -874,10 +1166,13 @@ index 0000000..d0b976f
 +            if (run_backend_get_rows_test(backend, name, gt, ple_K, ple_vocab, wq, row_ids, ref, 1e-4f) != 0) return 1;
 +        }
 +
-+        // FWHT (R256, R2048, multi-block I=512 as 256 x 2)
++        // FWHT (R256 single decode token nrows=1, nrows=4, R2048 nrows=3, multi-block I=512 as 256 x 2, + MUL->FWHT fusion)
++        if (run_backend_fwht_test(backend, name, 256, 1) != 0) return 1;
 +        if (run_backend_fwht_test(backend, name, 256, 4) != 0) return 1;
 +        if (run_backend_fwht_test(backend, name, 2048, 3) != 0) return 1;
 +        if (run_backend_fwht_test(backend, name, 256, 2) != 0) return 1; // multi-block I=512
++        if (run_backend_fwht_signed_fusion_test(backend, name, 256, 3) != 0) return 1;
++        if (run_backend_fwht_signed_fusion_test(backend, name, 2048, 2) != 0) return 1;
 +
 +        ggml_backend_free(backend);
 +    }

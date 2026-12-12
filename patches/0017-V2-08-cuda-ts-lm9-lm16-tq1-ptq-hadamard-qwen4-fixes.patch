@@ -1,4 +1,4 @@
-From 66cbbaac0153f2702a442c5e709bd749ee5f054a Mon Sep 17 00:00:00 2001
+From 2a93a31c0f618ad690b161d588d067d83edb14e0 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:51:02 -0500
 Subject: [PATCH] V2-08: add CUDA TS_LM9/LM16/TQ1_0/PTQ kernels, 1-barrier
@@ -13,16 +13,16 @@ Subject: [PATCH] V2-08: add CUDA TS_LM9/LM16/TQ1_0/PTQ kernels, 1-barrier
  ggml/src/ggml-cuda/convert.cu         |   31 +
  ggml/src/ggml-cuda/fusion.cu          |   34 +
  ggml/src/ggml-cuda/fwht.cu            |    8 +
- ggml/src/ggml-cuda/gated_delta_net.cu |    4 +
- ggml/src/ggml-cuda/getrows.cu         |   20 +-
- ggml/src/ggml-cuda/ggml-cuda.cu       |   35 +
- ggml/src/ggml-cuda/ts-cuda.cu         | 1613 +++++++++++++++++++++++++
- ggml/src/ggml-cuda/ts-cuda.cuh        |  101 ++
+ ggml/src/ggml-cuda/gated_delta_net.cu |    7 +
+ ggml/src/ggml-cuda/getrows.cu         |   23 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu       |   42 +
+ ggml/src/ggml-cuda/ts-cuda.cu         | 1670 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ts-cuda.cuh        |  112 ++
  ggml/src/ggml-quants.c                |   44 +
  include/llama.h                       |    2 +
  src/llama-memory-hybrid-idx.cpp       |   45 +-
  src/llama-model.cpp                   |    8 +
- 17 files changed, 2001 insertions(+), 10 deletions(-)
+ 17 files changed, 2082 insertions(+), 10 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/ts-cuda.cu
  create mode 100644 ggml/src/ggml-cuda/ts-cuda.cuh
 
@@ -295,7 +295,7 @@ index 0ee3da6..e20dafc 100644
          case GGML_TYPE_F32:
              return ggml_cuda_op_fwht_impl<float>(ctx, src, dst);
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index c38684e..e61afa0 100644
+index c38684e..ab354e5 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -1,6 +1,7 @@
@@ -306,18 +306,21 @@ index c38684e..e61afa0 100644
  
  #include <cstdint>
  
-@@ -486,6 +487,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -486,6 +487,12 @@ static void ggml_cuda_op_gated_delta_net_impl(
          sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
  #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
  
 +    // Optional L2 persistent state pinning for 30L DeltaNet state on Ampere/Ada/Blackwell (--ts-l2-pin-deltanet)
-+    ggml_cuda_ts_pin_deltanet_l2(ctx, state_d, (size_t)n_seqs * (size_t)H * (size_t)S_v * (size_t)S_v * sizeof(float));
++    // Pins the persistent recurrent state buffer (cache->data when fused, else src_state->data) and
++    // automatically resets accessPolicyWindow.num_bytes = 0 when this scope exits.
++    const void * l2_pin_ptr = (cache != nullptr) ? (const void *)cache->data : (const void *)src_state->data;
++    ggml_cuda_ts_l2_pin_scope l2_pin_guard(ctx, l2_pin_ptr, (size_t)n_seqs * (size_t)H * (size_t)S_v * (size_t)S_v * sizeof(float));
 +
      if (!src_pend) {
          ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
          args.state_out = state_d;
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index fd6adac..5b4dea5 100644
+index fd6adac..2ff8150 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
 @@ -1,6 +1,7 @@
@@ -347,14 +350,17 @@ index fd6adac..5b4dea5 100644
          default:
              GGML_ABORT("%s: unsupported src0 type: %s\n", __func__, ggml_type_name(src0_type));
      }
-@@ -456,7 +469,12 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -456,7 +469,15 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
      GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
  
 -    get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
-+    const void * src0_ptr = ggml_cuda_ts_resolve_uva_ptr(src0, ctx.device);
-+    if (src0_ptr == nullptr) {
-+        src0_ptr = src0->data;
++    const void * src0_ptr = src0->data;
++    if (src0->buffer != nullptr && ggml_backend_buffer_is_host(src0->buffer)) {
++        src0_ptr = ggml_cuda_ts_resolve_uva_ptr(src0, ctx.device);
++        if (src0_ptr == nullptr) {
++            GGML_ABORT("%s: host src0 buffer is not UVA/pinned-accessible on CUDA device %d\n", __func__, ctx.device);
++        }
 +    }
 +
 +    get_rows_cuda(src0_ptr, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
@@ -362,7 +368,7 @@ index fd6adac..5b4dea5 100644
  }
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7d3d8e1..4197551 100644
+index 7d3d8e1..7360b41 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -56,6 +56,7 @@
@@ -435,37 +441,52 @@ index 7d3d8e1..4197551 100644
                      case GGML_TYPE_BF16:
                          return true;
                      default:
-@@ -4352,6 +4380,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4320,6 +4348,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+         case GGML_OP_GET_ROWS:
+             {
++                if (op->src[0]->buffer != nullptr && ggml_backend_buffer_is_host(op->src[0]->buffer)) {
++                    if (ggml_cuda_ts_resolve_uva_ptr(op->src[0], dev_ctx->device) == nullptr) {
++                        return false;
++                    }
++                }
+                 switch (op->src[0]->type) {
+                     case GGML_TYPE_F16:
+                     case GGML_TYPE_F32:
+@@ -4352,6 +4385,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                          // 32-value sub-blocks, the row size does not guarantee
                          // the QK_K super-blocks the get_rows kernel iterates on
                          return op->src[0]->ne[0] % QK_K == 0;
 +                    case GGML_TYPE_TQ1_0:
 +                    case GGML_TYPE_TS_LM9:
 +                    case GGML_TYPE_TS_LM16:
-+                        return op->src[0]->ne[0] % QK_K == 0 && op->type != GGML_TYPE_I32;
 +                    case GGML_TYPE_TS_PTQ1_0:
-+                    case GGML_TYPE_TS_PTQ2_0:
-+                        return op->src[0]->ne[0] % QK_TS_PTQ1_0 == 0 && op->type != GGML_TYPE_I32;
++                    case GGML_TYPE_TS_PTQ2_0: {
++                        const int qk = (op->src[0]->type == GGML_TYPE_TS_PTQ1_0 || op->src[0]->type == GGML_TYPE_TS_PTQ2_0) ? QK_TS_PTQ1_0 : QK_K;
++                        const bool dst_ok = (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16);
++                        return dst_ok && (op->src[0]->ne[0] % qk == 0);
++                    }
                      default:
                          return false;
                  }
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
 new file mode 100644
-index 0000000..75cdc1b
+index 0000000..633b928
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ts-cuda.cu
-@@ -0,0 +1,1613 @@
+@@ -0,0 +1,1670 @@
 +#include "ts-cuda.cuh"
 +#include "convert.cuh"
 +#include "quantize.cuh"
 +#include "vecdotq.cuh"
 +
++#include <atomic>
 +#include <cmath>
 +#include <cstring>
 +#include <limits>
 +
 +// ============================================================================
-+// Runtime Config: L2 DeltaNet Persistent State Pinning
++// Runtime Config: L2 DeltaNet Persistent State Pinning (RAII Scope Guard)
 +// ============================================================================
 +
 +void ggml_cuda_ts_set_l2_pin_deltanet(bool enable) {
@@ -476,7 +497,8 @@ index 0000000..75cdc1b
 +    return ggml_ts_get_l2_pin_deltanet() != 0;
 +}
 +
-+void ggml_cuda_ts_pin_deltanet_l2(ggml_backend_cuda_context & ctx, void * state_ptr, size_t state_bytes) {
++ggml_cuda_ts_l2_pin_scope::ggml_cuda_ts_l2_pin_scope(
++        ggml_backend_cuda_context & ctx, const void * state_ptr, size_t state_bytes) {
 +    if (!state_ptr || state_bytes == 0 || !ggml_cuda_ts_get_l2_pin_deltanet()) {
 +        return;
 +    }
@@ -485,9 +507,9 @@ index 0000000..75cdc1b
 +    if (dev.cc < GGML_CUDA_CC_AMPERE || dev.persisting_l2_cache_max_size == 0 || dev.access_policy_max_window_size == 0) {
 +        return;
 +    }
-+    cudaStream_t stream = ctx.stream();
++    cudaStream_t s = ctx.stream();
 +    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
++    if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
 +        // Never mutate stream accessPolicyWindow inside active graph capture
 +        return;
 +    }
@@ -499,30 +521,51 @@ index 0000000..75cdc1b
 +    }
 +    const size_t pin_bytes = state_bytes < max_win ? state_bytes : max_win;
 +
-+    // Ensure device persisting L2 limit is set once per device (clamped to persisting_l2_cache_max_size)
-+    static size_t s_l2_limit_set[GGML_CUDA_MAX_DEVICES] = { 0 };
-+    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES && s_l2_limit_set[ctx.device] < pin_bytes) {
-+        cudaError_t err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes);
-+        if (err == cudaSuccess) {
-+            s_l2_limit_set[ctx.device] = pin_bytes;
-+        } else {
-+            (void) cudaGetLastError();
-+            return;
++    // Thread-safe monotonic device persisting L2 limit update
++    static std::atomic<size_t> s_l2_limit_set[GGML_CUDA_MAX_DEVICES];
++    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++        size_t cur = s_l2_limit_set[ctx.device].load(std::memory_order_acquire);
++        if (cur < pin_bytes) {
++            cudaError_t err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes);
++            if (err == cudaSuccess) {
++                while (cur < pin_bytes &&
++                       !s_l2_limit_set[ctx.device].compare_exchange_weak(cur, pin_bytes, std::memory_order_acq_rel)) {
++                }
++            } else {
++                (void) cudaGetLastError();
++                return;
++            }
 +        }
 +    }
 +
 +    cudaStreamAttrValue attr;
 +    std::memset(&attr, 0, sizeof(attr));
-+    attr.accessPolicyWindow.base_ptr  = state_ptr;
++    attr.accessPolicyWindow.base_ptr  = const_cast<void *>(state_ptr);
 +    attr.accessPolicyWindow.num_bytes = pin_bytes;
 +    attr.accessPolicyWindow.hitRatio  = 1.0f;
 +    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-+    attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
++    attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
++    if (cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
++        stream = s;
++        active = true;
++    } else {
 +        (void) cudaGetLastError();
 +    }
 +#else
 +    GGML_UNUSED_VARS(ctx, state_ptr, state_bytes);
++#endif
++}
++
++ggml_cuda_ts_l2_pin_scope::~ggml_cuda_ts_l2_pin_scope() {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11000)
++    if (active && stream != nullptr) {
++        cudaStreamAttrValue attr;
++        std::memset(&attr, 0, sizeof(attr));
++        attr.accessPolicyWindow.num_bytes = 0;
++        if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
++            (void) cudaGetLastError();
++        }
++    }
 +#endif
 +}
 +
@@ -1066,6 +1109,10 @@ index 0000000..75cdc1b
 +        const int64_t ne02,
 +        const int64_t ne11,
 +        const int64_t ne12,
++        const int64_t r2,
++        const int64_t r3,
++        const int64_t total_y,
++        const int64_t total_z,
 +        const size_t  nb01,
 +        const size_t  nb02,
 +        const size_t  nb03,
@@ -1085,8 +1132,10 @@ index 0000000..75cdc1b
 +        return;
 +    }
 +
-+    const int64_t y_idx = (int64_t)blockIdx.y;
-+    const int64_t z_idx = (int64_t)blockIdx.z;
++    const int64_t nb = ne00 / 256;
++
++    for (int64_t z_idx = (int64_t)blockIdx.z; z_idx < total_z; z_idx += (int64_t)gridDim.z) {
++    for (int64_t y_idx = (int64_t)blockIdx.y; y_idx < total_y; y_idx += (int64_t)gridDim.y) {
 +
 +    const char *   w_row = nullptr;
 +    const src1_t * x_vec = nullptr;
@@ -1099,11 +1148,11 @@ index 0000000..75cdc1b
 +        //   dst layout: [ne01, ids->ne[0], ids->ne[1]]
 +        const int32_t expert = ids[y_idx * si0 + z_idx * si1];
 +        d_out = dst_base + y_idx * sd1 + z_idx * sd2 + row;
-+        if (expert < 0) {
++        if (expert < 0 || expert >= ne02) {
 +            if (lane == 0) {
 +                *d_out = 0.0f;
 +            }
-+            return;
++            continue;
 +        }
 +        w_row = src0_base + (size_t)expert * nb02 + (size_t)row * nb01;
 +        const int64_t i11 = y_idx % ne11;
@@ -1114,14 +1163,13 @@ index 0000000..75cdc1b
 +        //   z_idx = i13 * ne12 + i12
 +        const int64_t i12 = z_idx % ne12;
 +        const int64_t i13 = z_idx / ne12;
-+        const int64_t i02 = i12 % ne02;
-+        const int64_t i03 = i13; // broadcast handled by nb03 == 0 when ne03 == 1
++        const int64_t i02 = i12 / r2;
++        const int64_t i03 = i13 / r3;
 +        w_row = src0_base + (size_t)i03 * nb03 + (size_t)i02 * nb02 + (size_t)row * nb01;
 +        x_vec = src1_base + (size_t)i13 * s13 + (size_t)i12 * s12 + (size_t)y_idx * s11;
 +        d_out = dst_base  + (size_t)i13 * sd3 + (size_t)i12 * sd2 + (size_t)y_idx * sd1 + row;
 +    }
 +
-+    const int64_t nb = ne00 / 256;
 +    float acc = 0.0f;
 +
 +    if constexpr (type == GGML_TYPE_TS_LM9) {
@@ -1262,7 +1310,9 @@ index 0000000..75cdc1b
 +    if (lane == 0) {
 +        *d_out = acc;
 +    }
-+    GGML_UNUSED_VARS(cb9, cb16);
++    } // y_idx
++    } // z_idx
++    GGML_UNUSED_VARS(cb9, cb16, r2, r3);
 +}
 +
 +// ============================================================================
@@ -1282,6 +1332,10 @@ index 0000000..75cdc1b
 +        const int64_t ne02,
 +        const int64_t ne11,
 +        const int64_t ne12,
++        const int64_t r2,
++        const int64_t r3,
++        const int64_t total_y,
++        const int64_t total_z,
 +        const size_t  nb01,
 +        const size_t  nb02,
 +        const size_t  nb03,
@@ -1301,8 +1355,10 @@ index 0000000..75cdc1b
 +        return;
 +    }
 +
-+    const int64_t y_idx = (int64_t)blockIdx.y;
-+    const int64_t z_idx = (int64_t)blockIdx.z;
++    const int64_t nb = ne00 / 256;
++
++    for (int64_t z_idx = (int64_t)blockIdx.z; z_idx < total_z; z_idx += (int64_t)gridDim.z) {
++    for (int64_t y_idx = (int64_t)blockIdx.y; y_idx < total_y; y_idx += (int64_t)gridDim.y) {
 +
 +    const char *       w_row = nullptr;
 +    const block_q8_1 * y_blk = nullptr;
@@ -1311,11 +1367,11 @@ index 0000000..75cdc1b
 +    if constexpr (is_moe) {
 +        const int32_t expert = ids[y_idx * si0 + z_idx * si1];
 +        d_out = dst_base + y_idx * sd1 + z_idx * sd2 + row;
-+        if (expert < 0) {
++        if (expert < 0 || expert >= ne02) {
 +            if (lane == 0) {
 +                *d_out = 0.0f;
 +            }
-+            return;
++            continue;
 +        }
 +        w_row = src0_base + (size_t)expert * nb02 + (size_t)row * nb01;
 +        const int64_t i11 = y_idx % ne11;
@@ -1323,13 +1379,13 @@ index 0000000..75cdc1b
 +    } else {
 +        const int64_t i12 = z_idx % ne12;
 +        const int64_t i13 = z_idx / ne12;
-+        const int64_t i02 = i12 % ne02;
-+        w_row = src0_base + (size_t)i13 * nb03 + (size_t)i02 * nb02 + (size_t)row * nb01;
++        const int64_t i02 = i12 / r2;
++        const int64_t i03 = i13 / r3;
++        w_row = src0_base + (size_t)i03 * nb03 + (size_t)i02 * nb02 + (size_t)row * nb01;
 +        y_blk = src1_q8 + i13 * q8_stride_samp + i12 * q8_stride_ch + y_idx * q8_stride_col;
 +        d_out = dst_base + (size_t)i13 * sd3 + (size_t)i12 * sd2 + (size_t)y_idx * sd1 + row;
 +    }
 +
-+    const int64_t nb = ne00 / 256;
 +    float acc = 0.0f;
 +
 +    if constexpr (type == GGML_TYPE_TS_LM9) {
@@ -1489,7 +1545,9 @@ index 0000000..75cdc1b
 +    if (lane == 0) {
 +        *d_out = acc;
 +    }
-+    GGML_UNUSED_VARS(q8_lm9, q8_lm16);
++    } // y_idx
++    } // z_idx
++    GGML_UNUSED_VARS(q8_lm9, q8_lm16, r2, r3);
 +}
 +
 +// ============================================================================
@@ -1510,8 +1568,8 @@ index 0000000..75cdc1b
 +}
 +#endif
 +
-+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
-+// Guarded sm_120/sm_121 Blackwell FP4 block-scaled MMA for TQ1_0 (exact e2m1 subset {-1, 0, +1})
++#if defined(BLACKWELL_MMA_AVAILABLE) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
++// Guarded sm_120a/sm_121a Blackwell FP4 block-scaled MMA helper for TQ1_0 (exact e2m1 subset {-1, 0, +1})
 +static __device__ __forceinline__ void ts_mma_m16n8k64_mxf4_sm12x(
 +        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
 +        uint32_t sfa, uint32_t sfb) {
@@ -1527,7 +1585,7 @@ index 0000000..75cdc1b
 +
 +// Universal SM 8.0-12.1 BF16 MMA prefill kernel for dense MUL_MAT (B >= 16)
 +// Tile: M=16 output rows x N=8 batch columns x K=256 (1 TritSpeed block per step)
-+// Dequantizes 16 rows x 256 weights into SMEM BF16 tile + loads 8 cols x 256 BF16 activations -> m16n8k16 MMA
++// Dequantizes 16 rows x 256 weights into 16B-aligned SMEM BF16 tile + loads 8 cols x 256 BF16 activations -> m16n8k16 MMA
 +template <ggml_type type, typename src1_t>
 +__launch_bounds__(128, 2)
 +static __global__ void k_ts_mul_mat_bf16_mma(
@@ -1536,9 +1594,11 @@ index 0000000..75cdc1b
 +        float * __restrict__ dst_base,
 +        const int64_t ne00,
 +        const int64_t ne01,
-+        const int64_t ne02,
 +        const int64_t ne11,
 +        const int64_t ne12,
++        const int64_t r2,
++        const int64_t r3,
++        const int64_t total_z,
 +        const size_t  nb01,
 +        const size_t  nb02,
 +        const size_t  nb03,
@@ -1552,104 +1612,112 @@ index 0000000..75cdc1b
 +        const ts_lm16_cb_arg cb16) {
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 +    const int64_t m0 = (int64_t)blockIdx.x * 16;
-+    const int64_t n0 = (int64_t)blockIdx.y * 8;
-+    const int64_t z  = (int64_t)blockIdx.z;
-+    const int64_t i12 = z % ne12;
-+    const int64_t i13 = z / ne12;
-+    const int64_t i02 = i12 % ne02;
 +
 +    const int tid  = (int)threadIdx.x; // 0..127 (4 warps)
 +    const int wid  = tid >> 5;         // 0..3
 +    const int lane = tid & 31;         // 0..31
 +
-+    __shared__ nv_bfloat16 sA[16][256]; // 8 KB: 16 rows x 256 BF16
-+    __shared__ nv_bfloat16 sB[8][256];  // 4 KB:  8 cols x 256 BF16
-+
-+    const char *   w_base = src0_base + (size_t)i13 * nb03 + (size_t)i02 * nb02;
-+    const src1_t * x_base = src1_base + (size_t)i13 * s13  + (size_t)i12 * s12;
-+    float *        d_base = dst_base  + (size_t)i13 * sd3  + (size_t)i12 * sd2;
++    union ts_bf16_mma_smem_a {
++        nv_bfloat16 bf16[16][256]; // 8 KB: 16 rows x 256 BF16
++        float       f32[4][16][8]; // 2 KB: 4 warps x 16 rows x 8 cols FP32 reduction
++    };
++    __shared__ alignas(16) ts_bf16_mma_smem_a smemA;
++    __shared__ alignas(16) nv_bfloat16 sB[8][256]; // 4 KB: 8 cols x 256 BF16
 +
 +    const int64_t nb = ne00 / 256;
-+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 +
-+    for (int64_t ib = 0; ib < nb; ++ib) {
-+        // 4 warps cooperatively dequantize 16 rows of sA (4 rows per warp)
-+        for (int r = wid; r < 16; r += 4) {
-+            const int64_t row = m0 + r;
-+            if (row < ne01) {
-+                const char * w_row = w_base + (size_t)row * nb01;
-+                if constexpr (type == GGML_TYPE_TQ1_0) {
-+                    ts_dequant_tq1_0_block_warp<nv_bfloat16>(((const block_tq1_0 *)w_row) + ib, &sA[r][0], lane);
-+                } else if constexpr (type == GGML_TYPE_TS_LM9) {
-+                    ts_dequant_lm9_block_warp<nv_bfloat16>(((const block_ts_lm9 *)w_row) + ib, &sA[r][0], lane, cb9);
-+                } else if constexpr (type == GGML_TYPE_TS_LM16) {
-+                    ts_dequant_lm16_block_warp<nv_bfloat16>(((const block_ts_lm16 *)w_row) + ib, &sA[r][0], lane, cb16);
++    for (int64_t z = (int64_t)blockIdx.z; z < total_z; z += (int64_t)gridDim.z) {
++        const int64_t i12 = z % ne12;
++        const int64_t i13 = z / ne12;
++        const int64_t i02 = i12 / r2;
++        const int64_t i03 = i13 / r3;
++
++        const char *   w_base = src0_base + (size_t)i03 * nb03 + (size_t)i02 * nb02;
++        const src1_t * x_base = src1_base + (size_t)i13 * s13  + (size_t)i12 * s12;
++        float *        d_base = dst_base  + (size_t)i13 * sd3  + (size_t)i12 * sd2;
++
++        for (int64_t n0 = (int64_t)blockIdx.y * 8; n0 < ne11; n0 += (int64_t)gridDim.y * 8) {
++            float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++            for (int64_t ib = 0; ib < nb; ++ib) {
++                // 4 warps cooperatively dequantize 16 rows of smemA.bf16 (4 rows per warp)
++                for (int r = wid; r < 16; r += 4) {
++                    const int64_t row = m0 + r;
++                    if (row < ne01) {
++                        const char * w_row = w_base + (size_t)row * nb01;
++                        if constexpr (type == GGML_TYPE_TQ1_0) {
++                            ts_dequant_tq1_0_block_warp<nv_bfloat16>(((const block_tq1_0 *)w_row) + ib, &smemA.bf16[r][0], lane);
++                        } else if constexpr (type == GGML_TYPE_TS_LM9) {
++                            ts_dequant_lm9_block_warp<nv_bfloat16>(((const block_ts_lm9 *)w_row) + ib, &smemA.bf16[r][0], lane, cb9);
++                        } else if constexpr (type == GGML_TYPE_TS_LM16) {
++                            ts_dequant_lm16_block_warp<nv_bfloat16>(((const block_ts_lm16 *)w_row) + ib, &smemA.bf16[r][0], lane, cb16);
++                        }
++                    } else {
++                        for (int k = lane; k < 256; k += 32) {
++                            smemA.bf16[r][k] = __float2bfloat16(0.0f);
++                        }
++                    }
 +                }
-+            } else {
-+                for (int k = lane; k < 256; k += 32) {
-+                    sA[r][k] = __float2bfloat16(0.0f);
++                // Load 8 x 256 activations into sB
++                for (int idx = tid; idx < 8 * 256; idx += 128) {
++                    const int c = idx >> 8;
++                    const int k = idx & 255;
++                    const int64_t col = n0 + c;
++                    const float xv = (col < ne11) ? ts_load_act(x_base + (size_t)col * s11, ib * 256 + k) : 0.0f;
++                    sB[c][k] = __float2bfloat16(xv);
++                }
++                __syncthreads();
++
++                // Each of the 4 warps accumulates 4 k-slices of 16 (= 64 K per warp) -> 256 K total
++                const int k_start = wid * 64;
++                const int g_id = lane >> 2; // 0..7
++                const int t_id = lane & 3;  // 0..3
++                for (int ks = k_start; ks < k_start + 64; ks += 16) {
++                    uint32_t a_frag[4];
++                    uint32_t b_frag[2];
++                    const uint16_t * a_r0 = (const uint16_t *)&smemA.bf16[g_id    ][ks];
++                    const uint16_t * a_r1 = (const uint16_t *)&smemA.bf16[g_id + 8][ks];
++                    a_frag[0] = (uint32_t)a_r0[2 * t_id]     | ((uint32_t)a_r0[2 * t_id + 1] << 16);
++                    a_frag[1] = (uint32_t)a_r1[2 * t_id]     | ((uint32_t)a_r1[2 * t_id + 1] << 16);
++                    a_frag[2] = (uint32_t)a_r0[2 * t_id + 8] | ((uint32_t)a_r0[2 * t_id + 9] << 16);
++                    a_frag[3] = (uint32_t)a_r1[2 * t_id + 8] | ((uint32_t)a_r1[2 * t_id + 9] << 16);
++
++                    const uint16_t * b_c = (const uint16_t *)&sB[g_id][ks];
++                    b_frag[0] = (uint32_t)b_c[2 * t_id]     | ((uint32_t)b_c[2 * t_id + 1] << 16);
++                    b_frag[1] = (uint32_t)b_c[2 * t_id + 8] | ((uint32_t)b_c[2 * t_id + 9] << 16);
++
++                    ts_mma_m16n8k16_bf16(acc, a_frag, b_frag);
++                }
++                __syncthreads();
++            }
++
++            // Reduce 4 warps' partial accumulators via 16B-aligned smemA.f32[4][16][8]
++            const int g_id = lane >> 2;
++            const int t_id = lane & 3;
++            smemA.f32[wid][g_id    ][2 * t_id    ] = acc[0];
++            smemA.f32[wid][g_id    ][2 * t_id + 1] = acc[1];
++            smemA.f32[wid][g_id + 8][2 * t_id    ] = acc[2];
++            smemA.f32[wid][g_id + 8][2 * t_id + 1] = acc[3];
++            __syncthreads();
++
++            if (tid < 128) {
++                const int r = tid >> 3; // 0..15
++                const int c = tid & 7;  // 0..7
++                const int64_t row = m0 + r;
++                const int64_t col = n0 + c;
++                if (row < ne01 && col < ne11) {
++                    float sum = smemA.f32[0][r][c]
++                              + smemA.f32[1][r][c]
++                              + smemA.f32[2][r][c]
++                              + smemA.f32[3][r][c];
++                    d_base[(size_t)col * sd1 + row] = sum;
 +                }
 +            }
-+        }
-+        // Load 8 x 256 activations into sB
-+        for (int idx = tid; idx < 8 * 256; idx += 128) {
-+            const int c = idx >> 8;
-+            const int k = idx & 255;
-+            const int64_t col = n0 + c;
-+            const float xv = (col < ne11) ? ts_load_act(x_base + (size_t)col * s11, ib * 256 + k) : 0.0f;
-+            sB[c][k] = __float2bfloat16(xv);
-+        }
-+        __syncthreads();
-+
-+        // Each of the 4 warps accumulates 4 k-slices of 16 (= 64 K per warp) -> 256 K total
-+        const int k_start = wid * 64;
-+        const int g_id = lane >> 2; // 0..7
-+        const int t_id = lane & 3;  // 0..3
-+        for (int ks = k_start; ks < k_start + 64; ks += 16) {
-+            uint32_t a_frag[4];
-+            uint32_t b_frag[2];
-+            // Row-major A[16][16], col-major B^T (sB[8][16] stored row-major by N = col-major by K!)
-+            const uint16_t * a_r0 = (const uint16_t *)&sA[g_id    ][ks];
-+            const uint16_t * a_r1 = (const uint16_t *)&sA[g_id + 8][ks];
-+            a_frag[0] = (uint32_t)a_r0[2 * t_id]     | ((uint32_t)a_r0[2 * t_id + 1] << 16);
-+            a_frag[1] = (uint32_t)a_r1[2 * t_id]     | ((uint32_t)a_r1[2 * t_id + 1] << 16);
-+            a_frag[2] = (uint32_t)a_r0[2 * t_id + 8] | ((uint32_t)a_r0[2 * t_id + 9] << 16);
-+            a_frag[3] = (uint32_t)a_r1[2 * t_id + 8] | ((uint32_t)a_r1[2 * t_id + 9] << 16);
-+
-+            const uint16_t * b_c = (const uint16_t *)&sB[g_id][ks];
-+            b_frag[0] = (uint32_t)b_c[2 * t_id]     | ((uint32_t)b_c[2 * t_id + 1] << 16);
-+            b_frag[1] = (uint32_t)b_c[2 * t_id + 8] | ((uint32_t)b_c[2 * t_id + 9] << 16);
-+
-+            ts_mma_m16n8k16_bf16(acc, a_frag, b_frag);
-+        }
-+        __syncthreads();
-+    }
-+
-+    // Reduce 4 warps' partial accumulators via sA (reused as float[4][16][8] = 2 KB <= 8 KB)
-+    float * sC = (float *)&sA[0][0];
-+    const int g_id = lane >> 2;
-+    const int t_id = lane & 3;
-+    sC[(wid * 16 + g_id    ) * 8 + (2 * t_id    )] = acc[0];
-+    sC[(wid * 16 + g_id    ) * 8 + (2 * t_id + 1)] = acc[1];
-+    sC[(wid * 16 + g_id + 8) * 8 + (2 * t_id    )] = acc[2];
-+    sC[(wid * 16 + g_id + 8) * 8 + (2 * t_id + 1)] = acc[3];
-+    __syncthreads();
-+
-+    if (tid < 128) {
-+        const int r = tid >> 3; // 0..15
-+        const int c = tid & 7;  // 0..7
-+        const int64_t row = m0 + r;
-+        const int64_t col = n0 + c;
-+        if (row < ne01 && col < ne11) {
-+            float sum = sC[(0 * 16 + r) * 8 + c]
-+                      + sC[(1 * 16 + r) * 8 + c]
-+                      + sC[(2 * 16 + r) * 8 + c]
-+                      + sC[(3 * 16 + r) * 8 + c];
-+            d_base[(size_t)col * sd1 + row] = sum;
++            __syncthreads();
 +        }
 +    }
 +#else
-+    GGML_UNUSED_VARS(src0_base, src1_base, dst_base, ne00, ne01, ne02, ne11, ne12,
++    GGML_UNUSED_VARS(src0_base, src1_base, dst_base, ne00, ne01, ne11, ne12, r2, r3, total_z,
 +                     nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, cb9, cb16);
 +    NO_DEVICE_CODE;
 +#endif
@@ -1673,13 +1741,16 @@ index 0000000..75cdc1b
 +    const int64_t ne00 = src0->ne[0];
 +    const int64_t ne01 = src0->ne[1];
 +    const int64_t ne02 = src0->ne[2];
++    const int64_t ne03 = src0->ne[3];
 +    const int64_t ne11 = src1->ne[1];
 +    const int64_t ne12 = src1->ne[2];
 +    const int64_t ne13 = src1->ne[3];
++    const int64_t r2   = is_moe ? 1 : (ne12 / ne02);
++    const int64_t r3   = is_moe ? 1 : (ne13 / ne03);
 +
 +    const size_t nb01 = src0->nb[1];
 +    const size_t nb02 = src0->nb[2];
-+    const size_t nb03 = (src0->ne[3] == 1) ? 0 : src0->nb[3];
++    const size_t nb03 = src0->nb[3];
 +
 +    const size_t elem1 = ggml_type_size(src1->type);
 +    const size_t s11 = src1->nb[1] / elem1;
@@ -1696,27 +1767,33 @@ index 0000000..75cdc1b
 +    const ts_lm9_cb_arg  cb9  = (type == GGML_TYPE_TS_LM9)  ? ts_make_lm9_cb_arg()  : ts_lm9_cb_arg{};
 +    const ts_lm16_cb_arg cb16 = (type == GGML_TYPE_TS_LM16) ? ts_make_lm16_cb_arg() : ts_lm16_cb_arg{};
 +
-+    // Prefill path (dense MUL_MAT with B >= 16 on SM 8.0+ Ampere..Blackwell): BF16 Tensor Core MMA
-+    if (!is_moe && ne11 >= 16 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
++    // Prefill path (dense MUL_MAT with B >= 16 when compiled & running with SM 8.0+ MMA): BF16 Tensor Core MMA
++    if (!is_moe && ne11 >= 16 && ampere_mma_available(cc) &&
 +        ggml_ts_get_fast_int8() == 0 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16)) {
-+        const dim3 grid_dims((unsigned int)((ne01 + 15) / 16), (unsigned int)((ne11 + 7) / 8), (unsigned int)(ne12 * ne13));
++        const int64_t total_z = ne12 * ne13;
++        const dim3 grid_dims(
++            (unsigned int)((ne01 + 15) / 16),
++            (unsigned int)MIN((ne11 + 7) / 8, (int64_t)UINT16_MAX),
++            (unsigned int)MIN(total_z, (int64_t)UINT16_MAX));
 +        const dim3 block_dims(128, 1, 1);
 +        if (src1->type == GGML_TYPE_F32) {
 +            k_ts_mul_mat_bf16_mma<type, float><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const float *)src1->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, cb9, cb16);
++                ne00, ne01, ne11, ne12, r2, r3, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, cb9, cb16);
 +        } else {
 +            k_ts_mul_mat_bf16_mma<type, nv_bfloat16><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const nv_bfloat16 *)src1->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, cb9, cb16);
++                ne00, ne01, ne11, ne12, r2, r3, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, cb9, cb16);
 +        }
 +        return;
 +    }
 +
 +    constexpr int ROWS_PER_BLOCK = 4;
++    const int64_t total_y = is_moe ? ids->ne[0] : ne11;
++    const int64_t total_z = is_moe ? ids->ne[1] : (ne12 * ne13);
 +    const unsigned int gx = (unsigned int)((ne01 + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
-+    const unsigned int gy = is_moe ? (unsigned int)ids->ne[0] : (unsigned int)ne11;
-+    const unsigned int gz = is_moe ? (unsigned int)ids->ne[1] : (unsigned int)(ne12 * ne13);
++    const unsigned int gy = (unsigned int)MIN(total_y, (int64_t)UINT16_MAX);
++    const unsigned int gz = (unsigned int)MIN(total_z, (int64_t)UINT16_MAX);
 +    const dim3 grid_dims(gx, gy, gz);
 +    const dim3 block_dims(32, ROWS_PER_BLOCK, 1);
 +
@@ -1742,12 +1819,12 @@ index 0000000..75cdc1b
 +        if (is_moe) {
 +            k_ts_mul_mat_vec_q8_1<type, true, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, q8_buf.ptr, (const int32_t *)ids->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03,
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03,
 +                q8_scol, q8_sch, q8_ssamp, sd1, sd2, sd3, si0, si1, q8_lm9, q8_lm16);
 +        } else {
 +            k_ts_mul_mat_vec_q8_1<type, false, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, q8_buf.ptr, nullptr, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03,
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03,
 +                q8_scol, q8_sch, q8_ssamp, sd1, sd2, sd3, si0, si1, q8_lm9, q8_lm16);
 +        }
 +        return;
@@ -1758,31 +1835,31 @@ index 0000000..75cdc1b
 +        if (is_moe) {
 +            k_ts_mul_mat_vec_f32<type, float, true, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const float *)src1->data, (const int32_t *)ids->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        } else {
 +            k_ts_mul_mat_vec_f32<type, float, false, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const float *)src1->data, nullptr, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        }
 +    } else if (src1->type == GGML_TYPE_BF16) {
 +        if (is_moe) {
 +            k_ts_mul_mat_vec_f32<type, nv_bfloat16, true, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const nv_bfloat16 *)src1->data, (const int32_t *)ids->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        } else {
 +            k_ts_mul_mat_vec_f32<type, nv_bfloat16, false, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const nv_bfloat16 *)src1->data, nullptr, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        }
 +    } else if (src1->type == GGML_TYPE_F16) {
 +        if (is_moe) {
 +            k_ts_mul_mat_vec_f32<type, half, true, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const half *)src1->data, (const int32_t *)ids->data, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        } else {
 +            k_ts_mul_mat_vec_f32<type, half, false, ROWS_PER_BLOCK><<<grid_dims, block_dims, 0, stream>>>(
 +                (const char *)src0->data, (const half *)src1->data, nullptr, (float *)dst->data,
-+                ne00, ne01, ne02, ne11, ne12, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
++                ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, nb01, nb02, nb03, s11, s12, s13, sd1, sd2, sd3, si0, si1, cb9, cb16);
 +        }
 +    } else {
 +        GGML_ABORT("%s: unsupported src1 type %s\n", __func__, ggml_type_name(src1->type));
@@ -2070,10 +2147,10 @@ index 0000000..75cdc1b
 +}
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cuh b/ggml/src/ggml-cuda/ts-cuda.cuh
 new file mode 100644
-index 0000000..cf214a0
+index 0000000..d39e424
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ts-cuda.cuh
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,112 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -2121,8 +2198,19 @@ index 0000000..cf214a0
 +void ggml_cuda_ts_set_l2_pin_deltanet(bool enable);
 +bool ggml_cuda_ts_get_l2_pin_deltanet(void);
 +
-+// Apply L2 persistence accessPolicyWindow to DeltaNet state buffer on Ampere+ when enabled & safe
-+void ggml_cuda_ts_pin_deltanet_l2(ggml_backend_cuda_context & ctx, void * state_ptr, size_t state_bytes);
++// RAII scope guard that pins a persistent DeltaNet state buffer in L2 on Ampere+ (missProp=Normal)
++// and unconditionally resets accessPolicyWindow.num_bytes = 0 on scope exit so subsequent kernels
++// on the stream never inherit a stale accessPolicyWindow.
++struct ggml_cuda_ts_l2_pin_scope {
++    cudaStream_t stream = nullptr;
++    bool         active = false;
++
++    ggml_cuda_ts_l2_pin_scope(ggml_backend_cuda_context & ctx, const void * state_ptr, size_t state_bytes);
++    ~ggml_cuda_ts_l2_pin_scope();
++
++    ggml_cuda_ts_l2_pin_scope(const ggml_cuda_ts_l2_pin_scope &) = delete;
++    ggml_cuda_ts_l2_pin_scope & operator=(const ggml_cuda_ts_l2_pin_scope &) = delete;
++};
 +
 +// Native TritSpeed MUL_MAT & MUL_MAT_ID (TQ1_0, TS_LM9, TS_LM16):
 +// - Zero stream sync (100% CUDA Graph safe, even for MUL_MAT_ID with -1 sentinels)

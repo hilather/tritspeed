@@ -138,27 +138,41 @@ if grep -nE 'tcgen05\.' "$CUDA_DIR/ts-cuda.cu" "$CUDA_DIR/ts-cuda.cuh"; then
     echo "ERROR: Forbidden sm_100-only tcgen05 PTX instruction found in CUDA kernels!" >&2
     exit 1
 fi
-grep -q "__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210" "$CUDA_DIR/ts-cuda.cuh" "$CUDA_DIR/ts-cuda.cu"
+if grep -n "cudaAccessPropertyStreaming" "$CUDA_DIR/ts-cuda.cu"; then
+    echo "ERROR: Forbidden sticky cudaAccessPropertyStreaming missProp in CUDA L2 pin!" >&2
+    exit 1
+fi
+grep -q "defined(BLACKWELL_MMA_AVAILABLE) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)" "$CUDA_DIR/ts-cuda.cu"
+grep -q "ampere_mma_available(cc)" "$CUDA_DIR/ts-cuda.cu"
+grep -q "alignas(16) ts_bf16_mma_smem_a" "$CUDA_DIR/ts-cuda.cu"
+grep -q "ggml_cuda_ts_l2_pin_scope" "$CUDA_DIR/ts-cuda.cu"
+grep -q "cudaAccessPropertyNormal" "$CUDA_DIR/ts-cuda.cu"
 grep -q "__ldcs" "$CUDA_DIR/ts-cuda.cu"
 grep -q "CUDART_VERSION >= 11000" "$CUDA_DIR/ts-cuda.cu"
 grep -q "GGML_TYPE_TS_LM9" "$CUDA_DIR/ggml-cuda.cu"
 grep -q "GGML_TYPE_TS_LM16" "$CUDA_DIR/ggml-cuda.cu"
 
-# Metal: tritspeed.metal registered in CMake + GGML_METAL_LIBS, MTLResidencySet guarded, M1/M2 half fallback present
+# Metal: tritspeed.metal registered in CMake + GGML_METAL_LIBS, MTLResidencySet guarded, M1/M2 half fallback + alignment asserts
 test -f "$METAL_DIR/kernels/tritspeed.metal"
 grep -q "kernels/tritspeed.metal" "$METAL_DIR/CMakeLists.txt"
 grep -q "tritspeed" "$METAL_DIR/ggml-metal-device.m"
 grep -q "@available(macOS 15.0, iOS 18.0" "$METAL_DIR/ggml-metal-device.m"
 grep -q "simdgroup_bfloat8x8" "$METAL_DIR/kernels/tritspeed.metal"
 grep -q "simdgroup_half8x8" "$METAL_DIR/kernels/tritspeed.metal"
+grep -q "static_assert(sizeof(ggml_metal_kargs_ts_get_rows)" "$METAL_DIR/ggml-metal-ops.cpp"
+grep -q "args.r2" "$METAL_DIR/kernels/tritspeed.metal"
 grep -q "GGML_TYPE_TS_TP2_0" "$METAL_DIR/ggml-metal-device.m"
 grep -q "GGML_TYPE_TS_V5_PLE" "$METAL_DIR/ggml-metal-device.m"
 
-# Vulkan: Wave64 lane-32 masking & -1 sentinel expert_skip present
+# Vulkan: Wave64 lane-32 masking, uniform block loop (no inactive-lane subgroupShuffle), barrier-safe R256, custom-CB guard
 grep -q "gl_SubgroupInvocationID & ~31u" "$SHADER_DIR/mul_mat_vec_ts_lm9.comp"
 grep -q "gl_SubgroupInvocationID & ~31u" "$SHADER_DIR/mul_mat_vec_ts_lm16.comp"
+grep -q "i_limit" "$SHADER_DIR/mul_mat_vec_ts_lm9.comp"
+grep -q "i_limit" "$SHADER_DIR/mul_mat_vec_ts_lm16.comp"
 grep -q "expert_skip" "$SHADER_DIR/mul_mat_vec_ts_lm9.comp"
 grep -q "expert_skip" "$SHADER_DIR/mul_mat_vec_ts_lm16.comp"
+grep -q "run_r256(base_row + w32);" "$SHADER_DIR/ts_hadamard.comp"
+grep -q "ggml_vk_ts_codebook_is_default" "$VK_DIR/ggml-vulkan.cpp"
 
 echo "[PASS] All CUDA, Metal, and Vulkan static invariants verified."
 echo "=== GPU SHADER VERIFICATION COMPLETE (100% PASS) ==="
