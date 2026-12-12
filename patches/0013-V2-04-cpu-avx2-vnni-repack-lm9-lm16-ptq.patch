@@ -1,0 +1,2493 @@
+From 8955fd13e6273b9af462da5e9417a4f1755b1dab Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:24:15 -0500
+Subject: [PATCH 13/16] ggml-cpu: x86 AVX2/VNNI 8-row repack, vec_dot, and
+ PTQ1_0/PTQ2_0 SIMD kernels
+
+---
+ ggml/include/ggml.h                       |   9 +-
+ ggml/src/ggml-cpu/arch/x86/quants.c       | 176 ++++
+ ggml/src/ggml-cpu/arch/x86/repack.cpp     | 140 ++++
+ ggml/src/ggml-cpu/arch/x86/ts_lm16_avx2.h | 541 +++++++++++++
+ ggml/src/ggml-cpu/arch/x86/ts_lm9_avx2.h  | 944 ++++++++++++++++++++++
+ ggml/src/ggml-cpu/ops.cpp                 |  21 +-
+ ggml/src/ggml-cpu/quants.c                |  37 +-
+ ggml/src/ggml-cpu/quants.h                |  10 +
+ ggml/src/ggml-cpu/repack.cpp              | 306 ++++++-
+ ggml/src/ggml-cpu/repack.h                |  18 +
+ ggml/src/ggml-quants.c                    |  53 +-
+ 11 files changed, 2242 insertions(+), 13 deletions(-)
+ create mode 100644 ggml/src/ggml-cpu/arch/x86/ts_lm16_avx2.h
+ create mode 100644 ggml/src/ggml-cpu/arch/x86/ts_lm9_avx2.h
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 773ad6d..0f37868 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2888,8 +2888,13 @@ extern "C" {
+     GGML_API const float * ggml_ts_get_codebook_lm9 (void);
+     GGML_API const float * ggml_ts_get_codebook_lm16(void);
+     GGML_API void          ggml_ts_reset_codebooks  (void);
+-    GGML_API void          ggml_ts_get_lm9_q8_lut   (int8_t lut_out[9], float * alpha_out);
+-    GGML_API void          ggml_ts_get_lm16_q8_lut  (int8_t lut_out[16], float * alpha_out);
++    GGML_API void          ggml_ts_get_lm9_q8_lut    (int8_t lut_out[9],  float * alpha_out);
++    GGML_API void          ggml_ts_get_lm16_q8_lut   (int8_t lut_out[16], float * alpha_out);
++    GGML_API void          ggml_ts_get_lm9_q8_lut_m61(int8_t lut_out[9],  float * alpha_out);
++    GGML_API void          ggml_ts_get_lm16_q8_lut_m64(int8_t lut_out[16], float * alpha_out);
++    // Runtime toggle for repacked CPU Int8-Grid mode (-1 = env TRITSPEED_FAST_INT8, 0 = exact FP32 LUT, 1 = fast Int8-Grid)
++    GGML_API void          ggml_ts_set_fast_int8     (int mode);
++    GGML_API int           ggml_ts_get_fast_int8     (void);
+ 
+     // ggml threadpool
+     // TODO: currently, only a few functions are in the base ggml API, while the rest are in the CPU backend
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 72a7519..50ab62c 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -4235,3 +4235,179 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
+     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+ #endif
+ }
++
++// =========================================================================
++// TritSpeed v2 x86 AVX2 / VNNI vec_dot & PTQ1_0/PTQ2_0 SIMD dequantize
++// =========================================================================
++
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#include "ts_lm9_avx2.h"
++#include "ts_lm16_avx2.h"
++#endif
++
++void ggml_vec_dot_ts_lm9_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    assert(nrc == 1);
++    assert(n % QK_TS_LM9 == 0);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++    ts_lm9_avx2_vec_dot_f32(n, s, (const block_ts_lm9 *) vx, (const float *) vy);
++#else
++    ggml_vec_dot_ts_lm9_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
++#endif
++}
++
++void ggml_vec_dot_ts_lm9_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    assert(nrc == 1);
++    assert(n % QK_TS_LM9 == 0);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++    ts_lm9_avx2_vec_dot_q8_K(n, s, (const block_ts_lm9 *) vx, (const block_q8_K *) vy);
++#else
++    ggml_vec_dot_ts_lm9_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
++#endif
++}
++
++void ggml_vec_dot_ts_lm16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    assert(nrc == 1);
++    assert(n % QK_TS_LM16 == 0);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++    ts_lm16_avx2_vec_dot_f32(n, s, (const block_ts_lm16 *) vx, (const float *) vy);
++#else
++    ggml_vec_dot_ts_lm16_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
++#endif
++}
++
++void ggml_vec_dot_ts_lm16_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    assert(nrc == 1);
++    assert(n % QK_TS_LM16 == 0);
++    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
++    ts_lm16_avx2_vec_dot_q8_K(n, s, (const block_ts_lm16 *) vx, (const block_q8_K *) vy);
++#else
++    ggml_vec_dot_ts_lm16_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
++#endif
++}
++
++void ggml_cpu_dequantize_row_ts_ptq1_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
++#if defined(__AVX2__) && defined(__F16C__)
++    assert(k % QK_TS_PTQ1_0 == 0);
++    const block_ts_ptq1_0 * GGML_RESTRICT x = (const block_ts_ptq1_0 *) vx;
++    const int64_t nb = k / QK_TS_PTQ1_0;
++    const __m256i three256  = _mm256_set1_epi16(3);
++    const __m256i ones256   = _mm256_set1_epi16(1);
++    const __m256i maskff256 = _mm256_set1_epi16(0x00FF);
++    const __m128i three128  = _mm_set1_epi16(3);
++    const __m128i ones128   = _mm_set1_epi16(1);
++    const __m128i maskff128 = _mm_set1_epi16(0x00FF);
++    const __m128i pow3_tail = _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27);
++
++    for (int64_t i = 0; i < nb; ++i) {
++        const __m256 vd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
++        float * yo = y + i * QK_TS_PTQ1_0;
++
++        // qs[0..15]: 16 bytes x 5 trits -> yo[0..79]
++        __m256i q16 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) x[i].qs));
++        for (int n = 0; n < 5; ++n) {
++            const __m256i p = _mm256_mullo_epi16(q16, three256);
++            const __m256i t = _mm256_sub_epi16(_mm256_srli_epi16(p, 8), ones256);
++            if (n < 4) q16 = _mm256_and_si256(p, maskff256);
++            const __m256 flo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(t)));
++            const __m256 fhi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(t, 1)));
++            _mm256_storeu_ps(yo + n * 16 + 0, _mm256_mul_ps(flo, vd));
++            _mm256_storeu_ps(yo + n * 16 + 8, _mm256_mul_ps(fhi, vd));
++        }
++
++        // qs[16..23]: 8 bytes x 5 trits -> yo[80..119]
++        __m128i q8 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (x[i].qs + 16)));
++        for (int n = 0; n < 5; ++n) {
++            const __m128i p = _mm_mullo_epi16(q8, three128);
++            const __m128i t = _mm_sub_epi16(_mm_srli_epi16(p, 8), ones128);
++            if (n < 4) q8 = _mm_and_si128(p, maskff128);
++            const __m256 f = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(t));
++            _mm256_storeu_ps(yo + 80 + n * 8, _mm256_mul_ps(f, vd));
++        }
++
++        // qs[24..25]: 2 bytes x 4 trits -> yo[120..127] in one vector op
++        const int16_t b0 = (int16_t) x[i].qs[24];
++        const int16_t b1 = (int16_t) x[i].qs[25];
++        __m128i qt = _mm_setr_epi16(b0, b1, b0, b1, b0, b1, b0, b1);
++        qt = _mm_and_si128(_mm_mullo_epi16(qt, pow3_tail), maskff128);
++        qt = _mm_sub_epi16(_mm_srli_epi16(_mm_mullo_epi16(qt, three128), 8), ones128);
++        _mm256_storeu_ps(yo + 120, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(qt)), vd));
++    }
++#else
++    ggml_cpu_dequantize_row_ts_ptq1_0_generic(vx, y, k);
++#endif
++}
++
++void ggml_cpu_dequantize_row_ts_ptq2_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
++#if defined(__AVX2__) && defined(__F16C__)
++    assert(k % QK_TS_PTQ2_0 == 0);
++    const block_ts_ptq2_0 * GGML_RESTRICT x = (const block_ts_ptq2_0 *) vx;
++    const int64_t nb = k / QK_TS_PTQ2_0;
++    const __m256i three256  = _mm256_set1_epi16(3);
++    const __m256i ones256   = _mm256_set1_epi16(1);
++    const __m256i maskff256 = _mm256_set1_epi16(0x00FF);
++    const __m128i three128  = _mm_set1_epi16(3);
++    const __m128i ones128   = _mm_set1_epi16(1);
++    const __m128i maskff128 = _mm_set1_epi16(0x00FF);
++    const __m128i pow3_tail = _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27);
++
++    for (int64_t i = 0; i < nb; ++i) {
++        const __m256 vd1 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].p1.d));
++        const __m256 vd2 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].p2.d));
++        float * yo = y + i * QK_TS_PTQ2_0;
++
++        // Single-pass fused plane 1 + plane 2 for qs[0..15] -> yo[0..79]
++        __m256i q1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) x[i].p1.qs));
++        __m256i q2 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) x[i].p2.qs));
++        for (int n = 0; n < 5; ++n) {
++            const __m256i p1 = _mm256_mullo_epi16(q1, three256);
++            const __m256i p2 = _mm256_mullo_epi16(q2, three256);
++            const __m256i t1 = _mm256_sub_epi16(_mm256_srli_epi16(p1, 8), ones256);
++            const __m256i t2 = _mm256_sub_epi16(_mm256_srli_epi16(p2, 8), ones256);
++            if (n < 4) {
++                q1 = _mm256_and_si256(p1, maskff256);
++                q2 = _mm256_and_si256(p2, maskff256);
++            }
++            const __m256 f1_lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(t1)));
++            const __m256 f2_lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(t2)));
++            const __m256 f1_hi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(t1, 1)));
++            const __m256 f2_hi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(t2, 1)));
++            _mm256_storeu_ps(yo + n * 16 + 0, _mm256_add_ps(_mm256_mul_ps(f1_lo, vd1), _mm256_mul_ps(f2_lo, vd2)));
++            _mm256_storeu_ps(yo + n * 16 + 8, _mm256_add_ps(_mm256_mul_ps(f1_hi, vd1), _mm256_mul_ps(f2_hi, vd2)));
++        }
++
++        // Single-pass fused plane 1 + plane 2 for qs[16..23] -> yo[80..119]
++        __m128i q8_1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (x[i].p1.qs + 16)));
++        __m128i q8_2 = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *) (x[i].p2.qs + 16)));
++        for (int n = 0; n < 5; ++n) {
++            const __m128i p1 = _mm_mullo_epi16(q8_1, three128);
++            const __m128i p2 = _mm_mullo_epi16(q8_2, three128);
++            const __m128i t1 = _mm_sub_epi16(_mm_srli_epi16(p1, 8), ones128);
++            const __m128i t2 = _mm_sub_epi16(_mm_srli_epi16(p2, 8), ones128);
++            if (n < 4) {
++                q8_1 = _mm_and_si128(p1, maskff128);
++                q8_2 = _mm_and_si128(p2, maskff128);
++            }
++            const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(t1));
++            const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(t2));
++            _mm256_storeu_ps(yo + 80 + n * 8, _mm256_add_ps(_mm256_mul_ps(f1, vd1), _mm256_mul_ps(f2, vd2)));
++        }
++
++        // Single-pass fused tail qs[24..25] -> yo[120..127]
++        const int16_t a0 = (int16_t) x[i].p1.qs[24], a1 = (int16_t) x[i].p1.qs[25];
++        const int16_t b0 = (int16_t) x[i].p2.qs[24], b1 = (int16_t) x[i].p2.qs[25];
++        __m128i qt1 = _mm_setr_epi16(a0, a1, a0, a1, a0, a1, a0, a1);
++        __m128i qt2 = _mm_setr_epi16(b0, b1, b0, b1, b0, b1, b0, b1);
++        qt1 = _mm_sub_epi16(_mm_srli_epi16(_mm_mullo_epi16(_mm_and_si128(_mm_mullo_epi16(qt1, pow3_tail), maskff128), three128), 8), ones128);
++        qt2 = _mm_sub_epi16(_mm_srli_epi16(_mm_mullo_epi16(_mm_and_si128(_mm_mullo_epi16(qt2, pow3_tail), maskff128), three128), 8), ones128);
++        const __m256 ft1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(qt1));
++        const __m256 ft2 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(qt2));
++        _mm256_storeu_ps(yo + 120, _mm256_add_ps(_mm256_mul_ps(ft1, vd1), _mm256_mul_ps(ft2, vd2)));
++    }
++#else
++    ggml_cpu_dequantize_row_ts_ptq2_0_generic(vx, y, k);
++#endif
++}
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index 641a172..4c03020 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -2455,6 +2455,146 @@ void ggml_q2_0_ptq1a_gemm(const uint8_t * packed, int64_t rows, int64_t k, const
+ #endif
+ }
+ 
++// TritSpeed v2: x86 AVX2 / VNNI 8-row repacked TS_LM9 & TS_LM16 kernels
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#include "ts_lm9_avx2.h"
++#include "ts_lm16_avx2.h"
++#endif
++
++void ggml_ts_lm9_avx2_repack_slice(const void * src, void * dst, int64_t rows, int64_t k) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_repack_slice((const block_ts_lm9 *) src, (uint8_t *) dst, rows, k);
++#else
++    UNUSED(src); UNUSED(dst); UNUSED(rows); UNUSED(k);
++    GGML_ABORT("ggml_ts_lm9_avx2_repack_slice requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_repack_slice(const void * src, void * dst, int64_t rows, int64_t k) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_repack_slice((const block_ts_lm16 *) src, (uint8_t *) dst, rows, k);
++#else
++    UNUSED(src); UNUSED(dst); UNUSED(rows); UNUSED(k);
++    GGML_ABORT("ggml_ts_lm16_avx2_repack_slice requires AVX2+FMA+F16C");
++#endif
++}
++
++size_t ggml_ts_avx2_q8k_row_bytes(int64_t k) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    return (size_t) (k / 256) * sizeof(ts_avx2_q8k_act_t);
++#else
++    return (size_t) (k / 256) * 264u;
++#endif
++}
++
++void ggml_ts_avx2_quantize_q8k_row(const float * x, int64_t k, void * out) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_avx2_quantize_q8k_row(x, k, (ts_avx2_q8k_act_t *) out);
++#else
++    UNUSED(x); UNUSED(k); UNUSED(out);
++    GGML_ABORT("ggml_ts_avx2_quantize_q8k_row requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_avx2_quantize_q8k_row_strided(const char * x_ptr, size_t nb0, int64_t k, void * out) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_avx2_quantize_q8k_row_strided(x_ptr, nb0, k, (ts_avx2_q8k_act_t *) out);
++#else
++    UNUSED(x_ptr); UNUSED(nb0); UNUSED(k); UNUSED(out);
++    GGML_ABORT("ggml_ts_avx2_quantize_q8k_row_strided requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm9_avx2_panels_q8k(const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_panels_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t *) acts, dst, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(dst); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm9_avx2_panels_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm9_avx2_panels_m_q8k(const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_panels_m_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t *) acts, act_stride, m, p0, p1, dst, ld);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(act_stride); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
++    GGML_ABORT("ggml_ts_lm9_avx2_panels_m_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm9_avx2_panels_ptrs_q8k(const void * packed, int64_t k, const void * const * act_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_panels_ptrs_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t * const *) act_ptrs, dst_ptrs, nt, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(act_ptrs); UNUSED(dst_ptrs); UNUSED(nt); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm9_avx2_panels_ptrs_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm9_avx2_panels_f32(const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_panels_f32((const uint8_t *) packed, k, x, dst, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(x); UNUSED(dst); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm9_avx2_panels_f32 requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm9_avx2_panels_ptrs_f32(const void * packed, int64_t k, const float * const * x_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm9_avx2_panels_ptrs_f32((const uint8_t *) packed, k, x_ptrs, dst_ptrs, nt, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(x_ptrs); UNUSED(dst_ptrs); UNUSED(nt); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm9_avx2_panels_ptrs_f32 requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_panels_q8k(const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_panels_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t *) acts, dst, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(dst); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm16_avx2_panels_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_panels_m_q8k(const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_panels_m_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t *) acts, act_stride, m, p0, p1, dst, ld);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(act_stride); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
++    GGML_ABORT("ggml_ts_lm16_avx2_panels_m_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_panels_ptrs_q8k(const void * packed, int64_t k, const void * const * act_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_panels_ptrs_q8k((const uint8_t *) packed, k, (const ts_avx2_q8k_act_t * const *) act_ptrs, dst_ptrs, nt, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(act_ptrs); UNUSED(dst_ptrs); UNUSED(nt); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm16_avx2_panels_ptrs_q8k requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_panels_f32(const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_panels_f32((const uint8_t *) packed, k, x, dst, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(x); UNUSED(dst); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm16_avx2_panels_f32 requires AVX2+FMA+F16C");
++#endif
++}
++
++void ggml_ts_lm16_avx2_panels_ptrs_f32(const void * packed, int64_t k, const float * const * x_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++    ts_lm16_avx2_panels_ptrs_f32((const uint8_t *) packed, k, x_ptrs, dst_ptrs, nt, p0, p1);
++#else
++    UNUSED(packed); UNUSED(k); UNUSED(x_ptrs); UNUSED(dst_ptrs); UNUSED(nt); UNUSED(p0); UNUSED(p1);
++    GGML_ABORT("ggml_ts_lm16_avx2_panels_ptrs_f32 requires AVX2+FMA+F16C");
++#endif
++}
++
+ void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+ #if defined(__AVX2__) || defined(__AVX512F__)
+     {
+diff --git a/ggml/src/ggml-cpu/arch/x86/ts_lm16_avx2.h b/ggml/src/ggml-cpu/arch/x86/ts_lm16_avx2.h
+new file mode 100644
+index 0000000..632db6a
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/x86/ts_lm16_avx2.h
+@@ -0,0 +1,541 @@
++// ts_lm16_avx2.h: AVX2 / AVX-VNNI / AVX512-VNNI 8-row repacked & vec_dot kernels for GGML_TYPE_TS_LM16.
++//
++// Invariants:
++//   - Raw UNSCALED on-disk fp16 `d` is preserved verbatim; Int8-grid `alpha` is applied ONCE in FP32 epilogue.
++//   - 8-row x 256-col repacked block is EXACTLY 1040 bytes (8 * sizeof(block_ts_lm16)): ZERO memory overhead!
++//   - Non-VNNI AVX2 uses saturation-free M=64 shifted-u8 LUT:
++//       u in [0, 128], y in [-128, 127] => max + = 2*128*127 = 32,512 <= 32,767; min - = 2*128*(-128) = -32,768.
++//   - VNNI uses M=127 shifted-u8 LUT (u in [0, 254]) with 32-bit vpdpbusd accumulation.
++//   - Supports BOTH exact FP32-LUT AVX2 (default TRITSPEED_FAST_INT8=0) and Int8-Grid (TRITSPEED_FAST_INT8=1)
++//     on the exact same repacked 8-row panel layout!
++#pragma once
++
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++
++#include "ts_lm9_avx2.h"
++
++#define TS_LM16_ROWS              8
++#define TS_LM16_GROUPS_PER_BLK    32   // 32 * 8 = 256 weights (each group = 32 bytes = 8 rows x 8 nibbles)
++#define TS_LM16_PANEL_BLK_BYTES   1040 // 32*32 (qs) + 8*2 (d) == 8 * 130
++#define TS_LM16_NP                2
++#define TS_LM16_NT                4
++#define TS_LM16_PF_BYTES          2080
++
++#if TS_LM9_VNNI
++#define TS_LM16_VNNI 1
++#define TS_LM16_GRID_M 127
++#define TS_LM16_DOT_I32(acc, u, y, ones16) (acc) = TS_LM9_DPBUSD((acc), (u), (y))
++#else
++#define TS_LM16_VNNI 0
++#define TS_LM16_GRID_M 64
++#define TS_LM16_DOT_I32(acc, u, y, ones16) \
++    (acc) = _mm256_add_epi32((acc), _mm256_madd_epi16(_mm256_maddubs_epi16((u), (y)), (ones16)))
++#endif
++
++static inline void ts_lm16_unpack_block_indices(const block_ts_lm16 * b, uint8_t idx[256]) {
++    for (int g = 0; g < 8; ++g) {
++        for (int j = 0; j < 16; ++j) {
++            const uint8_t v = b->qs[16 * g + j];
++            idx[32 * g + j]      = (uint8_t)(v & 0x0Fu);
++            idx[32 * g + 16 + j] = (uint8_t)(v >> 4);
++        }
++    }
++}
++
++// Repack one 2D slice [rows, k] of block_ts_lm16 into (rows / 8) 8-row panels.
++// Exact size: (rows / 8) * (k / 256) * 1040 == rows * (k / 256) * 130 bytes!
++static inline void ts_lm16_avx2_repack_slice(const block_ts_lm16 * src, uint8_t * dst, int64_t rows, int64_t k) {
++    const int64_t nb      = k / QK_TS_LM16;
++    const int64_t npanel  = rows / TS_LM16_ROWS;
++    const int64_t pstride = nb * TS_LM16_PANEL_BLK_BYTES;
++    uint8_t idx[TS_LM16_ROWS][256];
++
++    for (int64_t p = 0; p < npanel; ++p) {
++        uint8_t * panel_dst = dst + p * pstride;
++        for (int64_t bi = 0; bi < nb; ++bi) {
++            uint8_t   * blk_dst = panel_dst + bi * TS_LM16_PANEL_BLK_BYTES;
++            ggml_half * d_dst   = (ggml_half *) (blk_dst + 1024);
++
++            for (int r = 0; r < TS_LM16_ROWS; ++r) {
++                const block_ts_lm16 * b = &src[(p * TS_LM16_ROWS + r) * nb + bi];
++                ts_lm16_unpack_block_indices(b, idx[r]);
++                d_dst[r] = b->d; // RAW UNSCALED fp16 d preserved verbatim!
++            }
++
++            // 32 groups x 32 bytes: low nibble = k0+0..3, high nibble = k0+4..7 across rows 0..7
++            for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++                uint8_t * dst_g = blk_dst + g * 32;
++                const int k0 = g * 8;
++                for (int r = 0; r < TS_LM16_ROWS; ++r) {
++                    for (int j = 0; j < 4; ++j) {
++                        dst_g[r * 4 + j] = (uint8_t)((idx[r][k0 + j] & 0x0Fu) | ((idx[r][k0 + 4 + j] & 0x0Fu) << 4));
++                    }
++                }
++            }
++        }
++    }
++}
++
++static inline __m256i ts_lm16_load_ulut_avx2(float * alpha_out) {
++    int8_t lut_s8[16];
++#if TS_LM16_VNNI
++    ggml_ts_get_lm16_q8_lut(lut_s8, alpha_out);
++#else
++    ggml_ts_get_lm16_q8_lut_m64(lut_s8, alpha_out);
++#endif
++    TS_LM9_ALIGN32 uint8_t tab[32];
++    for (int i = 0; i < 16; ++i) {
++        const uint8_t v = (uint8_t) ((int) lut_s8[i] + TS_LM16_GRID_M);
++        tab[i]      = v;
++        tab[i + 16] = v;
++    }
++    return _mm256_load_si256((const __m256i *) tab);
++}
++
++// M = 1 Int8-Grid: NP interleaved 8-row panels
++TS_LM9_FORCEINLINE void ts_lm16_avx2_panel_np_q8k(
++        const uint8_t * panel, int64_t nb, int64_t pstride,
++        const ts_avx2_q8k_act_t * acts, const int NP, float * dst, int64_t row0) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm16_load_ulut_avx2(&alpha);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++    const __m256  valpha = _mm256_set1_ps(alpha);
++#if !TS_LM16_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++
++    __m256 accf[TS_LM16_NP];
++    for (int p = 0; p < NP; ++p) accf[p] = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const int8_t * qy = acts[bi].qs;
++        const __m256  dy_alpha = _mm256_mul_ps(_mm256_set1_ps(acts[bi].d), valpha);
++        const __m256i bias     = _mm256_set1_epi32(TS_LM16_GRID_M * acts[bi].sum_y);
++
++        __m256i acc[TS_LM16_NP];
++        const uint8_t * blk[TS_LM16_NP];
++        for (int p = 0; p < NP; ++p) {
++            acc[p] = _mm256_setzero_si256();
++            blk[p] = panel + p * pstride + bi * TS_LM16_PANEL_BLK_BYTES;
++            if (bi + 2 < nb) {
++                _mm_prefetch((const char *) (blk[p] + TS_LM16_PF_BYTES), _MM_HINT_T0);
++            }
++        }
++
++        for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++            const __m256i y0 = _mm256_set1_epi32(ts_load_i32_u(qy + g * 8 + 0));
++            const __m256i y1 = _mm256_set1_epi32(ts_load_i32_u(qy + g * 8 + 4));
++            for (int p = 0; p < NP; ++p) {
++                const __m256i v  = _mm256_loadu_si256((const __m256i *) (blk[p] + g * 32));
++                const __m256i d0 = _mm256_and_si256(v, mask0f);
++                const __m256i d1 = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
++                TS_LM16_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d0), y0, ones16);
++                TS_LM16_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d1), y1, ones16);
++            }
++        }
++
++        for (int p = 0; p < NP; ++p) {
++            const __m256i corr = _mm256_sub_epi32(acc[p], bias);
++            const __m256  dxv  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk[p] + 1024)));
++            accf[p] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(corr), _mm256_mul_ps(dxv, dy_alpha), accf[p]);
++        }
++    }
++
++    for (int p = 0; p < NP; ++p) {
++        _mm256_storeu_ps(dst + row0 + p * TS_LM16_ROWS, accf[p]);
++    }
++}
++
++static inline void ts_lm16_avx2_panels_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * acts, float * dst, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM16;
++    const int64_t pstride = nb * TS_LM16_PANEL_BLK_BYTES;
++    int64_t p = p0;
++    for (; p + TS_LM16_NP <= p1; p += TS_LM16_NP) {
++        ts_lm16_avx2_panel_np_q8k(packed + p * pstride, nb, pstride, acts, TS_LM16_NP, dst, p * TS_LM16_ROWS);
++    }
++    for (; p < p1; ++p) {
++        ts_lm16_avx2_panel_np_q8k(packed + p * pstride, nb, pstride, acts, 1, dst, p * TS_LM16_ROWS);
++    }
++}
++
++// M >= 2 Int8-Grid: 1 panel x NT <= 4 arbitrary activation/dst pointers
++TS_LM9_FORCEINLINE void ts_lm16_avx2_panel_ptrs_nt_q8k(
++        const uint8_t * panel, int64_t nb, const ts_avx2_q8k_act_t * const * act_ptrs,
++        float * const * dst_ptrs, const int NT, int64_t row0) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm16_load_ulut_avx2(&alpha);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++    const __m256  valpha = _mm256_set1_ps(alpha);
++#if !TS_LM16_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++
++    __m256 accf[TS_LM16_NT];
++    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk = panel + bi * TS_LM16_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM16_PF_BYTES), _MM_HINT_T0);
++
++        __m256i acc[TS_LM16_NT];
++        const int8_t * qy[TS_LM16_NT];
++        for (int t = 0; t < NT; ++t) {
++            acc[t] = _mm256_setzero_si256();
++            qy[t]  = act_ptrs[t][bi].qs;
++        }
++
++        for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++            const __m256i v  = _mm256_loadu_si256((const __m256i *) (blk + g * 32));
++            const __m256i u0 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(v, mask0f));
++            const __m256i u1 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
++            for (int t = 0; t < NT; ++t) {
++                TS_LM16_DOT_I32(acc[t], u0, _mm256_set1_epi32(ts_load_i32_u(qy[t] + g * 8 + 0)), ones16);
++                TS_LM16_DOT_I32(acc[t], u1, _mm256_set1_epi32(ts_load_i32_u(qy[t] + g * 8 + 4)), ones16);
++            }
++        }
++
++        const __m256 dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk + 1024)));
++        for (int t = 0; t < NT; ++t) {
++            const ts_avx2_q8k_act_t * ab = &act_ptrs[t][bi];
++            const __m256i corr = _mm256_sub_epi32(acc[t], _mm256_set1_epi32(TS_LM16_GRID_M * ab->sum_y));
++            const __m256  sc   = _mm256_mul_ps(dxv, _mm256_mul_ps(_mm256_set1_ps(ab->d), valpha));
++            accf[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(corr), sc, accf[t]);
++        }
++    }
++
++    for (int t = 0; t < NT; ++t) {
++        _mm256_storeu_ps(dst_ptrs[t] + row0, accf[t]);
++    }
++}
++
++static inline void ts_lm16_avx2_panels_ptrs_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * const * act_ptrs,
++        float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM16;
++    const int64_t pstride = nb * TS_LM16_PANEL_BLK_BYTES;
++    if (nt == 1) {
++        ts_lm16_avx2_panels_q8k(packed, k, act_ptrs[0], dst_ptrs[0], p0, p1);
++        return;
++    }
++    for (int64_t p = p0; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        if      (nt == 4) ts_lm16_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 4, p * TS_LM16_ROWS);
++        else if (nt == 3) ts_lm16_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 3, p * TS_LM16_ROWS);
++        else              ts_lm16_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 2, p * TS_LM16_ROWS);
++    }
++}
++
++static inline void ts_lm16_avx2_panels_m_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * acts, int64_t act_stride,
++        int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++    for (int64_t t = 0; t < m; ) {
++        const int nt = (int) ((m - t) < TS_LM16_NT ? (m - t) : TS_LM16_NT);
++        const ts_avx2_q8k_act_t * ap[TS_LM16_NT];
++        float * dp[TS_LM16_NT];
++        for (int j = 0; j < nt; ++j) {
++            ap[j] = acts + (t + j) * act_stride;
++            dp[j] = dst  + (t + j) * ld;
++        }
++        ts_lm16_avx2_panels_ptrs_q8k(packed, k, ap, dp, nt, p0, p1);
++        t += nt;
++    }
++}
++
++// =========================================================================
++// Exact FP32-LUT AVX2 Kernel on Repacked 8-Row Panels (TRITSPEED_FAST_INT8=0)
++// Pure in-register 2x vpermps + port-5-free bit-3 mask select + 4x accumulators!
++// =========================================================================
++
++TS_LM9_FORCEINLINE __m256 ts_lm16_lut_f32_8(__m256i idx, __m256 cblo, __m256 cbhi, __m256i v7) {
++    const __m256 w0 = _mm256_permutevar8x32_ps(cblo, idx);
++    const __m256 w1 = _mm256_permutevar8x32_ps(cbhi, idx);
++    const __m256 mh = _mm256_castsi256_ps(_mm256_cmpgt_epi32(idx, v7));
++    return _mm256_or_ps(_mm256_and_ps(mh, w1), _mm256_andnot_ps(mh, w0));
++}
++
++#define TS_LM16_F32_STEP4_4ACC(b0, b1, b2, b3, dig32, yptr, cblo, cbhi, v7, mff) do {                             \
++    const __m256i i0_ = _mm256_and_si256((dig32), (mff));                                                         \
++    const __m256i i1_ = _mm256_and_si256(_mm256_srli_epi32((dig32),  8), (mff));                                  \
++    const __m256i i2_ = _mm256_and_si256(_mm256_srli_epi32((dig32), 16), (mff));                                  \
++    const __m256i i3_ = _mm256_srli_epi32((dig32), 24);                                                           \
++    (b0) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i0_, (cblo), (cbhi), (v7)), _mm256_broadcast_ss((yptr) + 0), (b0));  \
++    (b1) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i1_, (cblo), (cbhi), (v7)), _mm256_broadcast_ss((yptr) + 1), (b1));  \
++    (b2) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i2_, (cblo), (cbhi), (v7)), _mm256_broadcast_ss((yptr) + 2), (b2));  \
++    (b3) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i3_, (cblo), (cbhi), (v7)), _mm256_broadcast_ss((yptr) + 3), (b3));  \
++} while (0)
++
++#define TS_LM16_F32_STEP4_2ACC_Y(ba, bb, dig32, y0, y1, y2, y3, cblo, cbhi, v7, mff) do {                         \
++    const __m256i i0_ = _mm256_and_si256((dig32), (mff));                                                         \
++    const __m256i i1_ = _mm256_and_si256(_mm256_srli_epi32((dig32),  8), (mff));                                  \
++    const __m256i i2_ = _mm256_and_si256(_mm256_srli_epi32((dig32), 16), (mff));                                  \
++    const __m256i i3_ = _mm256_srli_epi32((dig32), 24);                                                           \
++    (ba) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i0_, (cblo), (cbhi), (v7)), (y0), (ba));                             \
++    (bb) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i1_, (cblo), (cbhi), (v7)), (y1), (bb));                             \
++    (ba) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i2_, (cblo), (cbhi), (v7)), (y2), (ba));                             \
++    (bb) = _mm256_fmadd_ps(ts_lm16_lut_f32_8(i3_, (cblo), (cbhi), (v7)), (y3), (bb));                             \
++} while (0)
++
++TS_LM9_FORCEINLINE void ts_lm16_avx2_panel_np2_f32(
++        const uint8_t * panel, int64_t nb, int64_t pstride, const float * x, float * dst, int64_t row0) {
++    const float * cb     = ggml_ts_get_codebook_lm16();
++    const __m256  cblo   = _mm256_loadu_ps(cb + 0);
++    const __m256  cbhi   = _mm256_loadu_ps(cb + 8);
++    const __m256i v7     = _mm256_set1_epi32(7);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    __m256 accf0 = _mm256_setzero_ps();
++    __m256 accf1 = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk0 = panel           + bi * TS_LM16_PANEL_BLK_BYTES;
++        const uint8_t * blk1 = panel + pstride + bi * TS_LM16_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) {
++            _mm_prefetch((const char *) (blk0 + TS_LM16_PF_BYTES), _MM_HINT_T0);
++            _mm_prefetch((const char *) (blk1 + TS_LM16_PF_BYTES), _MM_HINT_T0);
++        }
++        const float * yb = x + bi * QK_TS_LM16;
++        __m256 b0a = _mm256_setzero_ps(), b0b = _mm256_setzero_ps();
++        __m256 b1a = _mm256_setzero_ps(), b1b = _mm256_setzero_ps();
++
++        for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++            const float * yg = yb + g * 8;
++            const __m256 y0 = _mm256_broadcast_ss(yg + 0), y1 = _mm256_broadcast_ss(yg + 1);
++            const __m256 y2 = _mm256_broadcast_ss(yg + 2), y3 = _mm256_broadcast_ss(yg + 3);
++            const __m256 y4 = _mm256_broadcast_ss(yg + 4), y5 = _mm256_broadcast_ss(yg + 5);
++            const __m256 y6 = _mm256_broadcast_ss(yg + 6), y7 = _mm256_broadcast_ss(yg + 7);
++
++            const __m256i v0 = _mm256_loadu_si256((const __m256i *) (blk0 + g * 32));
++            const __m256i v1 = _mm256_loadu_si256((const __m256i *) (blk1 + g * 32));
++
++            TS_LM16_F32_STEP4_2ACC_Y(b0a, b0b, _mm256_and_si256(v0, mask0f), y0, y1, y2, y3, cblo, cbhi, v7, mff);
++            TS_LM16_F32_STEP4_2ACC_Y(b1a, b1b, _mm256_and_si256(v1, mask0f), y0, y1, y2, y3, cblo, cbhi, v7, mff);
++            TS_LM16_F32_STEP4_2ACC_Y(b0a, b0b, _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask0f), y4, y5, y6, y7, cblo, cbhi, v7, mff);
++            TS_LM16_F32_STEP4_2ACC_Y(b1a, b1b, _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask0f), y4, y5, y6, y7, cblo, cbhi, v7, mff);
++        }
++
++        const __m256 dx0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk0 + 1024)));
++        const __m256 dx1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk1 + 1024)));
++        accf0 = _mm256_fmadd_ps(_mm256_add_ps(b0a, b0b), dx0, accf0);
++        accf1 = _mm256_fmadd_ps(_mm256_add_ps(b1a, b1b), dx1, accf1);
++    }
++
++    _mm256_storeu_ps(dst + row0 + 0,            accf0);
++    _mm256_storeu_ps(dst + row0 + TS_LM16_ROWS, accf1);
++}
++
++static inline void ts_lm16_avx2_panels_f32(
++        const uint8_t * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
++    const float * cb     = ggml_ts_get_codebook_lm16();
++    const __m256  cblo   = _mm256_loadu_ps(cb + 0);
++    const __m256  cbhi   = _mm256_loadu_ps(cb + 8);
++    const __m256i v7     = _mm256_set1_epi32(7);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    const int64_t nb      = k / QK_TS_LM16;
++    const int64_t pstride = nb * TS_LM16_PANEL_BLK_BYTES;
++    int64_t p = p0;
++
++    for (; p + 2 <= p1; p += 2) {
++        ts_lm16_avx2_panel_np2_f32(packed + p * pstride, nb, pstride, x, dst, p * TS_LM16_ROWS);
++    }
++    for (; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        __m256 accf = _mm256_setzero_ps();
++
++        for (int64_t bi = 0; bi < nb; ++bi) {
++            const uint8_t * blk = panel + bi * TS_LM16_PANEL_BLK_BYTES;
++            if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM16_PF_BYTES), _MM_HINT_T0);
++            const float   * yb  = x + bi * QK_TS_LM16;
++            __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
++            __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
++
++            for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++                const __m256i v  = _mm256_loadu_si256((const __m256i *) (blk + g * 32));
++                const __m256i d0 = _mm256_and_si256(v, mask0f);
++                const __m256i d1 = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
++                TS_LM16_F32_STEP4_4ACC(b0, b1, b2, b3, d0, yb + g * 8 + 0, cblo, cbhi, v7, mff);
++                TS_LM16_F32_STEP4_4ACC(b0, b1, b2, b3, d1, yb + g * 8 + 4, cblo, cbhi, v7, mff);
++            }
++
++            const __m256 bacc = _mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3));
++            const __m256 dxv  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk + 1024)));
++            accf = _mm256_fmadd_ps(bacc, dxv, accf);
++        }
++
++        _mm256_storeu_ps(dst + p * TS_LM16_ROWS, accf);
++    }
++}
++
++// M >= 2 Exact FP32-LUT: 1 panel x NT <= 4 arbitrary pointers (unpacks & looks up FP32 weights ONCE!)
++TS_LM9_FORCEINLINE void ts_lm16_avx2_panel_ptrs_nt_f32(
++        const uint8_t * panel, int64_t nb, const float * const * x_ptrs,
++        float * const * dst_ptrs, const int NT, int64_t row0) {
++    const float * cb     = ggml_ts_get_codebook_lm16();
++    const __m256  cblo   = _mm256_loadu_ps(cb + 0);
++    const __m256  cbhi   = _mm256_loadu_ps(cb + 8);
++    const __m256i v7     = _mm256_set1_epi32(7);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    __m256 accf[TS_LM16_NT];
++    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk = panel + bi * TS_LM16_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM16_PF_BYTES), _MM_HINT_T0);
++
++        __m256 bacc[TS_LM16_NT];
++        const float * yb[TS_LM16_NT];
++        for (int t = 0; t < NT; ++t) {
++            bacc[t] = _mm256_setzero_ps();
++            yb[t]   = x_ptrs[t] + bi * QK_TS_LM16;
++        }
++
++        for (int g = 0; g < TS_LM16_GROUPS_PER_BLK; ++g) {
++            const __m256i v  = _mm256_loadu_si256((const __m256i *) (blk + g * 32));
++            const __m256i d0 = _mm256_and_si256(v, mask0f);
++            const __m256i d1 = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
++            const __m256 fw0 = ts_lm16_lut_f32_8(_mm256_and_si256(d0, mff), cblo, cbhi, v7);
++            const __m256 fw1 = ts_lm16_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d0,  8), mff), cblo, cbhi, v7);
++            const __m256 fw2 = ts_lm16_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d0, 16), mff), cblo, cbhi, v7);
++            const __m256 fw3 = ts_lm16_lut_f32_8(_mm256_srli_epi32(d0, 24), cblo, cbhi, v7);
++            const __m256 fw4 = ts_lm16_lut_f32_8(_mm256_and_si256(d1, mff), cblo, cbhi, v7);
++            const __m256 fw5 = ts_lm16_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d1,  8), mff), cblo, cbhi, v7);
++            const __m256 fw6 = ts_lm16_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d1, 16), mff), cblo, cbhi, v7);
++            const __m256 fw7 = ts_lm16_lut_f32_8(_mm256_srli_epi32(d1, 24), cblo, cbhi, v7);
++            const int k0 = g * 8;
++            for (int t = 0; t < NT; ++t) {
++                const float * yt = yb[t] + k0;
++                __m256 bt = _mm256_fmadd_ps(fw0, _mm256_broadcast_ss(yt + 0), bacc[t]);
++                bt = _mm256_fmadd_ps(fw1, _mm256_broadcast_ss(yt + 1), bt);
++                bt = _mm256_fmadd_ps(fw2, _mm256_broadcast_ss(yt + 2), bt);
++                bt = _mm256_fmadd_ps(fw3, _mm256_broadcast_ss(yt + 3), bt);
++                bt = _mm256_fmadd_ps(fw4, _mm256_broadcast_ss(yt + 4), bt);
++                bt = _mm256_fmadd_ps(fw5, _mm256_broadcast_ss(yt + 5), bt);
++                bt = _mm256_fmadd_ps(fw6, _mm256_broadcast_ss(yt + 6), bt);
++                bacc[t] = _mm256_fmadd_ps(fw7, _mm256_broadcast_ss(yt + 7), bt);
++            }
++        }
++
++        const __m256 dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (blk + 1024)));
++        for (int t = 0; t < NT; ++t) {
++            accf[t] = _mm256_fmadd_ps(bacc[t], dxv, accf[t]);
++        }
++    }
++
++    for (int t = 0; t < NT; ++t) {
++        _mm256_storeu_ps(dst_ptrs[t] + row0, accf[t]);
++    }
++}
++
++static inline void ts_lm16_avx2_panels_ptrs_f32(
++        const uint8_t * packed, int64_t k, const float * const * x_ptrs,
++        float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM16;
++    const int64_t pstride = nb * TS_LM16_PANEL_BLK_BYTES;
++    if (nt == 1) {
++        ts_lm16_avx2_panels_f32(packed, k, x_ptrs[0], dst_ptrs[0], p0, p1);
++        return;
++    }
++    for (int64_t p = p0; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        if      (nt == 4) ts_lm16_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 4, p * TS_LM16_ROWS);
++        else if (nt == 3) ts_lm16_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 3, p * TS_LM16_ROWS);
++        else              ts_lm16_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 2, p * TS_LM16_ROWS);
++    }
++}
++
++// =========================================================================
++// Un-repacked AVX2 vec_dot Kernels (Exact F32 + Saturation-Free Q8_K)
++// =========================================================================
++
++static inline void ts_lm16_avx2_vec_dot_f32(int n, float * GGML_RESTRICT s, const block_ts_lm16 * GGML_RESTRICT x, const float * GGML_RESTRICT y) {
++    const float * cb     = ggml_ts_get_codebook_lm16();
++    const __m256  cblo   = _mm256_loadu_ps(cb + 0);
++    const __m256  cbhi   = _mm256_loadu_ps(cb + 8);
++    const __m256i v7     = _mm256_set1_epi32(7);
++    const __m128i mask0f = _mm_set1_epi8(0x0F);
++
++    const int nb = n / QK_TS_LM16;
++    __m256 sumf = _mm256_setzero_ps();
++
++    for (int i = 0; i < nb; ++i) {
++        const float * yb = y + i * QK_TS_LM16;
++        __m256 bsum0 = _mm256_setzero_ps();
++        __m256 bsum1 = _mm256_setzero_ps();
++        __m256 bsum2 = _mm256_setzero_ps();
++        __m256 bsum3 = _mm256_setzero_ps();
++
++        for (int g = 0; g < 8; ++g) {
++            const __m128i qb = _mm_loadu_si128((const __m128i *) (x[i].qs + 16 * g));
++            const __m128i lo = _mm_and_si128(qb, mask0f);
++            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
++            const float * yg = yb + 32 * g;
++
++            bsum0 = _mm256_fmadd_ps(ts_lm16_lut_f32_8(_mm256_cvtepu8_epi32(lo),                  cblo, cbhi, v7), _mm256_loadu_ps(yg +  0), bsum0);
++            bsum1 = _mm256_fmadd_ps(ts_lm16_lut_f32_8(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)), cblo, cbhi, v7), _mm256_loadu_ps(yg +  8), bsum1);
++            bsum2 = _mm256_fmadd_ps(ts_lm16_lut_f32_8(_mm256_cvtepu8_epi32(hi),                  cblo, cbhi, v7), _mm256_loadu_ps(yg + 16), bsum2);
++            bsum3 = _mm256_fmadd_ps(ts_lm16_lut_f32_8(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)), cblo, cbhi, v7), _mm256_loadu_ps(yg + 24), bsum3);
++        }
++
++        const __m256 bsum = _mm256_add_ps(_mm256_add_ps(bsum0, bsum1), _mm256_add_ps(bsum2, bsum3));
++        const __m256 vd   = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
++        sumf = _mm256_fmadd_ps(bsum, vd, sumf);
++    }
++
++    *s = ts_hsum_f32_avx2(sumf);
++}
++
++static inline void ts_lm16_avx2_vec_dot_q8_K(int n, float * GGML_RESTRICT s, const block_ts_lm16 * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm16_load_ulut_avx2(&alpha);
++    const __m128i mask0f = _mm_set1_epi8(0x0F);
++#if !TS_LM16_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++    const int nb = n / QK_TS_LM16;
++    float sumf = 0.0f;
++
++    for (int i = 0; i < nb; ++i) {
++        const int8_t * qy = y[i].qs;
++        __m256i acc = _mm256_setzero_si256();
++
++        for (int g = 0; g < 8; ++g) {
++            const __m128i qb = _mm_loadu_si128((const __m128i *) (x[i].qs + 16 * g));
++            const __m128i lo = _mm_and_si128(qb, mask0f);
++            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
++            const __m256i d  = _mm256_set_m128i(hi, lo);
++            const __m256i u  = _mm256_shuffle_epi8(ulut, d);
++            const __m256i yv = _mm256_loadu_si256((const __m256i *) (qy + 32 * g));
++            TS_LM16_DOT_I32(acc, u, yv, ones16);
++        }
++
++        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
++        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
++        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
++        int32_t isum = _mm_cvtsi128_si32(s4);
++
++        const __m256i bsum16 = _mm256_loadu_si256((const __m256i *) y[i].bsums);
++        const __m256i bsum32 = _mm256_madd_epi16(bsum16, _mm256_set1_epi16(1));
++        __m128i bs4 = _mm_add_epi32(_mm256_castsi256_si128(bsum32), _mm256_extracti128_si256(bsum32, 1));
++        bs4 = _mm_add_epi32(bs4, _mm_shuffle_epi32(bs4, 0x4E));
++        bs4 = _mm_add_epi32(bs4, _mm_shuffle_epi32(bs4, 0xB1));
++        const int32_t sum_y = _mm_cvtsi128_si32(bs4);
++
++        isum -= TS_LM16_GRID_M * sum_y;
++        sumf += (float) isum * (GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d * alpha);
++    }
++
++    *s = sumf;
++}
++
++#endif // defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+diff --git a/ggml/src/ggml-cpu/arch/x86/ts_lm9_avx2.h b/ggml/src/ggml-cpu/arch/x86/ts_lm9_avx2.h
+new file mode 100644
+index 0000000..1ba6a5d
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/x86/ts_lm9_avx2.h
+@@ -0,0 +1,944 @@
++// ts_lm9_avx2.h: AVX2 / AVX-VNNI / AVX512-VNNI 8-row repacked & vec_dot kernels for GGML_TYPE_TS_LM9.
++//
++// Invariants:
++//   - Raw UNSCALED on-disk fp16 `d` is preserved verbatim; Int8-grid `alpha` is applied ONCE in FP32 epilogue.
++//   - 8-row x 256-col repacked block is EXACTLY 848 bytes (8 * sizeof(block_ts_lm9)): ZERO memory overhead!
++//   - Non-VNNI AVX2 uses saturation-free M=61 shifted-u8 LUT: max |u0*y0 + u1*y1| = 2*122*128 = 31,232 <= 32,767.
++//   - VNNI uses M=81 shifted-u8 LUT with 32-bit vpdpbusd accumulation.
++//   - Supports BOTH exact FP32-LUT AVX2 (default TRITSPEED_FAST_INT8=0) and Int8-Grid (TRITSPEED_FAST_INT8=1)
++//     on the exact same repacked 8-row panel layout!
++#pragma once
++
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++
++#include <immintrin.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <math.h>
++
++#define TS_LM9_ROWS               8
++#define TS_LM9_CHUNKS_PER_BLK     12   // 12 * 20 = 240 weights
++#define TS_LM9_PANEL_BLK_BYTES    848  // 12*64 (qs) + 2*32 (qh) + 8*2 (d) == 8 * 106
++#define TS_LM9_NP                 2    // 2 interleaved 8-row panels (16 rows) for M = 1
++#define TS_LM9_NT                 4    // 4 tokens in registers for M >= 2
++#define TS_LM9_PF_BYTES           1696 // 2 superblocks prefetch distance
++
++#if defined(__AVXVNNI__)
++#define TS_LM9_VNNI 1
++#define TS_LM9_GRID_M 81
++#define TS_LM9_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
++#elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
++#define TS_LM9_VNNI 1
++#define TS_LM9_GRID_M 81
++#define TS_LM9_DPBUSD(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
++#else
++#define TS_LM9_VNNI 0
++#define TS_LM9_GRID_M 61
++#endif
++
++#if defined(__GNUC__) || defined(__clang__)
++#define TS_LM9_FORCEINLINE static inline __attribute__((always_inline))
++#define TS_LM9_ALIGN32     __attribute__((aligned(32)))
++#elif defined(_MSC_VER)
++#define TS_LM9_FORCEINLINE static __forceinline
++#define TS_LM9_ALIGN32     __declspec(align(32))
++#else
++#define TS_LM9_FORCEINLINE static inline
++#define TS_LM9_ALIGN32
++#endif
++
++// Strict-aliasing-safe 32-bit unaligned load (compiles to a single mov/vpbroadcastd)
++TS_LM9_FORCEINLINE int32_t ts_load_i32_u(const void * p) {
++    int32_t v;
++    memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++// Compact Q8_K activation block for repacked GEMV/GEMM (264 bytes per 256 floats)
++typedef struct {
++    int8_t  qs[256];
++    float   d;
++    int32_t sum_y;
++} ts_avx2_q8k_act_t;
++
++// Word index in (w0[0..15], w1[0..15]) that lands at output byte i after _mm256_packus_epi16(h0, h1)
++static inline int ts_lm9_wi(int i) {
++    return i < 8 ? i : i < 16 ? i + 8 : i < 24 ? i - 8 : i;
++}
++
++static inline uint16_t ts_lm9_pack5_u16(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
++    const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
++                       (uint32_t)d3 * 9u + (uint32_t)d4;
++    return (uint16_t)((v * 65536u + 59048u) / 59049u);
++}
++
++static inline void ts_lm9_unpack_block_indices(const block_ts_lm9 * b, uint8_t idx[256]) {
++    for (int m = 0; m < 32; ++m) {
++        uint32_t w = (uint32_t) b->qs[m];
++        for (int n = 0; n < 5; ++n) {
++            const uint32_t p = w * 9u;
++            const uint8_t dig = (uint8_t)(p >> 16);
++            w = p & 0xFFFFu;
++            idx[n * 32 + m] = dig < 9u ? dig : 4u;
++        }
++    }
++    for (int m = 0; m < 16; ++m) {
++        uint32_t w = (uint32_t) b->qs[32 + m];
++        for (int n = 0; n < 5; ++n) {
++            const uint32_t p = w * 9u;
++            const uint8_t dig = (uint8_t)(p >> 16);
++            w = p & 0xFFFFu;
++            idx[160 + n * 16 + m] = dig < 9u ? dig : 4u;
++        }
++    }
++    for (int j = 0; j < 8; ++j) {
++        const uint8_t lo = (uint8_t)(b->qh[j] & 0x0Fu);
++        const uint8_t hi = (uint8_t)(b->qh[j] >> 4);
++        idx[240 + j] = lo < 9u ? lo : 4u;
++        idx[248 + j] = hi < 9u ? hi : 4u;
++    }
++}
++
++// Repack one 2D slice [rows, k] of block_ts_lm9 into (rows / 8) 8-row panels.
++// Exact size: (rows / 8) * (k / 256) * 848 == rows * (k / 256) * 106 bytes!
++static inline void ts_lm9_avx2_repack_slice(const block_ts_lm9 * src, uint8_t * dst, int64_t rows, int64_t k) {
++    const int64_t nb     = k / QK_TS_LM9;
++    const int64_t npanel = rows / TS_LM9_ROWS;
++    const int64_t pstride = nb * TS_LM9_PANEL_BLK_BYTES;
++    uint8_t idx[TS_LM9_ROWS][256];
++
++    for (int64_t p = 0; p < npanel; ++p) {
++        uint8_t * panel_dst = dst + p * pstride;
++        for (int64_t bi = 0; bi < nb; ++bi) {
++            uint8_t * blk_dst = panel_dst + bi * TS_LM9_PANEL_BLK_BYTES;
++            uint16_t * qs_dst = (uint16_t *) blk_dst;
++            uint8_t  * qh_dst = blk_dst + TS_LM9_CHUNKS_PER_BLK * 64;
++            ggml_half * d_dst = (ggml_half *) (qh_dst + 64);
++
++            for (int r = 0; r < TS_LM9_ROWS; ++r) {
++                const block_ts_lm9 * b = &src[(p * TS_LM9_ROWS + r) * nb + bi];
++                ts_lm9_unpack_block_indices(b, idx[r]);
++                d_dst[r] = b->d; // RAW UNSCALED fp16 d preserved verbatim!
++            }
++
++            // 12 chunks of 32 u16 words (each chunk = 8 rows x 20 weights = 64 bytes)
++            for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++                uint16_t * ch = qs_dst + c * 32;
++                const int k0 = c * 20;
++                for (int i = 0; i < 32; ++i) {
++                    const int r = i >> 2;
++                    const int j = i & 3;
++                    ch[ts_lm9_wi(i)] = ts_lm9_pack5_u16(
++                        idx[r][k0 +  0 + j],
++                        idx[r][k0 +  4 + j],
++                        idx[r][k0 +  8 + j],
++                        idx[r][k0 + 12 + j],
++                        idx[r][k0 + 16 + j]
++                    );
++                }
++            }
++
++            // Tail 16 weights (k = 240..255): 2 x 32-byte split-half nibble vectors
++            for (int r = 0; r < TS_LM9_ROWS; ++r) {
++                for (int j = 0; j < 4; ++j) {
++                    qh_dst[     r * 4 + j] = (uint8_t)((idx[r][240 + j] & 0x0Fu) | ((idx[r][244 + j] & 0x0Fu) << 4));
++                    qh_dst[32 + r * 4 + j] = (uint8_t)((idx[r][248 + j] & 0x0Fu) | ((idx[r][252 + j] & 0x0Fu) << 4));
++                }
++            }
++        }
++    }
++}
++
++// AVX2 F32 -> compact Q8_K activation block (256 elements)
++static inline void ts_avx2_quantize_q8k_block(const float * x, ts_avx2_q8k_act_t * out) {
++    const __m256 absm  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
++    const __m256i lanes = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
++    const __m256i ones8 = _mm256_set1_epi8(1);
++    const __m256i ones16 = _mm256_set1_epi16(1);
++
++    __m256 am = _mm256_setzero_ps();
++    for (int i = 0; i < 256; i += 8) {
++        am = _mm256_max_ps(am, _mm256_and_ps(_mm256_loadu_ps(x + i), absm));
++    }
++    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
++    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
++    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
++    const float amax = _mm_cvtss_f32(m4);
++
++    if (amax == 0.0f) {
++        memset(out->qs, 0, 256);
++        out->d = 0.0f;
++        out->sum_y = 0;
++        return;
++    }
++
++    const float d  = amax / 127.0f;
++    const float id = 127.0f / amax;
++    const __m256 vid = _mm256_set1_ps(id);
++    __m256i sum32 = _mm256_setzero_si256();
++
++    for (int i = 0; i < 256; i += 32) {
++        __m256i q0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i +  0), vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++        __m256i q1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i +  8), vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++        __m256i q2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i + 16), vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++        __m256i q3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i + 24), vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++        __m256i p16a = _mm256_packs_epi32(q0, q1);
++        __m256i p16b = _mm256_packs_epi32(q2, q3);
++        __m256i p8   = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), lanes);
++        _mm256_storeu_si256((__m256i *) (out->qs + i), p8);
++        __m256i s16 = _mm256_maddubs_epi16(ones8, p8);
++        sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(s16, ones16));
++    }
++
++    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sum32), _mm256_extracti128_si256(sum32, 1));
++    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
++    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
++    out->d = d;
++    out->sum_y = _mm_cvtsi128_si32(s4);
++}
++
++static inline void ts_avx2_quantize_q8k_row(const float * x, int64_t k, ts_avx2_q8k_act_t * out) {
++    const int64_t nb = k / 256;
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        ts_avx2_quantize_q8k_block(x + bi * 256, &out[bi]);
++    }
++}
++
++static inline void ts_avx2_quantize_q8k_row_strided(const char * x_ptr, size_t nb0, int64_t k, ts_avx2_q8k_act_t * out) {
++    float tmp[256];
++    const int64_t nb = k / 256;
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const int64_t base = bi * 256;
++        for (int j = 0; j < 256; ++j) {
++            tmp[j] = *(const float *) (x_ptr + (size_t) (base + j) * nb0);
++        }
++        ts_avx2_quantize_q8k_block(tmp, &out[bi]);
++    }
++}
++
++static inline __m256i ts_lm9_load_ulut_avx2(float * alpha_out) {
++    int8_t lut_s8[9];
++#if TS_LM9_VNNI
++    ggml_ts_get_lm9_q8_lut(lut_s8, alpha_out);
++#else
++    ggml_ts_get_lm9_q8_lut_m61(lut_s8, alpha_out);
++#endif
++    TS_LM9_ALIGN32 uint8_t tab[32];
++    const uint8_t zero_u = (uint8_t) ((int) lut_s8[4] + TS_LM9_GRID_M);
++    for (int i = 0; i < 16; ++i) {
++        const uint8_t v = (i < 9) ? (uint8_t) ((int) lut_s8[i] + TS_LM9_GRID_M) : zero_u;
++        tab[i]      = v;
++        tab[i + 16] = v;
++    }
++    return _mm256_load_si256((const __m256i *) tab);
++}
++
++#if TS_LM9_VNNI
++#define TS_LM9_DOT_I32(acc, u, y, ones16) \
++    (acc) = TS_LM9_DPBUSD((acc), (u), (y))
++#else
++// SATURATION-FREE M=61: u in [0, 122], y in [-128, 127] => max |u0*y0 + u1*y1| = 31,232 <= 32,767!
++// Immediately widened to 32-bit via _mm256_madd_epi16 -> ZERO int16 overflow across all 64 steps!
++#define TS_LM9_DOT_I32(acc, u, y, ones16) \
++    (acc) = _mm256_add_epi32((acc), _mm256_madd_epi16(_mm256_maddubs_epi16((u), (y)), (ones16)))
++#endif
++
++// M = 1 Int8-Grid: NP interleaved 8-row panels
++TS_LM9_FORCEINLINE void ts_lm9_avx2_panel_np_q8k(
++        const uint8_t * panel, int64_t nb, int64_t pstride,
++        const ts_avx2_q8k_act_t * acts, const int NP, float * dst, int64_t row0) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm9_load_ulut_avx2(&alpha);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++    const __m256  valpha = _mm256_set1_ps(alpha);
++#if !TS_LM9_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++
++    __m256 accf[TS_LM9_NP];
++    for (int p = 0; p < NP; ++p) {
++        accf[p] = _mm256_setzero_ps();
++    }
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const int8_t * qy = acts[bi].qs;
++        const __m256  dy_alpha = _mm256_mul_ps(_mm256_set1_ps(acts[bi].d), valpha);
++        const __m256i bias     = _mm256_set1_epi32(TS_LM9_GRID_M * acts[bi].sum_y);
++
++        __m256i acc[TS_LM9_NP];
++        const uint8_t * blk[TS_LM9_NP];
++        for (int p = 0; p < NP; ++p) {
++            acc[p] = _mm256_setzero_si256();
++            blk[p] = panel + p * pstride + bi * TS_LM9_PANEL_BLK_BYTES;
++            if (bi + 2 < nb) {
++                _mm_prefetch((const char *) (blk[p] + TS_LM9_PF_BYTES), _MM_HINT_T0);
++            }
++        }
++
++        // 12 chunks x 5 stages = 60 steps of 4 consecutive k elements (240 weights)
++        for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++            const int k_base = c * 20;
++            const __m256i y0 = _mm256_set1_epi32(ts_load_i32_u(qy + k_base +  0));
++            const __m256i y1 = _mm256_set1_epi32(ts_load_i32_u(qy + k_base +  4));
++            const __m256i y2 = _mm256_set1_epi32(ts_load_i32_u(qy + k_base +  8));
++            const __m256i y3 = _mm256_set1_epi32(ts_load_i32_u(qy + k_base + 12));
++            const __m256i y4 = _mm256_set1_epi32(ts_load_i32_u(qy + k_base + 16));
++
++            for (int p = 0; p < NP; ++p) {
++                const uint8_t * ch = blk[p] + c * 64;
++                __m256i w0 = _mm256_loadu_si256((const __m256i *) (ch +  0));
++                __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++
++                __m256i h0, h1, d, u;
++                // s = 0
++                h0 = _mm256_mulhi_epu16(w0, nine); h1 = _mm256_mulhi_epu16(w1, nine);
++                w0 = _mm256_mullo_epi16(w0, nine); w1 = _mm256_mullo_epi16(w1, nine);
++                d  = _mm256_packus_epi16(h0, h1);  u  = _mm256_shuffle_epi8(ulut, d);
++                TS_LM9_DOT_I32(acc[p], u, y0, ones16);
++                // s = 1
++                h0 = _mm256_mulhi_epu16(w0, nine); h1 = _mm256_mulhi_epu16(w1, nine);
++                w0 = _mm256_mullo_epi16(w0, nine); w1 = _mm256_mullo_epi16(w1, nine);
++                d  = _mm256_packus_epi16(h0, h1);  u  = _mm256_shuffle_epi8(ulut, d);
++                TS_LM9_DOT_I32(acc[p], u, y1, ones16);
++                // s = 2
++                h0 = _mm256_mulhi_epu16(w0, nine); h1 = _mm256_mulhi_epu16(w1, nine);
++                w0 = _mm256_mullo_epi16(w0, nine); w1 = _mm256_mullo_epi16(w1, nine);
++                d  = _mm256_packus_epi16(h0, h1);  u  = _mm256_shuffle_epi8(ulut, d);
++                TS_LM9_DOT_I32(acc[p], u, y2, ones16);
++                // s = 3
++                h0 = _mm256_mulhi_epu16(w0, nine); h1 = _mm256_mulhi_epu16(w1, nine);
++                w0 = _mm256_mullo_epi16(w0, nine); w1 = _mm256_mullo_epi16(w1, nine);
++                d  = _mm256_packus_epi16(h0, h1);  u  = _mm256_shuffle_epi8(ulut, d);
++                TS_LM9_DOT_I32(acc[p], u, y3, ones16);
++                // s = 4 (no mullo needed!)
++                h0 = _mm256_mulhi_epu16(w0, nine); h1 = _mm256_mulhi_epu16(w1, nine);
++                d  = _mm256_packus_epi16(h0, h1);  u  = _mm256_shuffle_epi8(ulut, d);
++                TS_LM9_DOT_I32(acc[p], u, y4, ones16);
++            }
++        }
++
++        // Tail 16 weights (k = 240..255)
++        const __m256i yt0 = _mm256_set1_epi32(ts_load_i32_u(qy + 240));
++        const __m256i yt1 = _mm256_set1_epi32(ts_load_i32_u(qy + 244));
++        const __m256i yt2 = _mm256_set1_epi32(ts_load_i32_u(qy + 248));
++        const __m256i yt3 = _mm256_set1_epi32(ts_load_i32_u(qy + 252));
++
++        for (int p = 0; p < NP; ++p) {
++            const uint8_t * qh = blk[p] + TS_LM9_CHUNKS_PER_BLK * 64;
++            const __m256i v0 = _mm256_loadu_si256((const __m256i *) (qh +  0));
++            const __m256i v1 = _mm256_loadu_si256((const __m256i *) (qh + 32));
++            const __m256i d0 = _mm256_and_si256(v0, mask0f);
++            const __m256i d1 = _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask0f);
++            const __m256i d2 = _mm256_and_si256(v1, mask0f);
++            const __m256i d3 = _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask0f);
++
++            TS_LM9_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d0), yt0, ones16);
++            TS_LM9_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d1), yt1, ones16);
++            TS_LM9_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d2), yt2, ones16);
++            TS_LM9_DOT_I32(acc[p], _mm256_shuffle_epi8(ulut, d3), yt3, ones16);
++
++            const __m256i corr = _mm256_sub_epi32(acc[p], bias);
++            const __m256  dxv  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh + 64)));
++            accf[p] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(corr), _mm256_mul_ps(dxv, dy_alpha), accf[p]);
++        }
++    }
++
++    for (int p = 0; p < NP; ++p) {
++        _mm256_storeu_ps(dst + row0 + p * TS_LM9_ROWS, accf[p]);
++    }
++}
++
++static inline void ts_lm9_avx2_panels_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * acts, float * dst, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM9;
++    const int64_t pstride = nb * TS_LM9_PANEL_BLK_BYTES;
++    int64_t p = p0;
++    for (; p + TS_LM9_NP <= p1; p += TS_LM9_NP) {
++        ts_lm9_avx2_panel_np_q8k(packed + p * pstride, nb, pstride, acts, TS_LM9_NP, dst, p * TS_LM9_ROWS);
++    }
++    for (; p < p1; ++p) {
++        ts_lm9_avx2_panel_np_q8k(packed + p * pstride, nb, pstride, acts, 1, dst, p * TS_LM9_ROWS);
++    }
++}
++
++// M >= 2 Int8-Grid: 1 panel x NT <= 4 arbitrary activation/dst pointers (unpacks weights ONCE per NT tokens)
++TS_LM9_FORCEINLINE void ts_lm9_avx2_panel_ptrs_nt_q8k(
++        const uint8_t * panel, int64_t nb, const ts_avx2_q8k_act_t * const * act_ptrs,
++        float * const * dst_ptrs, const int NT, int64_t row0) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm9_load_ulut_avx2(&alpha);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++    const __m256  valpha = _mm256_set1_ps(alpha);
++#if !TS_LM9_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++
++    __m256 accf[TS_LM9_NT];
++    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk = panel + bi * TS_LM9_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM9_PF_BYTES), _MM_HINT_T0);
++
++        __m256i acc[TS_LM9_NT];
++        const int8_t * qy[TS_LM9_NT];
++        for (int t = 0; t < NT; ++t) {
++            acc[t] = _mm256_setzero_si256();
++            qy[t]  = act_ptrs[t][bi].qs;
++        }
++
++        for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++            const uint8_t * ch = blk + c * 64;
++            __m256i w0 = _mm256_loadu_si256((const __m256i *) (ch +  0));
++            __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++            const int k_base = c * 20;
++            for (int s = 0; s < 5; ++s) {
++                const __m256i h0 = _mm256_mulhi_epu16(w0, nine);
++                const __m256i h1 = _mm256_mulhi_epu16(w1, nine);
++                if (s < 4) {
++                    w0 = _mm256_mullo_epi16(w0, nine);
++                    w1 = _mm256_mullo_epi16(w1, nine);
++                }
++                const __m256i u = _mm256_shuffle_epi8(ulut, _mm256_packus_epi16(h0, h1));
++                const int k0 = k_base + 4 * s;
++                for (int t = 0; t < NT; ++t) {
++                    const __m256i yv = _mm256_set1_epi32(ts_load_i32_u(qy[t] + k0));
++                    TS_LM9_DOT_I32(acc[t], u, yv, ones16);
++                }
++            }
++        }
++
++        const uint8_t * qh = blk + TS_LM9_CHUNKS_PER_BLK * 64;
++        const __m256i v0 = _mm256_loadu_si256((const __m256i *) (qh +  0));
++        const __m256i v1 = _mm256_loadu_si256((const __m256i *) (qh + 32));
++        const __m256i u0 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(v0, mask0f));
++        const __m256i u1 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask0f));
++        const __m256i u2 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(v1, mask0f));
++        const __m256i u3 = _mm256_shuffle_epi8(ulut, _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask0f));
++        const __m256  dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh + 64)));
++
++        for (int t = 0; t < NT; ++t) {
++            TS_LM9_DOT_I32(acc[t], u0, _mm256_set1_epi32(ts_load_i32_u(qy[t] + 240)), ones16);
++            TS_LM9_DOT_I32(acc[t], u1, _mm256_set1_epi32(ts_load_i32_u(qy[t] + 244)), ones16);
++            TS_LM9_DOT_I32(acc[t], u2, _mm256_set1_epi32(ts_load_i32_u(qy[t] + 248)), ones16);
++            TS_LM9_DOT_I32(acc[t], u3, _mm256_set1_epi32(ts_load_i32_u(qy[t] + 252)), ones16);
++            const ts_avx2_q8k_act_t * ab = &act_ptrs[t][bi];
++            const __m256i corr = _mm256_sub_epi32(acc[t], _mm256_set1_epi32(TS_LM9_GRID_M * ab->sum_y));
++            const __m256  sc   = _mm256_mul_ps(dxv, _mm256_mul_ps(_mm256_set1_ps(ab->d), valpha));
++            accf[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(corr), sc, accf[t]);
++        }
++    }
++
++    for (int t = 0; t < NT; ++t) {
++        _mm256_storeu_ps(dst_ptrs[t] + row0, accf[t]);
++    }
++}
++
++static inline void ts_lm9_avx2_panels_ptrs_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * const * act_ptrs,
++        float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM9;
++    const int64_t pstride = nb * TS_LM9_PANEL_BLK_BYTES;
++    if (nt == 1) {
++        ts_lm9_avx2_panels_q8k(packed, k, act_ptrs[0], dst_ptrs[0], p0, p1);
++        return;
++    }
++    for (int64_t p = p0; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        if      (nt == 4) ts_lm9_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 4, p * TS_LM9_ROWS);
++        else if (nt == 3) ts_lm9_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 3, p * TS_LM9_ROWS);
++        else              ts_lm9_avx2_panel_ptrs_nt_q8k(panel, nb, act_ptrs, dst_ptrs, 2, p * TS_LM9_ROWS);
++    }
++}
++
++static inline void ts_lm9_avx2_panels_m_q8k(
++        const uint8_t * packed, int64_t k, const ts_avx2_q8k_act_t * acts, int64_t act_stride,
++        int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
++    for (int64_t t = 0; t < m; ) {
++        const int nt = (int) ((m - t) < TS_LM9_NT ? (m - t) : TS_LM9_NT);
++        const ts_avx2_q8k_act_t * ap[TS_LM9_NT];
++        float * dp[TS_LM9_NT];
++        for (int j = 0; j < nt; ++j) {
++            ap[j] = acts + (t + j) * act_stride;
++            dp[j] = dst  + (t + j) * ld;
++        }
++        ts_lm9_avx2_panels_ptrs_q8k(packed, k, ap, dp, nt, p0, p1);
++        t += nt;
++    }
++}
++
++// =========================================================================
++// Exact FP32-LUT AVX2 Kernel on Repacked 8-Row Panels (TRITSPEED_FAST_INT8=0)
++// Pure in-register vpermps + port-5-free bitmask select + 4x FMA accumulators!
++// =========================================================================
++
++// Port-5-friendly exact 9-entry LUT lookup: avoids 2-uop port-5 vblendvps contention with vpermps!
++TS_LM9_FORCEINLINE __m256 ts_lm9_lut_f32_8(__m256i idx, __m256 cb07, __m256 cb8, __m256i v8) {
++    const __m256 w0 = _mm256_permutevar8x32_ps(cb07, idx);
++    const __m256 m8 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(idx, v8));
++    return _mm256_or_ps(_mm256_and_ps(m8, cb8), _mm256_andnot_ps(m8, w0));
++}
++
++// Sanitize corrupted qh nibbles >= 9 to index 4 (cb[4]), matching generic & q8_K LUTs
++TS_LM9_FORCEINLINE __m256i ts_lm9_sanitize_nibbles_epi8(__m256i d) {
++    const __m256i bad = _mm256_cmpgt_epi8(d, _mm256_set1_epi8(8));
++    return _mm256_or_si256(_mm256_and_si256(bad, _mm256_set1_epi8(4)), _mm256_andnot_si256(bad, d));
++}
++
++TS_LM9_FORCEINLINE __m256i ts_lm9_sanitize_nibbles_epi32(__m256i idx, __m256i v8) {
++    const __m256i bad = _mm256_cmpgt_epi32(idx, v8);
++    return _mm256_or_si256(_mm256_and_si256(bad, _mm256_set1_epi32(4)), _mm256_andnot_si256(bad, idx));
++}
++
++#define TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, dig32, yptr, cb07, cb8, v8, mff) do {                                   \
++    const __m256i i0_ = _mm256_and_si256((dig32), (mff));                                                             \
++    const __m256i i1_ = _mm256_and_si256(_mm256_srli_epi32((dig32),  8), (mff));                                      \
++    const __m256i i2_ = _mm256_and_si256(_mm256_srli_epi32((dig32), 16), (mff));                                      \
++    const __m256i i3_ = _mm256_srli_epi32((dig32), 24);                                                               \
++    (b0) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i0_, (cb07), (cb8), (v8)), _mm256_broadcast_ss((yptr) + 0), (b0));       \
++    (b1) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i1_, (cb07), (cb8), (v8)), _mm256_broadcast_ss((yptr) + 1), (b1));       \
++    (b2) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i2_, (cb07), (cb8), (v8)), _mm256_broadcast_ss((yptr) + 2), (b2));       \
++    (b3) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i3_, (cb07), (cb8), (v8)), _mm256_broadcast_ss((yptr) + 3), (b3));       \
++} while (0)
++
++#define TS_LM9_F32_STEP4_2ACC_Y(ba, bb, dig32, y0, y1, y2, y3, cb07, cb8, v8, mff) do {                               \
++    const __m256i i0_ = _mm256_and_si256((dig32), (mff));                                                             \
++    const __m256i i1_ = _mm256_and_si256(_mm256_srli_epi32((dig32),  8), (mff));                                      \
++    const __m256i i2_ = _mm256_and_si256(_mm256_srli_epi32((dig32), 16), (mff));                                      \
++    const __m256i i3_ = _mm256_srli_epi32((dig32), 24);                                                               \
++    (ba) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i0_, (cb07), (cb8), (v8)), (y0), (ba));                                   \
++    (bb) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i1_, (cb07), (cb8), (v8)), (y1), (bb));                                   \
++    (ba) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i2_, (cb07), (cb8), (v8)), (y2), (ba));                                   \
++    (bb) = _mm256_fmadd_ps(ts_lm9_lut_f32_8(i3_, (cb07), (cb8), (v8)), (y3), (bb));                                   \
++} while (0)
++
++// M = 1 Exact FP32-LUT: 2 interleaved panels (16 rows) sharing broadcasts + 4 independent FMA chains + prefetch
++TS_LM9_FORCEINLINE void ts_lm9_avx2_panel_np2_f32(
++        const uint8_t * panel, int64_t nb, int64_t pstride, const float * x, float * dst, int64_t row0) {
++    const float * cb     = ggml_ts_get_codebook_lm9();
++    const __m256  cb07   = _mm256_loadu_ps(cb);
++    const __m256  cb8    = _mm256_set1_ps(cb[8]);
++    const __m256i v8     = _mm256_set1_epi32(8);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    __m256 accf0 = _mm256_setzero_ps();
++    __m256 accf1 = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk0 = panel           + bi * TS_LM9_PANEL_BLK_BYTES;
++        const uint8_t * blk1 = panel + pstride + bi * TS_LM9_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) {
++            _mm_prefetch((const char *) (blk0 + TS_LM9_PF_BYTES), _MM_HINT_T0);
++            _mm_prefetch((const char *) (blk1 + TS_LM9_PF_BYTES), _MM_HINT_T0);
++        }
++        const float * yb = x + bi * QK_TS_LM9;
++        __m256 b0a = _mm256_setzero_ps(), b0b = _mm256_setzero_ps();
++        __m256 b1a = _mm256_setzero_ps(), b1b = _mm256_setzero_ps();
++
++        for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++            const uint8_t * ch0 = blk0 + c * 64;
++            const uint8_t * ch1 = blk1 + c * 64;
++            __m256i p0_w0 = _mm256_loadu_si256((const __m256i *) (ch0 +  0));
++            __m256i p0_w1 = _mm256_loadu_si256((const __m256i *) (ch0 + 32));
++            __m256i p1_w0 = _mm256_loadu_si256((const __m256i *) (ch1 +  0));
++            __m256i p1_w1 = _mm256_loadu_si256((const __m256i *) (ch1 + 32));
++            const int k_base = c * 20;
++
++            for (int s = 0; s < 5; ++s) {
++                const float * ys = yb + k_base + 4 * s;
++                const __m256 y0 = _mm256_broadcast_ss(ys + 0);
++                const __m256 y1 = _mm256_broadcast_ss(ys + 1);
++                const __m256 y2 = _mm256_broadcast_ss(ys + 2);
++                const __m256 y3 = _mm256_broadcast_ss(ys + 3);
++
++                const __m256i h0a = _mm256_mulhi_epu16(p0_w0, nine);
++                const __m256i h0b = _mm256_mulhi_epu16(p0_w1, nine);
++                const __m256i h1a = _mm256_mulhi_epu16(p1_w0, nine);
++                const __m256i h1b = _mm256_mulhi_epu16(p1_w1, nine);
++                if (s < 4) {
++                    p0_w0 = _mm256_mullo_epi16(p0_w0, nine);
++                    p0_w1 = _mm256_mullo_epi16(p0_w1, nine);
++                    p1_w0 = _mm256_mullo_epi16(p1_w0, nine);
++                    p1_w1 = _mm256_mullo_epi16(p1_w1, nine);
++                }
++                const __m256i d0 = _mm256_packus_epi16(h0a, h0b);
++                const __m256i d1 = _mm256_packus_epi16(h1a, h1b);
++                TS_LM9_F32_STEP4_2ACC_Y(b0a, b0b, d0, y0, y1, y2, y3, cb07, cb8, v8, mff);
++                TS_LM9_F32_STEP4_2ACC_Y(b1a, b1b, d1, y0, y1, y2, y3, cb07, cb8, v8, mff);
++            }
++        }
++
++        const uint8_t * qh0 = blk0 + TS_LM9_CHUNKS_PER_BLK * 64;
++        const uint8_t * qh1 = blk1 + TS_LM9_CHUNKS_PER_BLK * 64;
++        {
++            const __m256i a0 = _mm256_loadu_si256((const __m256i *) (qh0 +  0));
++            const __m256i a1 = _mm256_loadu_si256((const __m256i *) (qh0 + 32));
++            const __m256i c0 = _mm256_loadu_si256((const __m256i *) (qh1 +  0));
++            const __m256i c1 = _mm256_loadu_si256((const __m256i *) (qh1 + 32));
++            const __m256i ad0 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(a0, mask0f));
++            const __m256i ad1 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(a0, 4), mask0f));
++            const __m256i ad2 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(a1, mask0f));
++            const __m256i ad3 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(a1, 4), mask0f));
++            const __m256i cd0 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(c0, mask0f));
++            const __m256i cd1 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(c0, 4), mask0f));
++            const __m256i cd2 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(c1, mask0f));
++            const __m256i cd3 = ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(c1, 4), mask0f));
++            TS_LM9_F32_STEP4_2ACC_Y(b0a, b0b, ad0, _mm256_broadcast_ss(yb+240), _mm256_broadcast_ss(yb+241), _mm256_broadcast_ss(yb+242), _mm256_broadcast_ss(yb+243), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b1a, b1b, cd0, _mm256_broadcast_ss(yb+240), _mm256_broadcast_ss(yb+241), _mm256_broadcast_ss(yb+242), _mm256_broadcast_ss(yb+243), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b0a, b0b, ad1, _mm256_broadcast_ss(yb+244), _mm256_broadcast_ss(yb+245), _mm256_broadcast_ss(yb+246), _mm256_broadcast_ss(yb+247), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b1a, b1b, cd1, _mm256_broadcast_ss(yb+244), _mm256_broadcast_ss(yb+245), _mm256_broadcast_ss(yb+246), _mm256_broadcast_ss(yb+247), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b0a, b0b, ad2, _mm256_broadcast_ss(yb+248), _mm256_broadcast_ss(yb+249), _mm256_broadcast_ss(yb+250), _mm256_broadcast_ss(yb+251), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b1a, b1b, cd2, _mm256_broadcast_ss(yb+248), _mm256_broadcast_ss(yb+249), _mm256_broadcast_ss(yb+250), _mm256_broadcast_ss(yb+251), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b0a, b0b, ad3, _mm256_broadcast_ss(yb+252), _mm256_broadcast_ss(yb+253), _mm256_broadcast_ss(yb+254), _mm256_broadcast_ss(yb+255), cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_2ACC_Y(b1a, b1b, cd3, _mm256_broadcast_ss(yb+252), _mm256_broadcast_ss(yb+253), _mm256_broadcast_ss(yb+254), _mm256_broadcast_ss(yb+255), cb07, cb8, v8, mff);
++        }
++
++        const __m256 dx0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh0 + 64)));
++        const __m256 dx1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh1 + 64)));
++        accf0 = _mm256_fmadd_ps(_mm256_add_ps(b0a, b0b), dx0, accf0);
++        accf1 = _mm256_fmadd_ps(_mm256_add_ps(b1a, b1b), dx1, accf1);
++    }
++
++    _mm256_storeu_ps(dst + row0 + 0,           accf0);
++    _mm256_storeu_ps(dst + row0 + TS_LM9_ROWS, accf1);
++}
++
++static inline void ts_lm9_avx2_panels_f32(
++        const uint8_t * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
++    const float * cb     = ggml_ts_get_codebook_lm9();
++    const __m256  cb07   = _mm256_loadu_ps(cb);
++    const __m256  cb8    = _mm256_set1_ps(cb[8]);
++    const __m256i v8     = _mm256_set1_epi32(8);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    const int64_t nb      = k / QK_TS_LM9;
++    const int64_t pstride = nb * TS_LM9_PANEL_BLK_BYTES;
++    int64_t p = p0;
++
++    for (; p + 2 <= p1; p += 2) {
++        ts_lm9_avx2_panel_np2_f32(packed + p * pstride, nb, pstride, x, dst, p * TS_LM9_ROWS);
++    }
++    for (; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        __m256 accf = _mm256_setzero_ps();
++
++        for (int64_t bi = 0; bi < nb; ++bi) {
++            const uint8_t * blk = panel + bi * TS_LM9_PANEL_BLK_BYTES;
++            if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM9_PF_BYTES), _MM_HINT_T0);
++            const float   * yb  = x + bi * QK_TS_LM9;
++            __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
++            __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
++
++            for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++                const uint8_t * ch = blk + c * 64;
++                __m256i w0 = _mm256_loadu_si256((const __m256i *) (ch +  0));
++                __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++                const int k_base = c * 20;
++                for (int s = 0; s < 5; ++s) {
++                    const __m256i h0 = _mm256_mulhi_epu16(w0, nine);
++                    const __m256i h1 = _mm256_mulhi_epu16(w1, nine);
++                    if (s < 4) {
++                        w0 = _mm256_mullo_epi16(w0, nine);
++                        w1 = _mm256_mullo_epi16(w1, nine);
++                    }
++                    const __m256i d = _mm256_packus_epi16(h0, h1);
++                    TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, d, yb + k_base + 4 * s, cb07, cb8, v8, mff);
++                }
++            }
++
++            const uint8_t * qh = blk + TS_LM9_CHUNKS_PER_BLK * 64;
++            const __m256i v0 = _mm256_loadu_si256((const __m256i *) (qh +  0));
++            const __m256i v1 = _mm256_loadu_si256((const __m256i *) (qh + 32));
++            TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(v0, mask0f)), yb + 240, cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(v0, 4), mask0f)), yb + 244, cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(v1, mask0f)), yb + 248, cb07, cb8, v8, mff);
++            TS_LM9_F32_STEP4_4ACC(b0, b1, b2, b3, ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(v1, 4), mask0f)), yb + 252, cb07, cb8, v8, mff);
++
++            const __m256 bacc = _mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3));
++            const __m256 dxv  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh + 64)));
++            accf = _mm256_fmadd_ps(bacc, dxv, accf);
++        }
++
++        _mm256_storeu_ps(dst + p * TS_LM9_ROWS, accf);
++    }
++}
++
++// M >= 2 Exact FP32-LUT: 1 panel x NT <= 4 arbitrary pointers (unpacks & looks up FP32 weights ONCE for NT tokens!)
++TS_LM9_FORCEINLINE void ts_lm9_avx2_panel_ptrs_nt_f32(
++        const uint8_t * panel, int64_t nb, const float * const * x_ptrs,
++        float * const * dst_ptrs, const int NT, int64_t row0) {
++    const float * cb     = ggml_ts_get_codebook_lm9();
++    const __m256  cb07   = _mm256_loadu_ps(cb);
++    const __m256  cb8    = _mm256_set1_ps(cb[8]);
++    const __m256i v8     = _mm256_set1_epi32(8);
++    const __m256i mff    = _mm256_set1_epi32(0xFF);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m256i mask0f = _mm256_set1_epi8(0x0F);
++
++    __m256 accf[TS_LM9_NT];
++    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
++
++    for (int64_t bi = 0; bi < nb; ++bi) {
++        const uint8_t * blk = panel + bi * TS_LM9_PANEL_BLK_BYTES;
++        if (bi + 2 < nb) _mm_prefetch((const char *) (blk + TS_LM9_PF_BYTES), _MM_HINT_T0);
++
++        __m256 bacc[TS_LM9_NT];
++        const float * yb[TS_LM9_NT];
++        for (int t = 0; t < NT; ++t) {
++            bacc[t] = _mm256_setzero_ps();
++            yb[t]   = x_ptrs[t] + bi * QK_TS_LM9;
++        }
++
++        for (int c = 0; c < TS_LM9_CHUNKS_PER_BLK; ++c) {
++            const uint8_t * ch = blk + c * 64;
++            __m256i w0 = _mm256_loadu_si256((const __m256i *) (ch +  0));
++            __m256i w1 = _mm256_loadu_si256((const __m256i *) (ch + 32));
++            const int k_base = c * 20;
++            for (int s = 0; s < 5; ++s) {
++                const __m256i h0 = _mm256_mulhi_epu16(w0, nine);
++                const __m256i h1 = _mm256_mulhi_epu16(w1, nine);
++                if (s < 4) {
++                    w0 = _mm256_mullo_epi16(w0, nine);
++                    w1 = _mm256_mullo_epi16(w1, nine);
++                }
++                const __m256i d = _mm256_packus_epi16(h0, h1);
++                const __m256 fw0 = ts_lm9_lut_f32_8(_mm256_and_si256(d, mff), cb07, cb8, v8);
++                const __m256 fw1 = ts_lm9_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d,  8), mff), cb07, cb8, v8);
++                const __m256 fw2 = ts_lm9_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d, 16), mff), cb07, cb8, v8);
++                const __m256 fw3 = ts_lm9_lut_f32_8(_mm256_srli_epi32(d, 24), cb07, cb8, v8);
++                const int k0 = k_base + 4 * s;
++                for (int t = 0; t < NT; ++t) {
++                    const float * yt = yb[t] + k0;
++                    __m256 bt = _mm256_fmadd_ps(fw0, _mm256_broadcast_ss(yt + 0), bacc[t]);
++                    bt = _mm256_fmadd_ps(fw1, _mm256_broadcast_ss(yt + 1), bt);
++                    bt = _mm256_fmadd_ps(fw2, _mm256_broadcast_ss(yt + 2), bt);
++                    bacc[t] = _mm256_fmadd_ps(fw3, _mm256_broadcast_ss(yt + 3), bt);
++                }
++            }
++        }
++
++        const uint8_t * qh = blk + TS_LM9_CHUNKS_PER_BLK * 64;
++        const __m256i v0 = _mm256_loadu_si256((const __m256i *) (qh +  0));
++        const __m256i v1 = _mm256_loadu_si256((const __m256i *) (qh + 32));
++        const __m256i td[4] = {
++            ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(v0, mask0f)),
++            ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(v0, 4), mask0f)),
++            ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(v1, mask0f)),
++            ts_lm9_sanitize_nibbles_epi8(_mm256_and_si256(_mm256_srli_epi16(v1, 4), mask0f))
++        };
++        for (int tg = 0; tg < 4; ++tg) {
++            const __m256i d = td[tg];
++            const __m256 fw0 = ts_lm9_lut_f32_8(_mm256_and_si256(d, mff), cb07, cb8, v8);
++            const __m256 fw1 = ts_lm9_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d,  8), mff), cb07, cb8, v8);
++            const __m256 fw2 = ts_lm9_lut_f32_8(_mm256_and_si256(_mm256_srli_epi32(d, 16), mff), cb07, cb8, v8);
++            const __m256 fw3 = ts_lm9_lut_f32_8(_mm256_srli_epi32(d, 24), cb07, cb8, v8);
++            const int k0 = 240 + tg * 4;
++            for (int t = 0; t < NT; ++t) {
++                const float * yt = yb[t] + k0;
++                __m256 bt = _mm256_fmadd_ps(fw0, _mm256_broadcast_ss(yt + 0), bacc[t]);
++                bt = _mm256_fmadd_ps(fw1, _mm256_broadcast_ss(yt + 1), bt);
++                bt = _mm256_fmadd_ps(fw2, _mm256_broadcast_ss(yt + 2), bt);
++                bacc[t] = _mm256_fmadd_ps(fw3, _mm256_broadcast_ss(yt + 3), bt);
++            }
++        }
++
++        const __m256 dxv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (qh + 64)));
++        for (int t = 0; t < NT; ++t) {
++            accf[t] = _mm256_fmadd_ps(bacc[t], dxv, accf[t]);
++        }
++    }
++
++    for (int t = 0; t < NT; ++t) {
++        _mm256_storeu_ps(dst_ptrs[t] + row0, accf[t]);
++    }
++}
++
++static inline void ts_lm9_avx2_panels_ptrs_f32(
++        const uint8_t * packed, int64_t k, const float * const * x_ptrs,
++        float * const * dst_ptrs, int nt, int64_t p0, int64_t p1) {
++    const int64_t nb      = k / QK_TS_LM9;
++    const int64_t pstride = nb * TS_LM9_PANEL_BLK_BYTES;
++    if (nt == 1) {
++        ts_lm9_avx2_panels_f32(packed, k, x_ptrs[0], dst_ptrs[0], p0, p1);
++        return;
++    }
++    for (int64_t p = p0; p < p1; ++p) {
++        const uint8_t * panel = packed + p * pstride;
++        if      (nt == 4) ts_lm9_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 4, p * TS_LM9_ROWS);
++        else if (nt == 3) ts_lm9_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 3, p * TS_LM9_ROWS);
++        else              ts_lm9_avx2_panel_ptrs_nt_f32(panel, nb, x_ptrs, dst_ptrs, 2, p * TS_LM9_ROWS);
++    }
++}
++
++// =========================================================================
++// Un-repacked AVX2 vec_dot Kernels (Exact F32 + Saturation-Free Q8_K)
++// =========================================================================
++
++static inline float ts_hsum_f32_avx2(__m256 v) {
++    __m128 lo = _mm256_castps256_ps128(v);
++    __m128 hi = _mm256_extractf128_ps(v, 1);
++    lo = _mm_add_ps(lo, hi);
++    __m128 shuf = _mm_movehdup_ps(lo);
++    __m128 sums = _mm_add_ps(lo, shuf);
++    shuf = _mm_movehl_ps(shuf, sums);
++    sums = _mm_add_ss(sums, shuf);
++    return _mm_cvtss_f32(sums);
++}
++
++static inline void ts_lm9_avx2_vec_dot_f32(int n, float * GGML_RESTRICT s, const block_ts_lm9 * GGML_RESTRICT x, const float * GGML_RESTRICT y) {
++    const float * cb     = ggml_ts_get_codebook_lm9();
++    const __m256  cb07   = _mm256_loadu_ps(cb);
++    const __m256  cb8    = _mm256_set1_ps(cb[8]);
++    const __m256i v8     = _mm256_set1_epi32(8);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m128i mask0f = _mm_set1_epi8(0x0F);
++
++    const int nb = n / QK_TS_LM9;
++    __m256 sumf = _mm256_setzero_ps();
++
++    for (int i = 0; i < nb; ++i) {
++        const float * yb = y + i * QK_TS_LM9;
++        __m256 bsum0 = _mm256_setzero_ps();
++        __m256 bsum1 = _mm256_setzero_ps();
++        __m256 bsum2 = _mm256_setzero_ps();
++        __m256 bsum3 = _mm256_setzero_ps();
++
++        // qs[0..31]: two groups of 16 u16 words (each -> 5 x 16 weights = 80 weights, total 160)
++        {
++            __m256i w0 = _mm256_loadu_si256((const __m256i *) (x[i].qs +  0));
++            __m256i w1 = _mm256_loadu_si256((const __m256i *) (x[i].qs + 16));
++            for (int l = 0; l < 5; ++l) {
++                const __m256i h0 = _mm256_mulhi_epu16(w0, nine);
++                const __m256i h1 = _mm256_mulhi_epu16(w1, nine);
++                if (l < 4) {
++                    w0 = _mm256_mullo_epi16(w0, nine);
++                    w1 = _mm256_mullo_epi16(w1, nine);
++                }
++                const float * yl = yb + l * 32;
++                bsum0 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(h0)),      cb07, cb8, v8), _mm256_loadu_ps(yl +  0), bsum0);
++                bsum1 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(h0, 1)), cb07, cb8, v8), _mm256_loadu_ps(yl +  8), bsum1);
++                bsum2 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(h1)),      cb07, cb8, v8), _mm256_loadu_ps(yl + 16), bsum2);
++                bsum3 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(h1, 1)), cb07, cb8, v8), _mm256_loadu_ps(yl + 24), bsum3);
++            }
++        }
++
++        // qs[32..47]: 16 u16 words -> 5 x 16 = 80 weights at yb[160..239]
++        {
++            __m256i w = _mm256_loadu_si256((const __m256i *) (x[i].qs + 32));
++            for (int l = 0; l < 5; ++l) {
++                const __m256i h = _mm256_mulhi_epu16(w, nine);
++                if (l < 4) w = _mm256_mullo_epi16(w, nine);
++                const float * yl = yb + 160 + l * 16;
++                bsum0 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(h)),      cb07, cb8, v8), _mm256_loadu_ps(yl + 0), bsum0);
++                bsum1 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(h, 1)), cb07, cb8, v8), _mm256_loadu_ps(yl + 8), bsum1);
++            }
++        }
++
++        // qh[0..7]: 16 split-half nibbles at yb[240..255] (sanitized >= 9 -> 4)
++        {
++            const __m128i qb   = _mm_loadl_epi64((const __m128i *) x[i].qh);
++            const __m256i lo32 = ts_lm9_sanitize_nibbles_epi32(_mm256_cvtepu8_epi32(_mm_and_si128(qb, mask0f)), v8);
++            const __m256i hi32 = ts_lm9_sanitize_nibbles_epi32(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qb, 4), mask0f)), v8);
++            bsum2 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(lo32, cb07, cb8, v8), _mm256_loadu_ps(yb + 240), bsum2);
++            bsum3 = _mm256_fmadd_ps(ts_lm9_lut_f32_8(hi32, cb07, cb8, v8), _mm256_loadu_ps(yb + 248), bsum3);
++        }
++
++        const __m256 bsum = _mm256_add_ps(_mm256_add_ps(bsum0, bsum1), _mm256_add_ps(bsum2, bsum3));
++        const __m256 vd   = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
++        sumf = _mm256_fmadd_ps(bsum, vd, sumf);
++    }
++
++    *s = ts_hsum_f32_avx2(sumf);
++}
++
++static inline void ts_lm9_avx2_vec_dot_q8_K(int n, float * GGML_RESTRICT s, const block_ts_lm9 * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
++    float alpha = 0.0f;
++    const __m256i ulut   = ts_lm9_load_ulut_avx2(&alpha);
++    const __m256i nine   = _mm256_set1_epi16(9);
++    const __m128i mask0f = _mm_set1_epi8(0x0F);
++#if !TS_LM9_VNNI
++    const __m256i ones16 = _mm256_set1_epi16(1);
++#else
++    const int ones16 = 0; (void) ones16;
++#endif
++    const int nb = n / QK_TS_LM9;
++    float sumf = 0.0f;
++
++    for (int i = 0; i < nb; ++i) {
++        const int8_t * qy = y[i].qs;
++        __m256i acc = _mm256_setzero_si256();
++
++        // qs[0..31]: 32 u16 words -> 5 stages of 32 consecutive bytes
++        {
++            __m256i w0 = _mm256_loadu_si256((const __m256i *) (x[i].qs +  0));
++            __m256i w1 = _mm256_loadu_si256((const __m256i *) (x[i].qs + 16));
++            for (int l = 0; l < 5; ++l) {
++                const __m256i h0 = _mm256_mulhi_epu16(w0, nine);
++                const __m256i h1 = _mm256_mulhi_epu16(w1, nine);
++                if (l < 4) {
++                    w0 = _mm256_mullo_epi16(w0, nine);
++                    w1 = _mm256_mullo_epi16(w1, nine);
++                }
++                // packus_epi16 interleaves 128-bit lanes; permute4x64(0xD8) restores contiguous 0..31 order!
++                const __m256i d = _mm256_permute4x64_epi64(_mm256_packus_epi16(h0, h1), 0xD8);
++                const __m256i u = _mm256_shuffle_epi8(ulut, d);
++                const __m256i yv = _mm256_loadu_si256((const __m256i *) (qy + l * 32));
++                TS_LM9_DOT_I32(acc, u, yv, ones16);
++            }
++        }
++
++        // qs[32..47] (80 bytes = 5 x 16) + qh[0..7] (16 bytes) -> 3 pairs of 32 bytes at qy[160..255]
++        {
++            __m256i w = _mm256_loadu_si256((const __m256i *) (x[i].qs + 32));
++            __m128i d16[6];
++            for (int l = 0; l < 5; ++l) {
++                const __m256i h = _mm256_mulhi_epu16(w, nine);
++                if (l < 4) w = _mm256_mullo_epi16(w, nine);
++                d16[l] = _mm_packus_epi16(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
++            }
++            const __m128i qb = _mm_loadl_epi64((const __m128i *) x[i].qh);
++            const __m128i lo = _mm_and_si128(qb, mask0f);
++            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
++            d16[5] = _mm_unpacklo_epi64(lo, hi);
++
++            for (int p = 0; p < 3; ++p) {
++                const __m256i d = _mm256_set_m128i(d16[2 * p + 1], d16[2 * p]);
++                const __m256i u = _mm256_shuffle_epi8(ulut, d);
++                const __m256i yv = _mm256_loadu_si256((const __m256i *) (qy + 160 + p * 32));
++                TS_LM9_DOT_I32(acc, u, yv, ones16);
++            }
++        }
++
++        // Horizontal sum of 8 int32 lanes
++        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
++        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
++        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
++        int32_t isum = _mm_cvtsi128_si32(s4);
++
++        // Exact sum_y from y[i].bsums[0..15]
++        const __m256i bsum16 = _mm256_loadu_si256((const __m256i *) y[i].bsums);
++        const __m256i bsum32 = _mm256_madd_epi16(bsum16, _mm256_set1_epi16(1));
++        __m128i bs4 = _mm_add_epi32(_mm256_castsi256_si128(bsum32), _mm256_extracti128_si256(bsum32, 1));
++        bs4 = _mm_add_epi32(bs4, _mm_shuffle_epi32(bs4, 0x4E));
++        bs4 = _mm_add_epi32(bs4, _mm_shuffle_epi32(bs4, 0xB1));
++        const int32_t sum_y = _mm_cvtsi128_si32(bs4);
++
++        isum -= TS_LM9_GRID_M * sum_y;
++        sumf += (float) isum * (GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d * alpha);
++    }
++
++    *s = sumf;
++}
++
++#endif // defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 5bef40a..f15fab6 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -5,6 +5,7 @@
+ #include "binary-ops.h"
+ #include "simd-gemm.h"
+ #include "ggml.h"
++#include "quants.h"
+ #include "unary-ops.h"
+ #include "vec.h"
+ 
+@@ -482,7 +483,10 @@ static void ggml_compute_forward_dup_from_q(
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+     const ggml_type type = src0->type;
+-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
++    ggml_to_float_t const dequantize_row_q =
++        (type == GGML_TYPE_TS_PTQ1_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq1_0 :
++        (type == GGML_TYPE_TS_PTQ2_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq2_0 :
++        ggml_get_type_traits(type)->to_float;
+ 
+     size_t qk = ggml_blck_size(type);
+     const int64_t nr = ggml_nelements(src1) / qk;
+@@ -959,7 +963,10 @@ static void ggml_compute_forward_add1_q_f32(
+     GGML_TENSOR_UNARY_OP_LOCALS
+ 
+     const ggml_type type = src0->type;
+-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
++    ggml_to_float_t const dequantize_row_q =
++        (type == GGML_TYPE_TS_PTQ1_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq1_0 :
++        (type == GGML_TYPE_TS_PTQ2_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq2_0 :
++        ggml_get_type_traits(type)->to_float;
+     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(type)->from_float;
+ 
+     // we don't support permuted src0
+@@ -4871,7 +4878,10 @@ static void ggml_compute_forward_out_prod_q_f32(
+     const int nth = params->nth;
+ 
+     const ggml_type type = src0->type;
+-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
++    ggml_to_float_t const dequantize_row_q =
++        (type == GGML_TYPE_TS_PTQ1_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq1_0 :
++        (type == GGML_TYPE_TS_PTQ2_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq2_0 :
++        ggml_get_type_traits(type)->to_float;
+ 
+     GGML_ASSERT(ne02 == ne12);
+     GGML_ASSERT(ne03 == ne13);
+@@ -5423,7 +5433,10 @@ static void ggml_compute_forward_get_rows_q(
+     const int64_t nr = ggml_nelements(src1);
+ 
+     const ggml_type type = src0->type;
+-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
++    ggml_to_float_t const dequantize_row_q =
++        (type == GGML_TYPE_TS_PTQ1_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq1_0 :
++        (type == GGML_TYPE_TS_PTQ2_0) ? (ggml_to_float_t) ggml_cpu_dequantize_row_ts_ptq2_0 :
++        ggml_get_type_traits(type)->to_float;
+ 
+     assert(ne0  == nc);
+     assert(ne02 == ne11);
+diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
+index bc494c5..69bd2c2 100644
+--- a/ggml/src/ggml-cpu/quants.c
++++ b/ggml/src/ggml-cpu/quants.c
+@@ -598,7 +598,7 @@ void ggml_vec_dot_tq1_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
+ // TritSpeed v2 Reference Dot Products (Exact FP32 default + Q8_K reference)
+ // =========================================================================
+ 
+-void ggml_vec_dot_ts_lm9_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++void ggml_vec_dot_ts_lm9_f32_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(nrc == 1);
+     assert(n % QK_TS_LM9 == 0);
+     UNUSED(nrc);
+@@ -648,7 +648,7 @@ void ggml_vec_dot_ts_lm9_f32(int n, float * GGML_RESTRICT s, size_t bs, const vo
+     *s = sumf;
+ }
+ 
+-void ggml_vec_dot_ts_lm9_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++void ggml_vec_dot_ts_lm9_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(nrc == 1);
+     assert(n % QK_TS_LM9 == 0);
+     UNUSED(nrc);
+@@ -702,7 +702,7 @@ void ggml_vec_dot_ts_lm9_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
+     *s = sumf;
+ }
+ 
+-void ggml_vec_dot_ts_lm16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++void ggml_vec_dot_ts_lm16_f32_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(nrc == 1);
+     assert(n % QK_TS_LM16 == 0);
+     UNUSED(nrc);
+@@ -735,7 +735,7 @@ void ggml_vec_dot_ts_lm16_f32(int n, float * GGML_RESTRICT s, size_t bs, const v
+     *s = sumf;
+ }
+ 
+-void ggml_vec_dot_ts_lm16_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++void ggml_vec_dot_ts_lm16_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(nrc == 1);
+     assert(n % QK_TS_LM16 == 0);
+     UNUSED(nrc);
+@@ -772,6 +772,35 @@ void ggml_vec_dot_ts_lm16_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
+     *s = sumf;
+ }
+ 
++void ggml_cpu_dequantize_row_ts_ptq1_0_generic(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    dequantize_row_ts_ptq1_0((const block_ts_ptq1_0 *) x, y, k);
++}
++
++void ggml_cpu_dequantize_row_ts_ptq2_0_generic(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    dequantize_row_ts_ptq2_0((const block_ts_ptq2_0 *) x, y, k);
++}
++
++#if !defined(__x86_64__) && !defined(__i386__) && !defined(_M_IX86) && !defined(_M_X64)
++void ggml_vec_dot_ts_lm9_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    ggml_vec_dot_ts_lm9_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
++}
++void ggml_vec_dot_ts_lm9_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    ggml_vec_dot_ts_lm9_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
++}
++void ggml_vec_dot_ts_lm16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    ggml_vec_dot_ts_lm16_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
++}
++void ggml_vec_dot_ts_lm16_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    ggml_vec_dot_ts_lm16_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
++}
++void ggml_cpu_dequantize_row_ts_ptq1_0(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    ggml_cpu_dequantize_row_ts_ptq1_0_generic(x, y, k);
++}
++void ggml_cpu_dequantize_row_ts_ptq2_0(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    ggml_cpu_dequantize_row_ts_ptq2_0_generic(x, y, k);
++}
++#endif
++
+ static inline float ggml_ts_ptq1_0_dot_f32_block(const block_ts_ptq1_0 * x, const float * yb) {
+     static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+     const float d = GGML_CPU_FP16_TO_FP32(x->d);
+diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
+index 87add3f..e536429 100644
+--- a/ggml/src/ggml-cpu/quants.h
++++ b/ggml/src/ggml-cpu/quants.h
+@@ -78,6 +78,16 @@ GGML_API void ggml_vec_dot_ts_tp2_0_q8_K (int n, float * GGML_RESTRICT s, size_t
+ GGML_API void ggml_vec_dot_ts_ptq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ GGML_API void ggml_vec_dot_ts_ptq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ 
++GGML_API void ggml_vec_dot_ts_lm9_f32_generic   (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++GGML_API void ggml_vec_dot_ts_lm9_q8_K_generic  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++GGML_API void ggml_vec_dot_ts_lm16_f32_generic  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++GGML_API void ggml_vec_dot_ts_lm16_q8_K_generic (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++
++GGML_API void ggml_cpu_dequantize_row_ts_ptq1_0        (const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void ggml_cpu_dequantize_row_ts_ptq2_0        (const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void ggml_cpu_dequantize_row_ts_ptq1_0_generic(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void ggml_cpu_dequantize_row_ts_ptq2_0_generic(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++
+ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ void ggml_vec_dot_iq2_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ void ggml_vec_dot_iq2_s_q8_K  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 229354a..fb40d09 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -5839,6 +5839,290 @@ class tensor_traits_q2_0_ptq1a : public tensor_traits_base {
+         return 0;
+     }
+ };
++
++// TritSpeed v2: 8-row L1/L2-tiled AVX2/VNNI repacked traits for TS_LM9 (IS_LM16=false) and TS_LM16 (IS_LM16=true).
++// Supports BOTH 2D GGML_OP_MUL_MAT and 3D GGML_OP_MUL_MAT_ID (including -1 sentinel rows with 0 OOB reads).
++// Defaults to exact FP32-LUT AVX2 (TRITSPEED_FAST_INT8=0) and switches to saturation-free Int8-Grid
++// (M=61/64 non-VNNI AVX2, M=81/127 VNNI) when TRITSPEED_FAST_INT8=1 on the exact same repacked panel!
++template <bool IS_LM16>
++class tensor_traits_ts_repack_avx2 : public tensor_traits_base {
++    static constexpr enum ggml_type TS_TYPE = IS_LM16 ? GGML_TYPE_TS_LM16 : GGML_TYPE_TS_LM9;
++
++    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
++        GGML_UNUSED(n_threads);
++        if (op->op == GGML_OP_MUL_MAT) {
++            const int64_t ne10  = op->src[1]->ne[0];
++            const int64_t nrows = ggml_nelements(op->src[1]) / ne10;
++            const size_t  rb    = MAX(ggml_ts_avx2_q8k_row_bytes(ne10), (size_t) ne10 * sizeof(float));
++            size = rb * (size_t) nrows + 64u;
++            return true;
++        }
++        if (op->op == GGML_OP_MUL_MAT_ID) {
++            const int64_t ne02  = op->src[0]->ne[2];
++            const int64_t ne10  = op->src[1]->ne[0];
++            const int64_t ne11  = op->src[1]->ne[1];
++            const int64_t ne12  = op->src[1]->ne[2];
++            const int64_t n_ids = op->src[2]->ne[0];
++            const size_t  rb    = ggml_ts_avx2_q8k_row_bytes(ne10);
++            const size_t  act_b = GGML_PAD(rb * (size_t) (ne11 * ne12) + 64u, sizeof(int64_t));
++            const size_t  map_b = (size_t) ne02 * (size_t) (n_ids * ne12 + 1) * sizeof(int64_t);
++            size = act_b + map_b;
++            return true;
++        }
++        return false;
++    }
++
++    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
++        if (op->op == GGML_OP_MUL_MAT) {
++            return forward_mul_mat_ts(params, op);
++        }
++        if (op->op == GGML_OP_MUL_MAT_ID) {
++            return forward_mul_mat_id_ts(params, op);
++        }
++        return false;
++    }
++
++    bool forward_mul_mat_ts(struct ggml_compute_params * params, struct ggml_tensor * op) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * src1 = op->src[1];
++        ggml_tensor *       dst  = op;
++        GGML_TENSOR_BINARY_OP_LOCALS
++
++        const int ith = params->ith;
++        const int nth = params->nth;
++        GGML_ASSERT(src1->type == GGML_TYPE_F32);
++        GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
++        GGML_ASSERT(nb0 == sizeof(float));
++
++        const int64_t k      = ne00;
++        const int64_t rows   = ne01;
++        const int64_t m      = ne11;
++        const int64_t r2     = ne12 / ne02;
++        const int64_t r3     = ne13 / ne03;
++        const int64_t npanel = rows / 8;
++        const int64_t ld     = nb1 / sizeof(float);
++        const bool    fast_i8 = (ggml_ts_get_fast_int8() != 0);
++        const bool    strided = (nb10 != sizeof(float));
++        uint8_t *     wbase   = (uint8_t *) (((uintptr_t) params->wdata + 63u) & ~(uintptr_t) 63u);
++
++        if (fast_i8) {
++            const size_t  rb   = ggml_ts_avx2_q8k_row_bytes(k);
++            const int64_t nb   = k / 256;
++            const int64_t total_cols = m * ne12 * ne13;
++            for (int64_t col = ith; col < total_cols; col += nth) {
++                const int64_t i11 = col % m;
++                const int64_t t1  = col / m;
++                const int64_t i12 = t1 % ne12;
++                const int64_t i13 = t1 / ne12;
++                const char * col_ptr = (const char *) src1->data + i13 * nb13 + i12 * nb12 + i11 * nb11;
++                uint8_t    * dst_act = wbase + (size_t) col * rb;
++                if (strided) {
++                    ggml_ts_avx2_quantize_q8k_row_strided(col_ptr, nb10, k, dst_act);
++                } else {
++                    ggml_ts_avx2_quantize_q8k_row((const float *) col_ptr, k, dst_act);
++                }
++            }
++            ggml_barrier(params->threadpool);
++
++            const int64_t p0 = (ith * npanel) / nth;
++            const int64_t p1 = ((ith + 1) * npanel) / nth;
++            if (p0 < p1) {
++                for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                    const int64_t i03 = i13 / r3;
++                    for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                        const int64_t i02 = i12 / r2;
++                        const void * src0_slice = (const char *) src0->data + (size_t) i03 * nb03 + (size_t) i02 * nb02;
++                        const uint8_t * acts = wbase + (size_t) ((i13 * ne12 + i12) * m) * rb;
++                        float * out = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2);
++                        if (m == 1) {
++                            if constexpr (IS_LM16) ggml_ts_lm16_avx2_panels_q8k(src0_slice, k, acts, out, p0, p1);
++                            else                   ggml_ts_lm9_avx2_panels_q8k (src0_slice, k, acts, out, p0, p1);
++                        } else {
++                            if constexpr (IS_LM16) ggml_ts_lm16_avx2_panels_m_q8k(src0_slice, k, acts, nb, m, p0, p1, out, ld);
++                            else                   ggml_ts_lm9_avx2_panels_m_q8k (src0_slice, k, acts, nb, m, p0, p1, out, ld);
++                        }
++                    }
++                }
++            }
++            return true;
++        }
++
++        // Exact FP32-LUT AVX2 path on the repacked 8-row panels (batched up to 4 tokens per panel pass)
++        const size_t f32_rb = (size_t) k * sizeof(float);
++        if (strided) {
++            const int64_t total_cols = m * ne12 * ne13;
++            for (int64_t col = ith; col < total_cols; col += nth) {
++                const int64_t i11 = col % m;
++                const int64_t t1  = col / m;
++                const int64_t i12 = t1 % ne12;
++                const int64_t i13 = t1 / ne12;
++                const char * col_ptr = (const char *) src1->data + i13 * nb13 + i12 * nb12 + i11 * nb11;
++                float * dst_f = (float *) (wbase + (size_t) col * f32_rb);
++                for (int64_t j = 0; j < k; ++j) {
++                    dst_f[j] = *(const float *) (col_ptr + (size_t) j * nb10);
++                }
++            }
++            ggml_barrier(params->threadpool);
++        }
++
++        const int64_t p0 = (ith * npanel) / nth;
++        const int64_t p1 = ((ith + 1) * npanel) / nth;
++        if (p0 < p1) {
++            for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                const int64_t i03 = i13 / r3;
++                for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                    const int64_t i02 = i12 / r2;
++                    const void * src0_slice = (const char *) src0->data + (size_t) i03 * nb03 + (size_t) i02 * nb02;
++                    for (int64_t t = 0; t < m; ) {
++                        const int nt = (int) ((m - t) < 4 ? (m - t) : 4);
++                        const float * xp[4];
++                        float       * op[4];
++                        for (int j = 0; j < nt; ++j) {
++                            const int64_t col = (i13 * ne12 + i12) * m + (t + j);
++                            xp[j] = strided
++                                ? (const float *) (wbase + (size_t) col * f32_rb)
++                                : (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12 + (t + j) * nb11);
++                            op[j] = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2 + (t + j) * nb1);
++                        }
++                        if constexpr (IS_LM16) ggml_ts_lm16_avx2_panels_ptrs_f32(src0_slice, k, xp, op, nt, p0, p1);
++                        else                   ggml_ts_lm9_avx2_panels_ptrs_f32 (src0_slice, k, xp, op, nt, p0, p1);
++                        t += nt;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    bool forward_mul_mat_id_ts(struct ggml_compute_params * params, struct ggml_tensor * op) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * src1 = op->src[1];
++        const ggml_tensor * ids  = op->src[2];
++        ggml_tensor *       dst  = op;
++        GGML_TENSOR_BINARY_OP_LOCALS
++
++        const int ith = params->ith;
++        const int nth = params->nth;
++
++        GGML_ASSERT(src1->type == GGML_TYPE_F32);
++        GGML_ASSERT(nb00 == ggml_type_size(src0->type));
++        GGML_ASSERT(nb10 == sizeof(float));
++        GGML_ASSERT(nb0  == sizeof(float));
++        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne3 == 1);
++
++        const int64_t k      = ne00;
++        const int64_t rows   = ne01;
++        const int64_t npanel = rows / 8;
++        const int     n_ids  = (int) ids->ne[0];
++        const int     n_as   = (int) ne02;
++        const bool    fast_i8 = (ggml_ts_get_fast_int8() != 0);
++
++        struct mmid_row_mapping {
++            int32_t i1;
++            int32_t i2;
++        };
++
++        const size_t rb    = ggml_ts_avx2_q8k_row_bytes(k);
++        const size_t nbw1  = rb;
++        const size_t nbw2  = nbw1 * (size_t) ne11;
++        const size_t act_b = GGML_PAD(nbw2 * (size_t) ne12 + 64u, sizeof(int64_t));
++
++        uint8_t * acts_base = (uint8_t *) (((uintptr_t) params->wdata + 63u) & ~(uintptr_t) 63u);
++        int64_t * matrix_row_counts = (int64_t *) ((char *) params->wdata + act_b);
++        mmid_row_mapping * matrix_rows = (mmid_row_mapping *) (matrix_row_counts + n_as);
++
++        if (fast_i8) {
++            for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
++                    const float * xp = (const float *) ((const char *) src1->data + i12 * nb12 + i11 * nb11);
++                    ggml_ts_avx2_quantize_q8k_row(xp, k, acts_base + (size_t) i12 * nbw2 + (size_t) i11 * nbw1);
++                }
++            }
++        }
++
++#define TS_MMID_ROW(row_id, idx) matrix_rows[(size_t)(row_id) * (size_t)(n_ids * ne12) + (size_t)(idx)]
++
++        if (ith == 0) {
++            memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
++            for (int32_t iid1 = 0; iid1 < (int32_t) ids->ne[1]; ++iid1) {
++                for (int32_t id = 0; id < n_ids; ++id) {
++                    const int32_t i02 =
++                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
++                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
++                    if (i02 == -1) {
++                        memset((char *) dst->data + (size_t) id * nb1 + (size_t) iid1 * nb2, 0, (size_t) ne0 * sizeof(float));
++                        continue;
++                    }
++                    TS_MMID_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
++                    matrix_row_counts[i02] += 1;
++                }
++            }
++        }
++
++        ggml_barrier(params->threadpool);
++
++        const int64_t p0 = (ith * npanel) / nth;
++        const int64_t p1 = ((ith + 1) * npanel) / nth;
++        if (p0 < p1) {
++            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
++                const int64_t cne1 = matrix_row_counts[cur_a];
++                if (cne1 == 0) continue;
++                const char * src0_cur = (const char *) src0->data + (size_t) cur_a * nb02;
++                for (int64_t ir1 = 0; ir1 < cne1; ) {
++                    const int nt = (int) ((cne1 - ir1) < 4 ? (cne1 - ir1) : 4);
++                    float * dst_ptrs[4];
++                    if (fast_i8) {
++                        const void * act_ptrs[4];
++                        for (int j = 0; j < nt; ++j) {
++                            const mmid_row_mapping rm = TS_MMID_ROW(cur_a, ir1 + j);
++                            const int64_t id  = rm.i1;
++                            const int64_t i11 = id % ne11;
++                            const int64_t i12 = rm.i2;
++                            dst_ptrs[j] = (float *) ((char *) dst->data + (size_t) id * nb1 + (size_t) i12 * nb2);
++                            act_ptrs[j] = acts_base + (size_t) i12 * nbw2 + (size_t) i11 * nbw1;
++                        }
++                        if constexpr (IS_LM16) ggml_ts_lm16_avx2_panels_ptrs_q8k(src0_cur, k, act_ptrs, dst_ptrs, nt, p0, p1);
++                        else                   ggml_ts_lm9_avx2_panels_ptrs_q8k (src0_cur, k, act_ptrs, dst_ptrs, nt, p0, p1);
++                    } else {
++                        const float * x_ptrs[4];
++                        for (int j = 0; j < nt; ++j) {
++                            const mmid_row_mapping rm = TS_MMID_ROW(cur_a, ir1 + j);
++                            const int64_t id  = rm.i1;
++                            const int64_t i11 = id % ne11;
++                            const int64_t i12 = rm.i2;
++                            dst_ptrs[j] = (float *) ((char *) dst->data + (size_t) id * nb1 + (size_t) i12 * nb2);
++                            x_ptrs[j]   = (const float *) ((const char *) src1->data + (size_t) i12 * nb12 + (size_t) i11 * nb11);
++                        }
++                        if constexpr (IS_LM16) ggml_ts_lm16_avx2_panels_ptrs_f32(src0_cur, k, x_ptrs, dst_ptrs, nt, p0, p1);
++                        else                   ggml_ts_lm9_avx2_panels_ptrs_f32 (src0_cur, k, x_ptrs, dst_ptrs, nt, p0, p1);
++                    }
++                    ir1 += nt;
++                }
++            }
++        }
++#undef TS_MMID_ROW
++        return true;
++    }
++
++    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
++        GGML_ASSERT(t->type == TS_TYPE);
++        const int64_t k        = t->ne[0];
++        const int64_t rows     = t->ne[1];
++        const int64_t n_slices = t->ne[2] * t->ne[3];
++        if (k % 256 != 0 || rows % 8 != 0) {
++            return -1;
++        }
++        const size_t slice_bytes = (size_t) rows * (size_t) (k / 256) * ggml_type_size(TS_TYPE);
++        GGML_ASSERT(data_size == slice_bytes * (size_t) n_slices);
++        for (int64_t sl = 0; sl < n_slices; ++sl) {
++            const char * src_sl = (const char *) data    + (size_t) sl * slice_bytes;
++            char       * dst_sl = (char *)       t->data + (size_t) sl * slice_bytes;
++            if constexpr (IS_LM16) ggml_ts_lm16_avx2_repack_slice(src_sl, dst_sl, rows, k);
++            else                   ggml_ts_lm9_avx2_repack_slice (src_sl, dst_sl, rows, k);
++        }
++        return 0;
++    }
++};
+ #endif // (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+ 
+ }  // namespace ggml::cpu::repack
+@@ -5855,6 +6139,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+ #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+     static const ggml::cpu::repack::tensor_traits_q2_0_ptq1a                        q2_0_ptq1a;
+     static const ggml::cpu::repack::tensor_traits_q2_0_ptq1a_fallback               q2_0_ptq1a_fallback;
++    static const ggml::cpu::repack::tensor_traits_ts_repack_avx2<false>             ts_lm9_avx2;
++    static const ggml::cpu::repack::tensor_traits_ts_repack_avx2<true>              ts_lm16_avx2;
+ #endif
+ 
+     // instance for Q4
+@@ -6120,6 +6406,22 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+                 return &q2_0_4x8_q8_0;
+             }
+         }
++    } else if (cur->type == GGML_TYPE_TS_LM9) {
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c()) {
++            if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK_TS_LM9 == 0) {
++                return &ts_lm9_avx2;
++            }
++        }
++#endif
++    } else if (cur->type == GGML_TYPE_TS_LM16) {
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c()) {
++            if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK_TS_LM16 == 0) {
++                return &ts_lm16_avx2;
++            }
++        }
++#endif
+     }
+ 
+     return nullptr;
+@@ -6186,7 +6488,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
+         if (    op->op == GGML_OP_MUL_MAT &&
+                 op->src[0]->buffer &&
+-                (ggml_n_dims(op->src[0]) == 2) &&
++                (ggml_n_dims(op->src[0]) == 2 ||
++                 op->src[0]->type == GGML_TYPE_TS_LM9 ||
++                 op->src[0]->type == GGML_TYPE_TS_LM16) &&
+                 op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() &&
+                 ggml_repack_get_optimal_repack_type(op->src[0])
+                 ) {
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index 78209e5..5927bda 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -282,6 +282,24 @@ void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
+ void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ #endif
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++void   ggml_ts_lm9_avx2_repack_slice       (const void * src, void * dst, int64_t rows, int64_t k);
++void   ggml_ts_lm16_avx2_repack_slice      (const void * src, void * dst, int64_t rows, int64_t k);
++size_t ggml_ts_avx2_q8k_row_bytes          (int64_t k);
++void   ggml_ts_avx2_quantize_q8k_row       (const float * x, int64_t k, void * out);
++void   ggml_ts_avx2_quantize_q8k_row_strided(const char * x_ptr, size_t nb0, int64_t k, void * out);
++void   ggml_ts_lm9_avx2_panels_q8k         (const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1);
++void   ggml_ts_lm9_avx2_panels_m_q8k       (const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld);
++void   ggml_ts_lm9_avx2_panels_ptrs_q8k    (const void * packed, int64_t k, const void * const * act_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1);
++void   ggml_ts_lm9_avx2_panels_f32         (const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1);
++void   ggml_ts_lm9_avx2_panels_ptrs_f32    (const void * packed, int64_t k, const float * const * x_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1);
++void   ggml_ts_lm16_avx2_panels_q8k        (const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1);
++void   ggml_ts_lm16_avx2_panels_m_q8k      (const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld);
++void   ggml_ts_lm16_avx2_panels_ptrs_q8k   (const void * packed, int64_t k, const void * const * act_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1);
++void   ggml_ts_lm16_avx2_panels_f32        (const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1);
++void   ggml_ts_lm16_avx2_panels_ptrs_f32   (const void * packed, int64_t k, const float * const * x_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1);
++#endif
++
+ #if defined(__cplusplus)
+ } // extern "C"
+ #endif
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 30d82ce..82cbb4a 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -2518,8 +2518,10 @@ static float  g_ts_lm9_cb[9] = {
+     -2.2515f, -1.4738f, -0.9171f, -0.4424f, 0.0f,
+      0.4424f,  0.9171f,  1.4738f,  2.2515f
+ };
+-static int8_t g_ts_lm9_lut_i8[9] = { -81, -53, -33, -16, 0, 16, 33, 53, 81 };
+-static float  g_ts_lm9_alpha_f32 = 0.027795203f;
++static int8_t g_ts_lm9_lut_i8[9]     = { -81, -53, -33, -16, 0, 16, 33, 53, 81 };
++static float  g_ts_lm9_alpha_f32     = 0.027795203f;
++static int8_t g_ts_lm9_lut_i8_m61[9] = { -61, -40, -25, -12, 0, 12, 25, 40, 61 };
++static float  g_ts_lm9_alpha_m61_f32 = 0.036868604f;
+ 
+ static float  g_ts_lm16_cb[16] = {
+     -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9424f, -0.6568f, -0.3881f, -0.1284f,
+@@ -2530,6 +2532,23 @@ static int8_t g_ts_lm16_lut_i8[16] = {
+        6,  18,  31,  44,  58,  75,  96, 127
+ };
+ static float  g_ts_lm16_alpha_f32 = 0.021533250f;
++static int8_t g_ts_lm16_lut_i8_m64[16] = {
++    -64, -48, -38, -29, -22, -15, -9, -3,
++      3,   9,  15,  22,  29,  38, 48, 64
++};
++static float  g_ts_lm16_alpha_m64_f32 = 0.042869580f;
++#if defined(_MSC_VER)
++#include <windows.h>
++static volatile LONG g_ts_fast_int8_override  = -1;
++static volatile LONG g_ts_fast_int8_env_cache = -1;
++static inline int ts_atomic_load_i32(volatile LONG * p) { return (int) InterlockedCompareExchange(p, 0, 0); }
++static inline void ts_atomic_store_i32(volatile LONG * p, int v) { InterlockedExchange(p, (LONG) v); }
++#else
++static int g_ts_fast_int8_override  = -1;
++static int g_ts_fast_int8_env_cache = -1;
++static inline int ts_atomic_load_i32(const int * p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
++static inline void ts_atomic_store_i32(int * p, int v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
++#endif
+ 
+ static void ts_recompute_q8_lut(const float * cb, int n, int max_q, int8_t * lut_out, float * alpha_out) {
+     float amax = 0.0f;
+@@ -2561,6 +2580,7 @@ void ggml_ts_set_codebook_lm9(const float * cb9) {
+         g_ts_lm9_cb[i] = src[i];
+     }
+     ts_recompute_q8_lut(g_ts_lm9_cb, 9, 81, g_ts_lm9_lut_i8, &g_ts_lm9_alpha_f32);
++    ts_recompute_q8_lut(g_ts_lm9_cb, 9, 61, g_ts_lm9_lut_i8_m61, &g_ts_lm9_alpha_m61_f32);
+ }
+ 
+ void ggml_ts_set_codebook_lm16(const float * cb16) {
+@@ -2569,6 +2589,7 @@ void ggml_ts_set_codebook_lm16(const float * cb16) {
+         g_ts_lm16_cb[i] = src[i];
+     }
+     ts_recompute_q8_lut(g_ts_lm16_cb, 16, 127, g_ts_lm16_lut_i8, &g_ts_lm16_alpha_f32);
++    ts_recompute_q8_lut(g_ts_lm16_cb, 16,  64, g_ts_lm16_lut_i8_m64, &g_ts_lm16_alpha_m64_f32);
+ }
+ 
+ const float * ggml_ts_get_codebook_lm9(void) {
+@@ -2594,6 +2615,34 @@ void ggml_ts_get_lm16_q8_lut(int8_t lut_out[16], float * alpha_out) {
+     if (alpha_out) *alpha_out = g_ts_lm16_alpha_f32;
+ }
+ 
++void ggml_ts_get_lm9_q8_lut_m61(int8_t lut_out[9], float * alpha_out) {
++    for (int i = 0; i < 9; ++i) lut_out[i] = g_ts_lm9_lut_i8_m61[i];
++    if (alpha_out) *alpha_out = g_ts_lm9_alpha_m61_f32;
++}
++
++void ggml_ts_get_lm16_q8_lut_m64(int8_t lut_out[16], float * alpha_out) {
++    for (int i = 0; i < 16; ++i) lut_out[i] = g_ts_lm16_lut_i8_m64[i];
++    if (alpha_out) *alpha_out = g_ts_lm16_alpha_m64_f32;
++}
++
++void ggml_ts_set_fast_int8(int mode) {
++    ts_atomic_store_i32(&g_ts_fast_int8_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_fast_int8(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_fast_int8_override);
++    if (ov >= 0) {
++        return ov;
++    }
++    int cached = ts_atomic_load_i32(&g_ts_fast_int8_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_FAST_INT8");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_fast_int8_env_cache, cached);
++    }
++    return cached;
++}
++
+ static inline uint16_t ggml_ts_lm9_pack5(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
+     const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
+                        (uint32_t)d3 * 9u + (uint32_t)d4;
+-- 
+2.56.0
+

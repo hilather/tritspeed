@@ -1,0 +1,1642 @@
+From 4daa8b687312a942d342658139977ed1182d720b Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:42:19 -0500
+Subject: [PATCH 16/16] tests: add test-tritspeed-v2-simd verification and live
+ benchmark suite
+
+---
+ tests/CMakeLists.txt             |    2 +
+ tests/test-tritspeed-v2-simd.cpp | 1608 ++++++++++++++++++++++++++++++
+ 2 files changed, 1610 insertions(+)
+ create mode 100644 tests/test-tritspeed-v2-simd.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 073116d..5d6e231 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -412,6 +412,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     set_tests_properties(test-openset-opt-fast6 PROPERTIES ENVIRONMENT "TRITSPEED_FAST=6")
+     llama_build_and_test(test-tritspeed-v2.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     target_include_directories(test-tritspeed-v2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
++    llama_build_and_test(test-tritspeed-v2-simd.cpp  LABEL "main behavior backend"  LINK llama ggml)
++    target_include_directories(test-tritspeed-v2-simd PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-tritspeed-v2-simd.cpp b/tests/test-tritspeed-v2-simd.cpp
+new file mode 100644
+index 0000000..f85ba93
+--- /dev/null
++++ b/tests/test-tritspeed-v2-simd.cpp
+@@ -0,0 +1,1608 @@
++// test-tritspeed-v2-simd.cpp: Comprehensive verification & live microbenchmark suite for
++// TritSpeed v2 PR 3 (x86 AVX2/VNNI repack & SIMD, Arm NEON/SVE2 math proof, K6 radix-8 FWHT,
++// and provably exact Cauchy-Schwarz SVD lm_head TSSVDLH2).
++
++#include "ggml.h"
++#include "ggml-impl.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-quants.h"
++#include "ggml-cpu/quants.h"
++#include "ggml-cpu/ops.h"
++#include "llama.h"
++#include "llama-ts-svd-lmhead.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#define CHECK(cond, ...) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL [%s:%d]: ", __FILE__, __LINE__); \
++        fprintf(stderr, __VA_ARGS__); \
++        fprintf(stderr, "\n"); \
++        return 1; \
++    } \
++} while (0)
++
++static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_t cpu) {
++    ggml_backend_dev_t dev = ggml_backend_get_device(cpu);
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++    if (!get_extra_bufts) return nullptr;
++    for (ggml_backend_buffer_type_t * b = get_extra_bufts(dev); b && *b; ++b) {
++        if (std::strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
++            return *b;
++        }
++    }
++    return nullptr;
++}
++
++// Probe the live compiled ggml-cpu backend (which may have different ISA flags than this test TU!)
++static bool ts_probe_repack_supported(ggml_backend_t cpu, enum ggml_type wtype) {
++    ggml_backend_buffer_type_t repack_buft = find_repack_buft(cpu);
++    if (!repack_buft) return false;
++    ggml_init_params ip { ggml_tensor_overhead() * 4 + 512, nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, 256, 8);
++    ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(repack_buft, ggml_nbytes(tw));
++    bool ok = false;
++    if (bw != nullptr) {
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        ok = (tw->extra != nullptr);
++        ggml_backend_buffer_free(bw);
++    }
++    ggml_free(ctx);
++    return ok;
++}
++
++static double now_us() {
++    using clock = std::chrono::steady_clock;
++    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
++}
++
++static inline uint16_t pack5_lm9(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
++    const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
++                       (uint32_t)d3 * 9u + (uint32_t)d4;
++    return (uint16_t)((v * 65536u + 59048u) / 59049u);
++}
++
++static uint32_t test_crc32c(const uint8_t * data, size_t len) {
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; ++i) {
++        crc ^= data[i];
++        for (int b = 0; b < 8; ++b) {
++            crc = (crc & 1u) ? ((crc >> 1) ^ 0x82F63B78u) : (crc >> 1);
++        }
++    }
++    return ~crc;
++}
++
++static uint16_t ceil_fp16(float x) {
++    if (x <= 0.0f) return ggml_fp32_to_fp16(0.0f);
++    uint16_t h = (uint16_t) ggml_fp32_to_fp16(x);
++    if (ggml_fp16_to_fp32((ggml_fp16_t) h) < x && (h & 0x7FFFu) < 0x7BFFu) {
++        ++h;
++    }
++    return h;
++}
++
++// =========================================================================
++// 1. Exhaustive 0/59,049 & 0/65,536 Mathematical Proof of Arm NEON
++//    1-XOR-on-load + 0-XOR Odd-Radix `vqdmulhq_s16` Base-9 Unpack
++// =========================================================================
++
++static inline int16_t emu_vqdmulhq_s16(int16_t a, int16_t b) {
++    if (a == INT16_MIN && b == INT16_MIN) return INT16_MAX;
++    const int32_t prod = 2 * (int32_t) a * (int32_t) b;
++    return (int16_t) (prod >> 16);
++}
++
++static int test_arm_neon_vqdmulhq_exhaustive() {
++    int errs_59049 = 0;
++    for (uint8_t d0 = 0; d0 < 9; ++d0)
++    for (uint8_t d1 = 0; d1 < 9; ++d1)
++    for (uint8_t d2 = 0; d2 < 9; ++d2)
++    for (uint8_t d3 = 0; d3 < 9; ++d3)
++    for (uint8_t d4 = 0; d4 < 9; ++d4) {
++        const uint16_t w = pack5_lm9(d0, d1, d2, d3, d4);
++        int16_t s = (int16_t) (w ^ 0x8000u);
++        uint8_t got[5];
++        for (int st = 0; st < 5; ++st) {
++            const int16_t h = emu_vqdmulhq_s16(s, 9);
++            got[st] = (uint8_t) ((h + 9) >> 1);
++            if (st < 4) s = (int16_t) ((uint16_t) s * 9u);
++        }
++        if (got[0] != d0 || got[1] != d1 || got[2] != d2 || got[3] != d3 || got[4] != d4) {
++            ++errs_59049;
++        }
++    }
++    CHECK(errs_59049 == 0, "Arm NEON 1-XOR vqdmulhq_s16 failed on %d/59049 tuples!", errs_59049);
++
++    int errs_65536 = 0;
++    for (uint32_t wu = 0; wu < 65536u; ++wu) {
++        uint32_t ref_w = wu;
++        int16_t  s     = (int16_t) (wu ^ 0x8000u);
++        for (int st = 0; st < 5; ++st) {
++            const uint32_t p = ref_w * 9u;
++            const uint8_t ref_d = (uint8_t) (p >> 16);
++            ref_w = p & 0xFFFFu;
++
++            const int16_t h = emu_vqdmulhq_s16(s, 9);
++            const uint8_t got_d = (uint8_t) ((h + 9) >> 1);
++            if (st < 4) s = (int16_t) ((uint16_t) s * 9u);
++
++            if (got_d != ref_d) ++errs_65536;
++        }
++    }
++    CHECK(errs_65536 == 0, "Arm NEON 1-XOR vqdmulhq_s16 mismatched unsigned on %d/65536 words!", errs_65536);
++
++    printf("[PASS] test_arm_neon_vqdmulhq_exhaustive (0/59049 tuples, 0/65536 u16 words, 1-XOR + 0-XOR loop PROVEN)\n");
++    return 0;
++}
++
++// =========================================================================
++// 2. Worst-Case Saturation-Free Verification (vec_dot + repacked M=1/4 + qh>=9)
++// =========================================================================
++
++static int test_saturation_free_extreme_inputs() {
++    const int n  = 2048;
++    const int nb = n / 256;
++
++    // 2a. TS_LM9 vec_dot extreme: all digits = 8 or 0, activations = ALL +127 AND ALL -128
++    {
++        std::vector<block_ts_lm9> w_pos(nb), w_neg(nb);
++        const uint16_t q8 = pack5_lm9(8, 8, 8, 8, 8);
++        const uint16_t q0 = pack5_lm9(0, 0, 0, 0, 0);
++        for (int b = 0; b < nb; ++b) {
++            w_pos[b].d = ggml_fp32_to_fp16(1.0f);
++            w_neg[b].d = ggml_fp32_to_fp16(1.0f);
++            for (int m = 0; m < 48; ++m) { w_pos[b].qs[m] = q8; w_neg[b].qs[m] = q0; }
++            for (int j = 0; j <  8; ++j) { w_pos[b].qh[j] = 0x88u; w_neg[b].qh[j] = 0x00u; }
++        }
++
++        int8_t lut_hi[9], lut_lo[9];
++        float alpha_hi = 0.0f, alpha_lo = 0.0f;
++        ggml_ts_get_lm9_q8_lut    (lut_hi, &alpha_hi); // M=81 (VNNI / Arm64 / generic)
++        ggml_ts_get_lm9_q8_lut_m61(lut_lo, &alpha_lo); // M=61 (non-VNNI x86 AVX2)
++        const int8_t test_yvals[2] = { 127, -128 };
++        for (int yi = 0; yi < 2; ++yi) {
++            const int8_t yv = test_yvals[yi];
++            std::vector<block_q8_K> y(nb);
++            for (int b = 0; b < nb; ++b) {
++                y[b].d = 1.0f;
++                std::memset(y[b].qs, yv, 256);
++                for (int k = 0; k < 16; ++k) y[b].bsums[k] = (int16_t) (16 * (int) yv);
++            }
++            float got_pos = 0.0f, got_neg = 0.0f;
++            ggml_vec_dot_ts_lm9_q8_K(n, &got_pos, 0, w_pos.data(), 0, y.data(), 0, 1);
++            ggml_vec_dot_ts_lm9_q8_K(n, &got_neg, 0, w_neg.data(), 0, y.data(), 0, 1);
++
++            const double exp_pos_hi = (double) n * (double) lut_hi[8] * (double) yv * (double) alpha_hi;
++            const double exp_neg_hi = (double) n * (double) lut_hi[0] * (double) yv * (double) alpha_hi;
++            const double exp_pos_lo = (double) n * (double) lut_lo[8] * (double) yv * (double) alpha_lo;
++            const double exp_neg_lo = (double) n * (double) lut_lo[0] * (double) yv * (double) alpha_lo;
++            const bool ok_hi = (std::fabs((double) got_pos - exp_pos_hi) / (std::fabs(exp_pos_hi) + 1e-6) < 1e-5) &&
++                               (std::fabs((double) got_neg - exp_neg_hi) / (std::fabs(exp_neg_hi) + 1e-6) < 1e-5);
++            const bool ok_lo = (std::fabs((double) got_pos - exp_pos_lo) / (std::fabs(exp_pos_lo) + 1e-6) < 1e-5) &&
++                               (std::fabs((double) got_neg - exp_neg_lo) / (std::fabs(exp_neg_lo) + 1e-6) < 1e-5);
++            CHECK(ok_hi || ok_lo,
++                  "TS_LM9 saturation detected at y=%d: pos=%g(exp81=%g/exp61=%g) neg=%g(exp81=%g/exp61=%g)",
++                  (int) yv, got_pos, exp_pos_hi, exp_pos_lo, got_neg, exp_neg_hi, exp_neg_lo);
++        }
++
++        // Corrupted qh nibbles (>= 9) must sanitize to index 4 (cb[4]) matching generic!
++        std::vector<block_ts_lm9> w_bad = w_pos;
++        for (int b = 0; b < nb; ++b) {
++            for (int j = 0; j < 8; ++j) w_bad[b].qh[j] = (uint8_t) (0x9Fu - (j & 3));
++        }
++        std::vector<float> y_f32((size_t) n, 0.75f);
++        float s_ref = 0.0f, s_got = 0.0f;
++        ggml_vec_dot_ts_lm9_f32_generic(n, &s_ref, 0, w_bad.data(), 0, y_f32.data(), 0, 1);
++        ggml_vec_dot_ts_lm9_f32        (n, &s_got, 0, w_bad.data(), 0, y_f32.data(), 0, 1);
++        CHECK(std::fabs(s_got - s_ref) <= 1e-5f * (std::fabs(s_ref) + 1.0f),
++              "TS_LM9 qh>=9 sanitization mismatch: got=%.6f ref=%.6f", s_got, s_ref);
++    }
++
++    // 2b. TS_LM16 vec_dot extreme: all nibbles = 15 or 0, activations = ALL +127 AND ALL -128
++    {
++        std::vector<block_ts_lm16> w_pos(nb), w_neg(nb);
++        for (int b = 0; b < nb; ++b) {
++            w_pos[b].d = ggml_fp32_to_fp16(1.0f);
++            w_neg[b].d = ggml_fp32_to_fp16(1.0f);
++            std::memset(w_pos[b].qs, 0xFFu, 128);
++            std::memset(w_neg[b].qs, 0x00u, 128);
++        }
++
++        int8_t lut_hi[16], lut_lo[16];
++        float alpha_hi = 0.0f, alpha_lo = 0.0f;
++        ggml_ts_get_lm16_q8_lut    (lut_hi, &alpha_hi); // M=127 (VNNI / Arm64 / generic)
++        ggml_ts_get_lm16_q8_lut_m64(lut_lo, &alpha_lo); // M=64  (non-VNNI x86 AVX2)
++        const int8_t test_yvals[2] = { 127, -128 };
++        for (int yi = 0; yi < 2; ++yi) {
++            const int8_t yv = test_yvals[yi];
++            std::vector<block_q8_K> y(nb);
++            for (int b = 0; b < nb; ++b) {
++                y[b].d = 1.0f;
++                std::memset(y[b].qs, yv, 256);
++                for (int k = 0; k < 16; ++k) y[b].bsums[k] = (int16_t) (16 * (int) yv);
++            }
++            float got_pos = 0.0f, got_neg = 0.0f;
++            ggml_vec_dot_ts_lm16_q8_K(n, &got_pos, 0, w_pos.data(), 0, y.data(), 0, 1);
++            ggml_vec_dot_ts_lm16_q8_K(n, &got_neg, 0, w_neg.data(), 0, y.data(), 0, 1);
++
++            const double exp_pos_hi = (double) n * (double) lut_hi[15] * (double) yv * (double) alpha_hi;
++            const double exp_neg_hi = (double) n * (double) lut_hi[0]  * (double) yv * (double) alpha_hi;
++            const double exp_pos_lo = (double) n * (double) lut_lo[15] * (double) yv * (double) alpha_lo;
++            const double exp_neg_lo = (double) n * (double) lut_lo[0]  * (double) yv * (double) alpha_lo;
++            const bool ok_hi = (std::fabs((double) got_pos - exp_pos_hi) / (std::fabs(exp_pos_hi) + 1e-6) < 1e-5) &&
++                               (std::fabs((double) got_neg - exp_neg_hi) / (std::fabs(exp_neg_hi) + 1e-6) < 1e-5);
++            const bool ok_lo = (std::fabs((double) got_pos - exp_pos_lo) / (std::fabs(exp_pos_lo) + 1e-6) < 1e-5) &&
++                               (std::fabs((double) got_neg - exp_neg_lo) / (std::fabs(exp_neg_lo) + 1e-6) < 1e-5);
++            CHECK(ok_hi || ok_lo,
++                  "TS_LM16 saturation detected at y=%d: pos=%g(exp127=%g/exp64=%g) neg=%g(exp127=%g/exp64=%g)",
++                  (int) yv, got_pos, exp_pos_hi, exp_pos_lo, got_neg, exp_neg_hi, exp_neg_lo);
++        }
++    }
++
++    // 2c. Repacked panels_q8k extreme saturation test (M=1 AND M=4, all-max/min weights, all +/-127 activations)
++    {
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(cpu, 2);
++        ggml_backend_buffer_type_t repack_buft = find_repack_buft(cpu);
++        ggml_backend_buffer_type_t host_buft   = ggml_backend_cpu_buffer_type();
++        if (ts_probe_repack_supported(cpu, GGML_TYPE_TS_LM9)) {
++        CHECK(repack_buft != nullptr, "CPU_REPACK not found");
++
++        for (enum ggml_type wtype : { GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 }) {
++            const int64_t K = 1024, N = 16;
++            const size_t rb = ggml_row_size(wtype, K);
++            std::vector<uint8_t> w_q(rb * (size_t) N);
++            if (wtype == GGML_TYPE_TS_LM9) {
++                const uint16_t q8 = pack5_lm9(8, 8, 8, 8, 8);
++                const uint16_t q0 = pack5_lm9(0, 0, 0, 0, 0);
++                for (int64_t r = 0; r < N; ++r) {
++                    block_ts_lm9 * row = (block_ts_lm9 *) (w_q.data() + (size_t) r * rb);
++                    for (int64_t b = 0; b < K / 256; ++b) {
++                        row[b].d = ggml_fp32_to_fp16(1.0f);
++                        for (int m = 0; m < 48; ++m) row[b].qs[m] = (r & 1) ? q0 : q8;
++                        for (int j = 0; j <  8; ++j) row[b].qh[j] = (r & 1) ? 0x00u : 0x88u;
++                    }
++                }
++            } else {
++                for (int64_t r = 0; r < N; ++r) {
++                    block_ts_lm16 * row = (block_ts_lm16 *) (w_q.data() + (size_t) r * rb);
++                    for (int64_t b = 0; b < K / 256; ++b) {
++                        row[b].d = ggml_fp32_to_fp16(1.0f);
++                        std::memset(row[b].qs, (r & 1) ? 0x00u : 0xFFu, 128);
++                    }
++                }
++            }
++            const float * cb = (wtype == GGML_TYPE_TS_LM9) ? ggml_ts_get_codebook_lm9() : ggml_ts_get_codebook_lm16();
++            const float c_pos = (wtype == GGML_TYPE_TS_LM9) ? cb[8] : cb[15];
++            const float c_neg = cb[0];
++
++            for (int64_t M : { 1LL, 4LL }) {
++                std::vector<float> x_f32((size_t) (M * K));
++                for (int64_t t = 0; t < M; ++t) {
++                    const float sign = (t & 1) ? -1.0f : 1.0f;
++                    std::fill(x_f32.begin() + (size_t) t * K, x_f32.begin() + (size_t) (t + 1) * K, sign * 127.0f);
++                }
++                ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++                ggml_context * ctx = ggml_init(ip);
++                ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, K, N);
++                ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
++                ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++                ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(repack_buft, ggml_nbytes(tw));
++                ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx) + ggml_nbytes(ty) + 128);
++                ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++                uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++                ggml_backend_tensor_alloc(bh, tx, hb);
++                ggml_backend_tensor_alloc(bh, ty, hb + ((ggml_nbytes(tx) + 63u) & ~63u));
++                CHECK(tw->extra != nullptr, "repack saturation test expected tw->extra != nullptr");
++                ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++                ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++                ggml_cgraph * gf = ggml_new_graph(ctx);
++                ggml_build_forward_expand(gf, ty);
++                ggml_ts_set_fast_int8(1);
++                CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "repack sat compute failed");
++                ggml_ts_set_fast_int8(-1);
++
++                std::vector<float> got((size_t) (M * N));
++                ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++                for (int64_t t = 0; t < M; ++t) {
++                    const double sign = (t & 1) ? -1.0 : 1.0;
++                    for (int64_t r = 0; r < N; ++r) {
++                        const double wv = (r & 1) ? (double) c_neg : (double) c_pos;
++                        const double exp_v = (double) K * wv * sign * 127.0;
++                        const double rel = std::fabs((double) got[(size_t) (t * N + r)] - exp_v) / (std::fabs(exp_v) + 1e-6);
++                        CHECK(rel < 0.02, "Repacked panels_q8k saturation at type=%s M=%lld t=%lld r=%lld: got=%g exp=%g",
++                              ggml_type_name(wtype), (long long) M, (long long) t, (long long) r,
++                              got[(size_t) (t * N + r)], exp_v);
++                    }
++                }
++                ggml_backend_buffer_free(bh);
++                ggml_backend_buffer_free(bw);
++                ggml_free(ctx);
++            }
++        }
++        }
++        ggml_backend_free(cpu);
++    }
++
++    printf("[PASS] test_saturation_free_extreme_inputs (vec_dot + repacked M=1/M=4 + qh>=9 sanitization: 0 saturation!)\n");
++    return 0;
++}
++
++// =========================================================================
++// 3. Exhaustive TS_LM9 & TS_LM16 Repacked mul_mat (2D/3D, strided, custom cb,
++//    nrow % 8 != 0) + mul_mat_id (-1 / all-(-1) / multi-token batched expert)
++// =========================================================================
++
++static int test_repack_mul_mat_and_id(enum ggml_type wtype, const char * tname) {
++    std::mt19937 rng(wtype == GGML_TYPE_TS_LM9 ? 1337u : 7331u);
++    std::normal_distribution<float> nd(0.0f, 0.25f);
++
++    const int64_t K = 512;
++    const int64_t N = 128;
++    const int64_t E = 4;
++    const int64_t K_used = 3;
++    const int64_t M_list[3] = { 1, 4, 9 };
++
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    ggml_backend_cpu_set_n_threads(cpu, 4);
++    ggml_backend_buffer_type_t repack_buft = find_repack_buft(cpu);
++    ggml_backend_buffer_type_t host_buft   = ggml_backend_cpu_buffer_type();
++    const bool expect_repack = ts_probe_repack_supported(cpu, wtype);
++    ggml_backend_buffer_type_t w_buft = expect_repack ? repack_buft : host_buft;
++
++    const ggml_type_traits * tr = ggml_get_type_traits(wtype);
++
++    // 3a. 2D MUL_MAT across M in {1, 4, 9}, both FAST_INT8=0 (exact) and FAST_INT8=1 (Int8-Grid)
++    {
++        std::vector<float> w_f32((size_t) (N * K));
++        for (float & v : w_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) N);
++        tr->from_float_ref(w_f32.data(), w_q.data(), N * K);
++        std::vector<float> w_deq((size_t) (N * K));
++        tr->to_float(w_q.data(), w_deq.data(), N * K);
++
++        for (int mi = 0; mi < 3; ++mi) {
++            const int64_t M = M_list[mi];
++            std::vector<float> x_f32((size_t) (M * K));
++            for (float & v : x_f32) v = nd(rng);
++
++            std::vector<double> ref((size_t) (M * N), 0.0);
++            for (int64_t t = 0; t < M; ++t) {
++                for (int64_t r = 0; r < N; ++r) {
++                    double acc = 0.0;
++                    for (int64_t k = 0; k < K; ++k) {
++                        acc += (double) w_deq[(size_t) r * K + k] * (double) x_f32[(size_t) t * K + k];
++                    }
++                    ref[(size_t) t * N + r] = acc;
++                }
++            }
++
++            ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, K, N);
++            ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
++            ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++            ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(tw));
++            ggml_backend_buffer_t bx = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx) + ggml_nbytes(ty) + 128);
++            CHECK(bw != nullptr && bx != nullptr, "%s buffer alloc failed", tname);
++
++            ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++            uint8_t * hbase = (uint8_t *) ggml_backend_buffer_get_base(bx);
++            ggml_backend_tensor_alloc(bx, tx, hbase);
++            ggml_backend_tensor_alloc(bx, ty, hbase + ((ggml_nbytes(tx) + 63u) & ~63u));
++            if (expect_repack) {
++                CHECK(tw->extra != nullptr, "%s tensor was NOT assigned CPU_REPACK traits!", tname);
++            }
++
++            ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++            ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++            ggml_cgraph * gf = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, ty);
++
++            ggml_ts_set_fast_int8(0);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s repack mul_mat F32 failed", tname);
++            std::vector<float> got_f32((size_t) (M * N));
++            ggml_backend_tensor_get(ty, got_f32.data(), 0, got_f32.size() * sizeof(float));
++            double max_err_f32 = 0.0;
++            for (size_t i = 0; i < ref.size(); ++i) {
++                max_err_f32 = std::max(max_err_f32, std::fabs((double) got_f32[i] - ref[i]));
++            }
++            CHECK(max_err_f32 < 1e-4, "%s repack mul_mat (M=%lld, FAST_INT8=0) max_err=%g", tname, (long long) M, max_err_f32);
++
++            ggml_ts_set_fast_int8(1);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s repack mul_mat I8 failed", tname);
++            std::vector<float> got_i8((size_t) (M * N));
++            ggml_backend_tensor_get(ty, got_i8.data(), 0, got_i8.size() * sizeof(float));
++            double num = 0.0, den = 0.0, dot = 0.0, n_g = 0.0;
++            for (size_t i = 0; i < ref.size(); ++i) {
++                const double d = (double) got_i8[i] - ref[i];
++                num += d * d;
++                den += ref[i] * ref[i];
++                dot += (double) got_i8[i] * ref[i];
++                n_g += (double) got_i8[i] * (double) got_i8[i];
++            }
++            const double rel_l2 = std::sqrt(num / (den + 1e-12));
++            const double cos_sim = dot / (std::sqrt(den * n_g) + 1e-12);
++            CHECK(rel_l2 < 0.015 && cos_sim > 0.9998,
++                  "%s repack mul_mat (M=%lld, FAST_INT8=1) rel_l2=%g cos=%.6f", tname, (long long) M, rel_l2, cos_sim);
++
++            ggml_ts_set_fast_int8(-1);
++            ggml_backend_buffer_free(bx);
++            ggml_backend_buffer_free(bw);
++            ggml_free(ctx);
++        }
++    }
++
++    // 3b. 3D MUL_MAT with ne02 > 1 and broadcast (ne02=3, ne12=6)
++    {
++        const int64_t NE02 = 3, NE12 = 6, M = 3, N3 = 32;
++        std::vector<float> w_f32((size_t) (NE02 * N3 * K));
++        for (float & v : w_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) (NE02 * N3));
++        tr->from_float_ref(w_f32.data(), w_q.data(), NE02 * N3 * K);
++        std::vector<float> w_deq((size_t) (NE02 * N3 * K));
++        tr->to_float(w_q.data(), w_deq.data(), NE02 * N3 * K);
++
++        std::vector<float> x_f32((size_t) (NE12 * M * K));
++        for (float & v : x_f32) v = nd(rng);
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw = ggml_new_tensor_3d(ctx, wtype, K, N3, NE02);
++        ggml_tensor * tx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, M, NE12);
++        ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(tw));
++        ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx) + ggml_nbytes(ty) + 128);
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++        ggml_backend_tensor_alloc(bh, tx, hb);
++        ggml_backend_tensor_alloc(bh, ty, hb + ((ggml_nbytes(tx) + 63u) & ~63u));
++        ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++        ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++
++        for (int fast = 0; fast <= 1; ++fast) {
++            ggml_ts_set_fast_int8(fast);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s 3D mul_mat fast=%d failed", tname, fast);
++            std::vector<float> got((size_t) (NE12 * M * N3));
++            ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++            double max_err = 0.0, num = 0.0, den = 0.0;
++            for (int64_t i12 = 0; i12 < NE12; ++i12) {
++                const int64_t i02 = i12 / (NE12 / NE02);
++                for (int64_t t = 0; t < M; ++t) {
++                    for (int64_t r = 0; r < N3; ++r) {
++                        double ref = 0.0;
++                        const float * wr = &w_deq[(size_t) ((i02 * N3 + r) * K)];
++                        const float * xr = &x_f32[(size_t) ((i12 * M + t) * K)];
++                        for (int64_t k = 0; k < K; ++k) ref += (double) wr[k] * (double) xr[k];
++                        const double d = (double) got[(size_t) ((i12 * M + t) * N3 + r)] - ref;
++                        max_err = std::max(max_err, std::fabs(d));
++                        num += d * d; den += ref * ref;
++                    }
++                }
++            }
++            if (fast == 0) CHECK(max_err < 1e-4, "%s 3D mul_mat FAST=0 max_err=%g", tname, max_err);
++            else           CHECK(std::sqrt(num / (den + 1e-12)) < 0.015, "%s 3D mul_mat FAST=1 rel_l2=%g", tname, std::sqrt(num / (den + 1e-12)));
++        }
++        ggml_ts_set_fast_int8(-1);
++        ggml_backend_buffer_free(bh);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++    }
++
++    // 3c. Strided src1 (ggml_transpose -> nb10 > sizeof(float)) on repacked 2D MUL_MAT
++    {
++        const int64_t M = 5, N_s = 32;
++        std::vector<float> w_f32((size_t) (N_s * K));
++        for (float & v : w_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) N_s);
++        tr->from_float_ref(w_f32.data(), w_q.data(), N_s * K);
++        std::vector<float> w_deq((size_t) (N_s * K));
++        tr->to_float(w_q.data(), w_deq.data(), N_s * K);
++
++        // Store x transposed as [M, K] so transpose(x) is [K, M] with nb10 == M * sizeof(float)
++        std::vector<float> x_t((size_t) (K * M));
++        for (float & v : x_t) v = nd(rng);
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw   = ggml_new_tensor_2d(ctx, wtype, K, N_s);
++        ggml_tensor * tx_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, K);
++        ggml_tensor * tx   = ggml_transpose(ctx, tx_t); // [K, M], non-contiguous nb0 = M*4
++        ggml_tensor * ty   = ggml_mul_mat(ctx, tw, tx);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(tw));
++        ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx_t) + ggml_nbytes(ty) + 128);
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++        ggml_backend_tensor_alloc(bh, tx_t, hb);
++        tx->data   = tx_t->data;
++        tx->buffer = tx_t->buffer;
++        ggml_backend_tensor_alloc(bh, ty,   hb + ((ggml_nbytes(tx_t) + 63u) & ~63u));
++        ggml_backend_tensor_set(tw,   w_q.data(), 0, w_q.size());
++        ggml_backend_tensor_set(tx_t, x_t.data(), 0, x_t.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        for (int fast = 0; fast <= 1; ++fast) {
++            ggml_ts_set_fast_int8(fast);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s strided mul_mat fast=%d failed", tname, fast);
++            std::vector<float> got((size_t) (M * N_s));
++            ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++            double max_err = 0.0, num = 0.0, den = 0.0;
++            for (int64_t t = 0; t < M; ++t) {
++                for (int64_t r = 0; r < N_s; ++r) {
++                    double ref = 0.0;
++                    for (int64_t k = 0; k < K; ++k) ref += (double) w_deq[(size_t) (r * K + k)] * (double) x_t[(size_t) (k * M + t)];
++                    const double d = (double) got[(size_t) (t * N_s + r)] - ref;
++                    max_err = std::max(max_err, std::fabs(d));
++                    num += d * d; den += ref * ref;
++                }
++            }
++            if (fast == 0) CHECK(max_err < 1e-4, "%s strided mul_mat FAST=0 max_err=%g", tname, max_err);
++            else           CHECK(std::sqrt(num / (den + 1e-12)) < 0.015, "%s strided mul_mat FAST=1 rel_l2=%g", tname, std::sqrt(num / (den + 1e-12)));
++        }
++        ggml_ts_set_fast_int8(-1);
++        ggml_backend_buffer_free(bh);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++    }
++
++    // 3d. Non-multiple-of-8 rows (N in {1, 3, 7, 9, 15}) graceful non-repack fallback
++    for (int64_t N_odd : { 1LL, 3LL, 7LL, 9LL, 15LL }) {
++        std::vector<float> w_f32((size_t) (N_odd * K)), x_f32((size_t) K);
++        for (float & v : w_f32) v = nd(rng);
++        for (float & v : x_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) N_odd);
++        tr->from_float_ref(w_f32.data(), w_q.data(), N_odd * K);
++        std::vector<float> w_deq((size_t) (N_odd * K));
++        tr->to_float(w_q.data(), w_deq.data(), N_odd * K);
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, K, N_odd);
++        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
++        ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++        ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s N=%lld mul_mat failed", tname, (long long) N_odd);
++
++        std::vector<float> got((size_t) N_odd);
++        ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++        double max_err = 0.0;
++        for (int64_t r = 0; r < N_odd; ++r) {
++            double ref = 0.0;
++            for (int64_t k = 0; k < K; ++k) ref += (double) w_deq[(size_t) (r * K + k)] * (double) x_f32[(size_t) k];
++            max_err = std::max(max_err, std::fabs((double) got[(size_t) r] - ref));
++        }
++        CHECK(max_err < 1e-4, "%s N=%lld mul_mat max_err=%g", tname, (long long) N_odd, max_err);
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++
++    // 3e. Custom codebook propagation across vec_dot & repacked panels (both FAST=0 and FAST=1)
++    {
++        const float custom9[9]   = { -1.00f, -0.71f, -0.43f, -0.17f, 0.0f, 0.19f, 0.47f, 0.73f, 0.99f };
++        const float custom16[16] = { -1.00f, -0.84f, -0.69f, -0.55f, -0.41f, -0.28f, -0.15f, -0.04f,
++                                      0.06f,  0.18f,  0.31f,  0.45f,  0.59f,  0.74f,  0.88f,  1.00f };
++        if (wtype == GGML_TYPE_TS_LM9) ggml_ts_set_codebook_lm9(custom9);
++        else                           ggml_ts_set_codebook_lm16(custom16);
++
++        const int64_t N_cb = 32;
++        std::vector<float> w_f32((size_t) (N_cb * K)), x_f32((size_t) K);
++        for (float & v : w_f32) v = nd(rng);
++        for (float & v : x_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) N_cb);
++        tr->from_float_ref(w_f32.data(), w_q.data(), N_cb * K);
++        std::vector<float> w_deq((size_t) (N_cb * K));
++        tr->to_float(w_q.data(), w_deq.data(), N_cb * K);
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, K, N_cb);
++        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
++        ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(tw));
++        ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx) + ggml_nbytes(ty) + 128);
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++        ggml_backend_tensor_alloc(bh, tx, hb);
++        ggml_backend_tensor_alloc(bh, ty, hb + ((ggml_nbytes(tx) + 63u) & ~63u));
++        ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++        ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++        for (int fast = 0; fast <= 1; ++fast) {
++            ggml_ts_set_fast_int8(fast);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s custom cb fast=%d failed", tname, fast);
++            std::vector<float> got((size_t) N_cb);
++            ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++            double max_err = 0.0, num = 0.0, den = 0.0;
++            for (int64_t r = 0; r < N_cb; ++r) {
++                double ref = 0.0;
++                for (int64_t k = 0; k < K; ++k) ref += (double) w_deq[(size_t) (r * K + k)] * (double) x_f32[(size_t) k];
++                const double d = (double) got[(size_t) r] - ref;
++                max_err = std::max(max_err, std::fabs(d));
++                num += d * d; den += ref * ref;
++            }
++            if (fast == 0) CHECK(max_err < 1e-4, "%s custom cb FAST=0 max_err=%g", tname, max_err);
++            else           CHECK(std::sqrt(num / (den + 1e-12)) < 0.02, "%s custom cb FAST=1 rel_l2=%g", tname, std::sqrt(num / (den + 1e-12)));
++        }
++        ggml_ts_set_fast_int8(-1);
++        ggml_ts_reset_codebooks();
++        ggml_backend_buffer_free(bh);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++    }
++
++    // 3f. 3D MUL_MAT_ID with -1 sentinels, all-(-1) token row, AND >= 5 tokens hitting same expert (batched NT=4+1!)
++    {
++        const int64_t T = 5;
++        std::vector<float> w_f32((size_t) (E * N * K));
++        for (float & v : w_f32) v = nd(rng);
++        std::vector<uint8_t> w_q(ggml_row_size(wtype, K) * (size_t) (E * N));
++        tr->from_float_ref(w_f32.data(), w_q.data(), E * N * K);
++        std::vector<float> w_deq((size_t) (E * N * K));
++        tr->to_float(w_q.data(), w_deq.data(), E * N * K);
++
++        std::vector<float> x_f32((size_t) (T * K_used * K));
++        for (float & v : x_f32) v = nd(rng);
++        // Expert 3 gets 5 hits (tests batched NT=4 + tail 1!), Token 1 is ALL -1!
++        const int32_t ids_vals[15] = {
++            2, -1, 3,
++           -1, -1, -1,
++            3,  1, 3,
++            3,  0, 2,
++            3, -1, 1,
++        };
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw   = ggml_new_tensor_3d(ctx, wtype, K, N, E);
++        ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, K_used, T);
++        ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K_used, T);
++        ggml_tensor * ty   = ggml_mul_mat_id(ctx, tw, tx, tids);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(w_buft, ggml_nbytes(tw));
++        ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(host_buft, ggml_nbytes(tx) + ggml_nbytes(tids) + ggml_nbytes(ty) + 256);
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++        size_t off = 0;
++        ggml_backend_tensor_alloc(bh, tx,   hb + off); off = (off + ggml_nbytes(tx)   + 63u) & ~63u;
++        ggml_backend_tensor_alloc(bh, tids, hb + off); off = (off + ggml_nbytes(tids) + 63u) & ~63u;
++        ggml_backend_tensor_alloc(bh, ty,   hb + off);
++        if (expect_repack) {
++            CHECK(tw->extra != nullptr, "%s 3D MoE tensor was NOT assigned CPU_REPACK traits!", tname);
++        }
++
++        ggml_backend_tensor_set(tw,   w_q.data(),   0, w_q.size());
++        ggml_backend_tensor_set(tx,   x_f32.data(), 0, x_f32.size() * sizeof(float));
++        ggml_backend_tensor_set(tids, ids_vals,     0, sizeof(ids_vals));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++
++        for (int fast = 0; fast <= 1; ++fast) {
++            ggml_ts_set_fast_int8(fast);
++            std::vector<float> nan_buf((size_t) (T * K_used * N), std::numeric_limits<float>::quiet_NaN());
++            ggml_backend_tensor_set(ty, nan_buf.data(), 0, nan_buf.size() * sizeof(float));
++
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "%s repack mul_mat_id fast=%d failed", tname, fast);
++            std::vector<float> got((size_t) (T * K_used * N));
++            ggml_backend_tensor_get(ty, got.data(), 0, got.size() * sizeof(float));
++
++            double num = 0.0, den = 0.0, max_err = 0.0;
++            for (int64_t t = 0; t < T; ++t) {
++                for (int64_t s = 0; s < K_used; ++s) {
++                    const int32_t eid = ids_vals[t * K_used + s];
++                    for (int64_t r = 0; r < N; ++r) {
++                        const float gv = got[(size_t) ((t * K_used + s) * N + r)];
++                        if (eid == -1) {
++                            CHECK(gv == 0.0f, "%s mul_mat_id -1 sentinel not exact 0.0f (got %g)", tname, gv);
++                        } else {
++                            double ref = 0.0;
++                            const float * wr = &w_deq[(size_t) ((eid * N + r) * K)];
++                            const float * xr = &x_f32[(size_t) ((t * K_used + s) * K)];
++                            for (int64_t k = 0; k < K; ++k) ref += (double) wr[k] * (double) xr[k];
++                            const double d = (double) gv - ref;
++                            max_err = std::max(max_err, std::fabs(d));
++                            num += d * d;
++                            den += ref * ref;
++                        }
++                    }
++                }
++            }
++            if (fast == 0) {
++                CHECK(max_err < 1e-4, "%s repack mul_mat_id (FAST=0) max_err=%g", tname, max_err);
++            } else {
++                const double rel_l2 = std::sqrt(num / (den + 1e-12));
++                CHECK(rel_l2 < 0.015, "%s repack mul_mat_id (FAST=1) rel_l2=%g", tname, rel_l2);
++            }
++        }
++        ggml_ts_set_fast_int8(-1);
++        ggml_backend_buffer_free(bh);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++    }
++
++    ggml_backend_free(cpu);
++    printf("[PASS] test_repack_mul_mat_and_id(%s) (2D M=1/4/9, 3D bcast, strided, N%%8!=0, custom cb, batched MoE -1 sentinels OK)\n", tname);
++    return 0;
++}
++
++// =========================================================================
++// 4. TS_PTQ1_0 & TS_PTQ2_0 AVX2 dequantize_row & live ggml_get_rows Parity
++// =========================================================================
++
++static int test_ptq_avx2_exact_parity() {
++    std::mt19937 rng(4242u);
++    std::normal_distribution<float> nd(0.0f, 0.3f);
++
++    const int64_t K = 128;
++    const int64_t N = 512;
++    std::vector<float> src((size_t) (N * K));
++    for (float & v : src) v = nd(rng);
++
++    std::vector<block_ts_ptq1_0> p1((size_t) N);
++    std::vector<block_ts_ptq2_0> p2((size_t) N);
++    quantize_row_ts_ptq1_0_ref(src.data(), p1.data(), N * K);
++    quantize_row_ts_ptq2_0_ref(src.data(), p2.data(), N * K);
++
++    for (int b = 0; b < 16; ++b) {
++        for (int j = 0; j < 26; ++j) {
++            p1[b].qs[j]    = (uint8_t) ((b * 16 + j) & 0xFF);
++            p2[b].p1.qs[j] = (uint8_t) ((b * 16 + j) & 0xFF);
++            p2[b].p2.qs[j] = (uint8_t) ((255 - (b * 16 + j)) & 0xFF);
++        }
++        p1[b].d    = ggml_fp32_to_fp16(0.125f * (b + 1));
++        p2[b].p1.d = ggml_fp32_to_fp16(0.125f * (b + 1));
++        p2[b].p2.d = ggml_fp32_to_fp16(0.03125f * (b + 1));
++    }
++
++    std::vector<float> ref1((size_t) (N * K)), got1((size_t) (N * K));
++    std::vector<float> ref2((size_t) (N * K)), got2((size_t) (N * K));
++
++    ggml_cpu_dequantize_row_ts_ptq1_0_generic(p1.data(), ref1.data(), N * K);
++    ggml_cpu_dequantize_row_ts_ptq1_0        (p1.data(), got1.data(), N * K);
++    ggml_cpu_dequantize_row_ts_ptq2_0_generic(p2.data(), ref2.data(), N * K);
++    ggml_cpu_dequantize_row_ts_ptq2_0        (p2.data(), got2.data(), N * K);
++
++    float max1 = 0.0f, max2 = 0.0f;
++    for (size_t i = 0; i < ref1.size(); ++i) {
++        max1 = std::max(max1, std::fabs(got1[i] - ref1[i]));
++        max2 = std::max(max2, std::fabs(got2[i] - ref2[i]));
++    }
++    CHECK(max1 == 0.0f, "TS_PTQ1_0 AVX2 dequantize mismatch: max_diff=%g", max1);
++    CHECK(max2 == 0.0f, "TS_PTQ2_0 AVX2 dequantize mismatch: max_diff=%g", max2);
++
++    // Live ggml_get_rows graph op verification for BOTH TS_PTQ1_0 and TS_PTQ2_0
++    {
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(cpu, 4);
++        const int32_t row_ids[8] = { 0, 1, 7, 15, 42, 128, 333, 511 };
++
++        for (int ptq_mode = 1; ptq_mode <= 2; ++ptq_mode) {
++            const enum ggml_type ptype = (ptq_mode == 1) ? GGML_TYPE_TS_PTQ1_0 : GGML_TYPE_TS_PTQ2_0;
++            ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_tensor * tw   = ggml_new_tensor_2d(ctx, ptype, K, N);
++            ggml_tensor * tids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
++            ggml_tensor * tout = ggml_get_rows(ctx, tw, tids);
++            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++            if (ptq_mode == 1) ggml_backend_tensor_set(tw, p1.data(), 0, p1.size() * sizeof(block_ts_ptq1_0));
++            else               ggml_backend_tensor_set(tw, p2.data(), 0, p2.size() * sizeof(block_ts_ptq2_0));
++            ggml_backend_tensor_set(tids, row_ids, 0, sizeof(row_ids));
++
++            ggml_cgraph * gf = ggml_new_graph(ctx);
++            ggml_build_forward_expand(gf, tout);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "PTQ%d get_rows graph failed", ptq_mode);
++
++            std::vector<float> got_rows((size_t) (8 * K));
++            ggml_backend_tensor_get(tout, got_rows.data(), 0, got_rows.size() * sizeof(float));
++            const auto & ref_all = (ptq_mode == 1) ? ref1 : ref2;
++            float max_gr = 0.0f;
++            for (int r = 0; r < 8; ++r) {
++                for (int64_t j = 0; j < K; ++j) {
++                    max_gr = std::max(max_gr, std::fabs(got_rows[(size_t) (r * K + j)] - ref_all[(size_t) (row_ids[r] * K + j)]));
++                }
++            }
++            CHECK(max_gr == 0.0f, "PTQ%d live ggml_get_rows mismatch: max_diff=%g", ptq_mode, max_gr);
++            ggml_backend_buffer_free(buf);
++            ggml_free(ctx);
++        }
++        ggml_backend_free(cpu);
++    }
++
++    printf("[PASS] test_ptq_avx2_exact_parity (TS_PTQ1_0 & TS_PTQ2_0 dequant + live ggml_get_rows diff=0.000000!)\n");
++    return 0;
++}
++
++// =========================================================================
++// 5. AVX2 K6 R2048 & R256 FWHT Exact Parity (Direct + 2D/3D K6 Fused Graph)
++// =========================================================================
++
++static int test_k6_fwht_parity() {
++    std::mt19937 rng(9999u);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    for (int64_t n : { 256LL, 2048LL }) {
++        std::vector<float> x((size_t) n), sg((size_t) n), ref((size_t) n), got((size_t) n);
++        for (int64_t i = 0; i < n; ++i) {
++            x[(size_t) i]  = nd(rng);
++            sg[(size_t) i] = (rng() & 1u) ? 1.0f : -1.0f;
++        }
++        const float scale = 1.0f / std::sqrt((float) n);
++        ggml_ts_fwht_row_f32_scalar(x.data(), nullptr, ref.data(), n, scale);
++        ggml_ts_fwht_row_f32       (x.data(), nullptr, got.data(), n, scale);
++        float max_d1 = 0.0f;
++        for (int64_t i = 0; i < n; ++i) max_d1 = std::max(max_d1, std::fabs(got[(size_t) i] - ref[(size_t) i]));
++        CHECK(max_d1 < 1e-5f, "FWHT R%lld unsigned max_diff=%g", (long long) n, max_d1);
++
++        ggml_ts_fwht_row_f32_scalar(x.data(), sg.data(), ref.data(), n, scale);
++        ggml_ts_fwht_row_f32       (x.data(), sg.data(), got.data(), n, scale);
++        float max_d2 = 0.0f;
++        for (int64_t i = 0; i < n; ++i) max_d2 = std::max(max_d2, std::fabs(got[(size_t) i] - ref[(size_t) i]));
++        CHECK(max_d2 < 1e-5f, "FWHT R%lld signed max_diff=%g", (long long) n, max_d2);
++    }
++
++    // Verify live K6 2-node fused graph:
++    //   Case A: 2D R256 x 16 with broadcast 1D signs
++    //   Case B: 2D R2048 x 4 with broadcast 1D signs
++    //   Case C: 3D R256 x ne1=4 x ne2=3 with non-broadcast 2D signs [256, 4] (regression test for P0-2!)
++    struct fwht_case { int64_t rdim, ne1, ne2; bool sg_2d; };
++    const fwht_case cases[3] = {
++        {  256, 16, 1, false },
++        { 2048,  4, 1, false },
++        {  256,  4, 3, true  },
++    };
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    ggml_backend_cpu_set_n_threads(cpu, 4);
++
++    for (const auto & tc : cases) {
++        const int64_t nrows = tc.ne1 * tc.ne2;
++        const int64_t sg_rows = tc.sg_2d ? tc.ne1 : 1;
++        std::vector<float> x((size_t) (tc.rdim * nrows)), sg((size_t) (tc.rdim * sg_rows));
++        for (float & v : x) v = nd(rng);
++        for (float & v : sg) v = (rng() & 1u) ? 1.0f : -1.0f;
++
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tx = (tc.ne2 > 1)
++            ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.rdim, tc.ne1, tc.ne2)
++            : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc.rdim, tc.ne1);
++        ggml_tensor * ts = tc.sg_2d
++            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc.rdim, tc.ne1)
++            : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.rdim);
++        ggml_tensor * th = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc.rdim, tc.rdim);
++        ggml_tensor * xm = ggml_mul(ctx, tx, ts);
++        ggml_tensor * yh = ggml_mul_mat(ctx, th, xm);
++        ggml_set_op_params_i32(yh, 1, GGML_HINT_SRC0_IS_HADAMARD);
++
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
++        ggml_backend_tensor_set(ts, sg.data(), 0, sg.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, yh);
++        CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "K6 fused sign+FWHT graph failed");
++
++        std::vector<float> got((size_t) (tc.rdim * nrows));
++        ggml_backend_tensor_get(yh, got.data(), 0, got.size() * sizeof(float));
++
++        const float scale = 1.0f / std::sqrt((float) tc.rdim);
++        std::vector<float> ref((size_t) tc.rdim);
++        float max_err = 0.0f;
++        for (int64_t r = 0; r < nrows; ++r) {
++            const float * sg_r = tc.sg_2d ? (sg.data() + (size_t) (r % tc.ne1) * tc.rdim) : sg.data();
++            ggml_ts_fwht_row_f32_scalar(x.data() + (size_t) r * tc.rdim, sg_r, ref.data(), tc.rdim, scale);
++            for (int64_t j = 0; j < tc.rdim; ++j) {
++                max_err = std::max(max_err, std::fabs(got[(size_t) (r * tc.rdim + j)] - ref[(size_t) j]));
++            }
++        }
++        CHECK(max_err < 1e-5f, "K6 fused graph sign+FWHT R%lld [%lldx%lld] sg_2d=%d max_err=%g",
++              (long long) tc.rdim, (long long) tc.ne1, (long long) tc.ne2, (int) tc.sg_2d, max_err);
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++    ggml_backend_free(cpu);
++
++    printf("[PASS] test_k6_fwht_parity (R2048 & R256 unsigned/signed + 2D/3D K6 fused graphs max_diff < 1e-5)\n");
++    return 0;
++}
++
++// =========================================================================
++// 6. TSSVDLH2 Provably Exact Cauchy-Schwarz Verification
++//    (Built-in self-contained synthetic fixture + optional external PR 6 sidecar)
++//    Includes: 1,000 random + 50 adversarial ||h_perp||==0, top-1/top-10/min-p
++//    at temp=1.0 & temp=2.0, dense fallback, CRC rejection, & concurrent MT!
++// =========================================================================
++
++static int verify_svd_lmhead_files(
++        const std::string & q8_path, const std::string & q4_path,
++        const std::vector<float> & w_f32, uint32_t V, uint32_t D, const char * tag) {
++    ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++    ggml_context * ctx = ggml_init(ip);
++    ggml_tensor * tw_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, V);
++    tw_f32->data = const_cast<float *>(w_f32.data());
++
++    // Negative tests: corrupted body CRC AND corrupted header CRC must throw!
++    for (int mode = 0; mode < 2; ++mode) {
++        const std::string bad_path = q8_path + (mode == 0 ? ".corrupt_body" : ".corrupt_hdr");
++        FILE * fin = std::fopen(q8_path.c_str(), "rb");
++        CHECK(fin != nullptr, "Cannot open '%s'", q8_path.c_str());
++        std::fseek(fin, 0, SEEK_END);
++        const size_t fsz = (size_t) std::ftell(fin);
++        std::fseek(fin, 0, SEEK_SET);
++        std::vector<uint8_t> raw(fsz);
++        CHECK(std::fread(raw.data(), 1, fsz, fin) == fsz, "read failed");
++        std::fclose(fin);
++
++        if (mode == 0) raw[fsz - 1] ^= 0x55u; // body CRC mismatch
++        else           raw[12]      ^= 0x01u; // header CRC mismatch
++        FILE * fout = std::fopen(bad_path.c_str(), "wb");
++        CHECK(fout != nullptr, "write corrupt failed");
++        std::fwrite(raw.data(), 1, fsz, fout);
++        std::fclose(fout);
++
++        bool threw = false;
++        try {
++            auto bad = llama_ts_svd_lm_head::open(bad_path);
++        } catch (const std::exception &) {
++            threw = true;
++        }
++        std::remove(bad_path.c_str());
++        CHECK(threw, "TSSVDLH2 failed to reject corrupted %s CRC32C!", mode == 0 ? "body" : "header");
++    }
++
++    const std::string paths[2] = { q8_path, q4_path };
++    const char * labels[2] = { "Q8_0", "Q4_0" };
++
++    std::mt19937 rng(20261212u);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    for (int pi = 0; pi < 2; ++pi) {
++        auto svd = llama_ts_svd_lm_head::open(paths[pi]);
++        CHECK(svd->vocab_size == V && svd->hidden_dim == D, "TSSVDLH2 %s dim mismatch", labels[pi]);
++
++        std::vector<float> h(D), logits_svd(V), logits_dense(V);
++        const int n_rand = 1000;
++        const int n_adv  = 50;
++        const int total  = n_rand + n_adv;
++
++        int misses_top1 = 0, misses_top10 = 0, misses_minp = 0;
++        uint64_t sum_surv = 0;
++        double max_adv_hp = 0.0;
++
++        llama_ts_svd_eval_params ep;
++        ep.top_k           = 10;
++        ep.min_p           = 0.05f;
++        ep.temp            = 2.0f; // verify temperature-sound min-P (> 1.0)!
++        ep.k0              = 64;
++        ep.dense_threshold = (int32_t) V;
++
++        for (int it = 0; it < total; ++it) {
++            if (it < n_rand) {
++                std::fill(h.begin(), h.end(), 0.0f);
++                for (uint32_t c = 0; c < std::min<uint32_t>(16u, svd->rank); ++c) {
++                    const float coeff = nd(rng);
++                    const float * vr = svd->v_r + (size_t) c * D;
++                    for (uint32_t j = 0; j < D; ++j) h[j] += coeff * vr[j];
++                }
++                for (uint32_t j = 0; j < D; ++j) h[j] += 0.08f * nd(rng);
++            } else {
++                std::fill(h.begin(), h.end(), 0.0f);
++                for (uint32_t c = 0; c < svd->rank; ++c) {
++                    const float coeff = nd(rng);
++                    const float * vr = svd->v_r + (size_t) c * D;
++                    for (uint32_t j = 0; j < D; ++j) h[j] += coeff * vr[j];
++                }
++            }
++
++            llama_ts_svd_eval_stats st;
++            svd->eval_row(h.data(), tw_f32, logits_svd.data(), ep, &st);
++            llama_ts_svd_lm_head::eval_row_dense(h.data(), tw_f32, logits_dense.data());
++
++            sum_surv += st.n_surviving;
++            if (it >= n_rand) max_adv_hp = std::max(max_adv_hp, st.norm_h_perp);
++
++            const uint32_t ref_top1 = (uint32_t) (std::max_element(logits_dense.begin(), logits_dense.end()) - logits_dense.begin());
++            const uint32_t got_top1 = (uint32_t) (std::max_element(logits_svd.begin(), logits_svd.end()) - logits_svd.begin());
++            if (got_top1 != ref_top1 && std::fabs(logits_dense[got_top1] - logits_dense[ref_top1]) > 1e-5f) {
++                ++misses_top1;
++            }
++
++            std::vector<uint32_t> ord(V);
++            std::iota(ord.begin(), ord.end(), 0u);
++            std::partial_sort(ord.begin(), ord.begin() + 10, ord.end(),
++                [&](uint32_t a, uint32_t b) { return logits_dense[a] > logits_dense[b]; });
++            for (int k = 0; k < 10; ++k) {
++                if (std::fabs(logits_svd[ord[k]] - logits_dense[ord[k]]) > 1e-5f) {
++                    ++misses_top10;
++                    break;
++                }
++            }
++
++            // Check exact temperature-scaled Min-P (p=0.05 at temp=2.0!)
++            const float thresh_p = logits_dense[ref_top1] + ep.temp * std::log(ep.min_p);
++            for (uint32_t v = 0; v < V; ++v) {
++                if (logits_dense[v] >= thresh_p && std::fabs(logits_svd[v] - logits_dense[v]) > 1e-5f) {
++                    ++misses_minp;
++                    break;
++                }
++            }
++        }
++
++        CHECK(misses_top1 == 0,  "TSSVDLH2 %s(%s) had %d/%d top-1 misses!",  tag, labels[pi], misses_top1, total);
++        CHECK(misses_top10 == 0, "TSSVDLH2 %s(%s) had %d/%d top-10 misses!", tag, labels[pi], misses_top10, total);
++        CHECK(misses_minp == 0,  "TSSVDLH2 %s(%s) had %d/%d min-p(T=2.0) misses!", tag, labels[pi], misses_minp, total);
++
++        // Verify dense fallback trigger
++        {
++            llama_ts_svd_eval_params fb_p;
++            fb_p.top_k = 1;
++            fb_p.k0 = 64;
++            fb_p.dense_threshold = 8;
++            llama_ts_svd_eval_stats fb_st;
++            svd->eval_row(h.data(), tw_f32, logits_svd.data(), fb_p, &fb_st);
++            llama_ts_svd_lm_head::eval_row_dense(h.data(), tw_f32, logits_dense.data());
++            CHECK(fb_st.used_dense_fallback && fb_st.n_surviving == V, "Dense fallback did NOT trigger!");
++            float fb_diff = 0.0f;
++            for (uint32_t v = 0; v < V; ++v) fb_diff = std::max(fb_diff, std::fabs(logits_svd[v] - logits_dense[v]));
++            CHECK(fb_diff == 0.0f, "Dense fallback logits differed: %g", fb_diff);
++        }
++
++        // Verify multi-threaded ggml_custom_4d graph execution with per-context workspace (4 threads, batch of 2)
++        {
++            ggml_backend_t cpu = ggml_backend_cpu_init();
++            ggml_backend_cpu_set_n_threads(cpu, 4);
++            ggml_init_params gip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true };
++            ggml_context * gctx = ggml_init(gip);
++            ggml_tensor * gw = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, D, V);
++            ggml_tensor * gh = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, D, 2);
++            auto ws = llama_ts_svd_lm_head::create_workspace();
++            llama_ts_svd_op_ctx op_ctx;
++            op_ctx.svd = svd.get();
++            op_ctx.ws  = ws.get();
++            op_ctx.params.top_k = 1;
++            op_ctx.params.k0 = 64;
++            op_ctx.params.dense_threshold = 16384;
++            ggml_tensor * args[2] = { gw, gh };
++            ggml_tensor * gout = ggml_custom_4d(gctx, GGML_TYPE_F32, V, 2, 1, 1,
++                    args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX, &op_ctx);
++            ggml_backend_buffer_t gbuf = ggml_backend_alloc_ctx_tensors(gctx, cpu);
++            ggml_backend_tensor_set(gw, w_f32.data(), 0, w_f32.size() * sizeof(float));
++            std::vector<float> h2((size_t) 2 * D);
++            std::memcpy(h2.data(), h.data(), D * sizeof(float));
++            for (uint32_t j = 0; j < D; ++j) h2[D + j] = -h[j];
++            ggml_backend_tensor_set(gh, h2.data(), 0, h2.size() * sizeof(float));
++
++            ggml_cgraph * gf = ggml_new_graph(gctx);
++            ggml_build_forward_expand(gf, gout);
++            CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "MT SVD custom_op failed");
++
++            std::vector<float> got2((size_t) 2 * V);
++            ggml_backend_tensor_get(gout, got2.data(), 0, got2.size() * sizeof(float));
++            for (int r = 0; r < 2; ++r) {
++                llama_ts_svd_lm_head::eval_row_dense(h2.data() + (size_t) r * D, tw_f32, logits_dense.data());
++                const uint32_t ref_t1 = (uint32_t) (std::max_element(logits_dense.begin(), logits_dense.end()) - logits_dense.begin());
++                const uint32_t got_t1 = (uint32_t) (std::max_element(got2.begin() + r * V, got2.begin() + (r + 1) * V) - (got2.begin() + r * V));
++                CHECK(got_t1 == ref_t1, "MT SVD custom_op row %d top-1 mismatch (%u vs %u)", r, got_t1, ref_t1);
++            }
++            ggml_backend_buffer_free(gbuf);
++            ggml_free(gctx);
++            ggml_backend_free(cpu);
++        }
++
++        // Concurrent multi-context thread-safety test (P0-3!): 2 concurrent 2-thread MT groups + 2 ST threads
++        // hammering the EXACT SAME immutable `llama_ts_svd_lm_head` simultaneously!
++        {
++            std::atomic<int> conc_errors { 0 };
++            auto run_mt_group = [&](int seed_base) {
++                auto ws = llama_ts_svd_lm_head::create_workspace();
++                std::mt19937 lrng((uint32_t) seed_base);
++                std::normal_distribution<float> lnd(0.0f, 1.0f);
++                std::vector<float> lh(D), lout(V), lref(V);
++                llama_ts_svd_eval_params lep;
++                lep.top_k = 5; lep.min_p = 0.05f; lep.temp = 1.5f; lep.k0 = 64; lep.dense_threshold = (int32_t) V;
++                for (int it = 0; it < 40; ++it) {
++                    for (uint32_t j = 0; j < D; ++j) lh[j] = lnd(lrng);
++                    std::thread t1([&]() { svd->eval_row_mt(lh.data(), tw_f32, lout.data(), lep, *ws, 1, 2, nullptr); });
++                    svd->eval_row_mt(lh.data(), tw_f32, lout.data(), lep, *ws, 0, 2, nullptr);
++                    t1.join();
++                    llama_ts_svd_lm_head::eval_row_dense(lh.data(), tw_f32, lref.data());
++                    const uint32_t rt1 = (uint32_t) (std::max_element(lref.begin(), lref.end()) - lref.begin());
++                    const uint32_t gt1 = (uint32_t) (std::max_element(lout.begin(), lout.end()) - lout.begin());
++                    if (rt1 != gt1 && std::fabs(lref[rt1] - lref[gt1]) > 1e-5f) ++conc_errors;
++                }
++            };
++            auto run_st_caller = [&](int seed_base) {
++                std::mt19937 lrng((uint32_t) seed_base);
++                std::normal_distribution<float> lnd(0.0f, 1.0f);
++                std::vector<float> lh(D), lout(V), lref(V);
++                llama_ts_svd_eval_params lep;
++                lep.top_k = 1; lep.min_p = 0.0f; lep.k0 = 64; lep.dense_threshold = (int32_t) V;
++                for (int it = 0; it < 40; ++it) {
++                    for (uint32_t j = 0; j < D; ++j) lh[j] = lnd(lrng);
++                    svd->eval_row(lh.data(), tw_f32, lout.data(), lep, nullptr);
++                    llama_ts_svd_lm_head::eval_row_dense(lh.data(), tw_f32, lref.data());
++                    const uint32_t rt1 = (uint32_t) (std::max_element(lref.begin(), lref.end()) - lref.begin());
++                    const uint32_t gt1 = (uint32_t) (std::max_element(lout.begin(), lout.end()) - lout.begin());
++                    if (rt1 != gt1 && std::fabs(lref[rt1] - lref[gt1]) > 1e-5f) ++conc_errors;
++                }
++            };
++            std::thread g0(run_mt_group, 1001);
++            std::thread g1(run_mt_group, 2002);
++            std::thread s0(run_st_caller, 3003);
++            std::thread s1(run_st_caller, 4004);
++            g0.join(); g1.join(); s0.join(); s1.join();
++            CHECK(conc_errors.load() == 0, "TSSVDLH2 concurrent multi-context test had %d errors!", conc_errors.load());
++        }
++
++        printf("[PASS] test_svd_lmhead_%s_%s (V=%u D=%u r=%u: 0/%d top-1, 0/%d top-10, 0/%d min-p(T=2.0) misses; "
++               "adv ||h_perp||=%.2e; mean |S|/V=%.2f%%; dense_fallback+MT_graph+CRC+concurrent_4ctx OK)\n",
++               tag, labels[pi], V, D, svd->rank, total, total, total, max_adv_hp,
++               100.0 * ((double) sum_surv / (double) total) / (double) V);
++    }
++
++    ggml_free(ctx);
++    return 0;
++}
++
++static int write_synthetic_tssvdlh2(
++        const std::string & path, ggml_type u_type,
++        uint32_t V, uint32_t D, uint32_t r,
++        const std::vector<float> & vr_f32,
++        const std::vector<float> & u_exact,
++        const std::vector<float> & w_f32) {
++    const ggml_type_traits * tr = ggml_get_type_traits(u_type);
++    const size_t u_row_b = ggml_row_size(u_type, r);
++    std::vector<uint8_t> u_packed((size_t) V * u_row_b);
++    std::vector<float> u_hat((size_t) V * r);
++    for (uint32_t v = 0; v < V; ++v) {
++        tr->from_float_ref(u_exact.data() + (size_t) v * r, u_packed.data() + (size_t) v * u_row_b, r);
++        tr->to_float(u_packed.data() + (size_t) v * u_row_b, u_hat.data() + (size_t) v * r, r);
++    }
++
++    std::vector<uint16_t> rho_par_h(V), rho_perp_h(V);
++    for (uint32_t v = 0; v < V; ++v) {
++        double e_par2 = 0.0;
++        for (uint32_t c = 0; c < r; ++c) {
++            const double d = (double) u_exact[(size_t) v * r + c] - (double) u_hat[(size_t) v * r + c];
++            e_par2 += d * d;
++        }
++        double e_perp2 = 0.0;
++        for (uint32_t j = 0; j < D; ++j) {
++            double recon = 0.0;
++            for (uint32_t c = 0; c < r; ++c) {
++                recon += (double) u_exact[(size_t) v * r + c] * (double) vr_f32[(size_t) c * D + j];
++            }
++            const double d = (double) w_f32[(size_t) v * D + j] - recon;
++            e_perp2 += d * d;
++        }
++        rho_par_h[v]  = ceil_fp16((float) std::sqrt(e_par2));
++        rho_perp_h[v] = ceil_fp16((float) std::sqrt(e_perp2));
++    }
++
++    std::vector<uint8_t> body;
++    const size_t vr_bytes  = vr_f32.size() * sizeof(float);
++    const size_t rho_bytes = (size_t) V * sizeof(uint16_t);
++    body.resize(vr_bytes + u_packed.size() + 2 * rho_bytes);
++    size_t off = 0;
++    std::memcpy(body.data() + off, vr_f32.data(),    vr_bytes);        off += vr_bytes;
++    std::memcpy(body.data() + off, u_packed.data(),  u_packed.size()); off += u_packed.size();
++    std::memcpy(body.data() + off, rho_par_h.data(), rho_bytes);       off += rho_bytes;
++    std::memcpy(body.data() + off, rho_perp_h.data(), rho_bytes);
++
++    uint8_t hdr[40] = {};
++    std::memcpy(hdr, "TSSVDLH2", 8);
++    auto put_u32 = [&](size_t pos, uint32_t val) { std::memcpy(hdr + pos, &val, 4); };
++    put_u32( 8, 2u);
++    put_u32(12, V);
++    put_u32(16, D);
++    put_u32(20, r);
++    put_u32(24, (uint32_t) u_type);
++    put_u32(28, 0u);
++    put_u32(32, test_crc32c(hdr, 32));
++    put_u32(36, test_crc32c(body.data(), body.size()));
++
++    FILE * fp = std::fopen(path.c_str(), "wb");
++    CHECK(fp != nullptr, "Cannot create synthetic TSSVDLH2 '%s'", path.c_str());
++    CHECK(std::fwrite(hdr, 1, 40, fp) == 40, "write hdr failed");
++    CHECK(std::fwrite(body.data(), 1, body.size(), fp) == body.size(), "write body failed");
++    std::fclose(fp);
++    return 0;
++}
++
++static int test_svd_lmhead_builtin_synthetic() {
++    const uint32_t V = 1024, D = 256, r = 64;
++    std::mt19937 rng(314159u);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    // Build exact orthonormal V_r [r, D] via modified Gram-Schmidt in FP64
++    std::vector<double> vr64((size_t) r * D);
++    for (uint32_t i = 0; i < r; ++i) {
++        for (uint32_t j = 0; j < D; ++j) vr64[(size_t) i * D + j] = (double) nd(rng);
++        for (uint32_t p = 0; p < i; ++p) {
++            double dot = 0.0;
++            for (uint32_t j = 0; j < D; ++j) dot += vr64[(size_t) i * D + j] * vr64[(size_t) p * D + j];
++            for (uint32_t j = 0; j < D; ++j) vr64[(size_t) i * D + j] -= dot * vr64[(size_t) p * D + j];
++        }
++        double nrm = 0.0;
++        for (uint32_t j = 0; j < D; ++j) nrm += vr64[(size_t) i * D + j] * vr64[(size_t) i * D + j];
++        nrm = std::sqrt(nrm);
++        for (uint32_t j = 0; j < D; ++j) vr64[(size_t) i * D + j] /= nrm;
++    }
++    std::vector<float> vr_f32((size_t) r * D);
++    for (size_t i = 0; i < vr64.size(); ++i) vr_f32[i] = (float) vr64[i];
++
++    // Build W = U_sig @ V_r + small orthogonal noise, then project U_exact = W @ V_r^T
++    std::vector<float> u_sig((size_t) V * r);
++    for (uint32_t v = 0; v < V; ++v) {
++        for (uint32_t c = 0; c < r; ++c) {
++            const float decay = 1.0f / std::sqrt((float) (c + 1));
++            u_sig[(size_t) v * r + c] = nd(rng) * decay;
++        }
++    }
++    std::vector<float> w_f32((size_t) V * D, 0.0f);
++    for (uint32_t v = 0; v < V; ++v) {
++        for (uint32_t c = 0; c < r; ++c) {
++            const float uc = u_sig[(size_t) v * r + c];
++            const float * vr = vr_f32.data() + (size_t) c * D;
++            for (uint32_t j = 0; j < D; ++j) w_f32[(size_t) v * D + j] += uc * vr[j];
++        }
++        for (uint32_t j = 0; j < D; ++j) w_f32[(size_t) v * D + j] += 0.02f * nd(rng);
++    }
++    std::vector<float> u_exact((size_t) V * r, 0.0f);
++    for (uint32_t v = 0; v < V; ++v) {
++        for (uint32_t c = 0; c < r; ++c) {
++            double acc = 0.0;
++            for (uint32_t j = 0; j < D; ++j) acc += (double) w_f32[(size_t) v * D + j] * (double) vr_f32[(size_t) c * D + j];
++            u_exact[(size_t) v * r + c] = (float) acc;
++        }
++    }
++
++    const std::string p_q8 = "ts_synth_svd_q8.bin";
++    const std::string p_q4 = "ts_synth_svd_q4.bin";
++    if (write_synthetic_tssvdlh2(p_q8, GGML_TYPE_Q8_0, V, D, r, vr_f32, u_exact, w_f32)) return 1;
++    if (write_synthetic_tssvdlh2(p_q4, GGML_TYPE_Q4_0, V, D, r, vr_f32, u_exact, w_f32)) {
++        std::remove(p_q8.c_str());
++        return 1;
++    }
++
++    const int rc = verify_svd_lmhead_files(p_q8, p_q4, w_f32, V, D, "synth");
++    std::remove(p_q8.c_str());
++    std::remove(p_q4.c_str());
++    return rc;
++}
++
++static int test_svd_lmhead_sidecar(const std::string & q8_path, const std::string & q4_path,
++                                   const std::string & w_f32_path, uint32_t V, uint32_t D) {
++    std::vector<float> w_f32((size_t) V * D);
++    FILE * fp = std::fopen(w_f32_path.c_str(), "rb");
++    CHECK(fp != nullptr, "Cannot open W_f32 '%s'", w_f32_path.c_str());
++    const size_t nread = std::fread(w_f32.data(), sizeof(float), w_f32.size(), fp);
++    std::fclose(fp);
++    CHECK(nread == w_f32.size(), "Short read on W_f32 '%s'", w_f32_path.c_str());
++    return verify_svd_lmhead_files(q8_path, q4_path, w_f32, V, D, "pr6");
++}
++
++// =========================================================================
++// 7. Live brewtop Microbenchmarks
++// =========================================================================
++
++static void bench_quant_type(enum ggml_type wtype, const char * name, int64_t N, int64_t K, int n_threads) {
++    std::mt19937 rng(12345u);
++    std::normal_distribution<float> nd(0.0f, 0.2f);
++    std::vector<float> w_f32((size_t) (N * K)), x_f32((size_t) K);
++    for (float & v : w_f32) v = nd(rng);
++    for (float & v : x_f32) v = nd(rng);
++
++    const ggml_type_traits * tr = ggml_get_type_traits(wtype);
++    const size_t row_bytes = ggml_row_size(wtype, K);
++    std::vector<uint8_t> w_q(row_bytes * (size_t) N);
++    tr->from_float_ref(w_f32.data(), w_q.data(), N * K);
++
++    std::vector<block_q8_K> x_q8((size_t) (K / QK_K));
++    quantize_row_q8_K_ref(x_f32.data(), x_q8.data(), K);
++
++    const double w_bytes = (double) w_q.size();
++    const int iters = 200;
++    std::vector<float> out((size_t) N);
++
++    auto run_scalar = [&]() {
++        for (int64_t r = 0; r < N; ++r) {
++            if (wtype == GGML_TYPE_TS_LM9) ggml_vec_dot_ts_lm9_f32_generic((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_f32.data(), 0, 1);
++            else                           ggml_vec_dot_ts_lm16_f32_generic((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_f32.data(), 0, 1);
++        }
++    };
++    run_scalar();
++    double t0 = now_us();
++    for (int it = 0; it < iters; ++it) run_scalar();
++    const double us_scalar = (now_us() - t0) / iters;
++
++    auto run_avx_f32 = [&]() {
++        for (int64_t r = 0; r < N; ++r) {
++            if (wtype == GGML_TYPE_TS_LM9) ggml_vec_dot_ts_lm9_f32((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_f32.data(), 0, 1);
++            else                           ggml_vec_dot_ts_lm16_f32((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_f32.data(), 0, 1);
++        }
++    };
++    run_avx_f32();
++    t0 = now_us();
++    for (int it = 0; it < iters; ++it) run_avx_f32();
++    const double us_avx_f32 = (now_us() - t0) / iters;
++
++    auto run_avx_q8 = [&]() {
++        for (int64_t r = 0; r < N; ++r) {
++            if (wtype == GGML_TYPE_TS_LM9) ggml_vec_dot_ts_lm9_q8_K((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_q8.data(), 0, 1);
++            else                           ggml_vec_dot_ts_lm16_q8_K((int) K, &out[(size_t) r], 0, w_q.data() + (size_t) r * row_bytes, 0, x_q8.data(), 0, 1);
++        }
++    };
++    run_avx_q8();
++    t0 = now_us();
++    for (int it = 0; it < iters; ++it) run_avx_q8();
++    const double us_avx_q8 = (now_us() - t0) / iters;
++
++    auto bench_repack = [&](int nt, int fast_mode) -> double {
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(cpu, nt);
++        ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_tensor * tw = ggml_new_tensor_2d(ctx, wtype, K, N);
++        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
++        ggml_tensor * ty = ggml_mul_mat(ctx, tw, tx);
++
++        ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(find_repack_buft(cpu), ggml_nbytes(tw));
++        ggml_backend_buffer_t bh = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(tx) + ggml_nbytes(ty) + 128);
++        ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++        uint8_t * hb = (uint8_t *) ggml_backend_buffer_get_base(bh);
++        ggml_backend_tensor_alloc(bh, tx, hb);
++        ggml_backend_tensor_alloc(bh, ty, hb + ((ggml_nbytes(tx) + 63u) & ~63u));
++        ggml_backend_tensor_set(tw, w_q.data(), 0, w_q.size());
++        ggml_backend_tensor_set(tx, x_f32.data(), 0, x_f32.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, ty);
++
++        ggml_ts_set_fast_int8(fast_mode);
++        for (int w = 0; w < 10; ++w) ggml_backend_graph_compute(cpu, gf);
++        const double ts = now_us();
++        for (int it = 0; it < iters; ++it) ggml_backend_graph_compute(cpu, gf);
++        const double avg_us = (now_us() - ts) / iters;
++        ggml_ts_set_fast_int8(-1);
++
++        ggml_backend_buffer_free(bh);
++        ggml_backend_buffer_free(bw);
++        ggml_free(ctx);
++        ggml_backend_free(cpu);
++        return avg_us;
++    };
++
++    const double us_rep_f32_1t = bench_repack(1, 0);
++    const double us_rep_i8_1t  = bench_repack(1, 1);
++    const double us_rep_i8_mt  = bench_repack(n_threads, 1);
++
++    auto gbs = [&](double us) { return (w_bytes / 1e9) / (us * 1e-6); };
++    printf("  %-7s [%4lldx%-4lld] (%5.1f KB): scalar_1T=%6.1f us (%5.2f GB/s) | "
++           "unrep_f32_1T=%6.1f us (%4.2fx) | unrep_q8_1T=%5.1f us (%5.2f GB/s, %4.2fx) | "
++           "repack_f32_1T=%5.1f us (%4.2fx) | repack_i8_1T=%5.1f us (%5.2f GB/s, %4.2fx) | "
++           "repack_i8_%dT=%5.1f us (%5.2f GB/s, %4.2fx)\n",
++           name, (long long) N, (long long) K, w_bytes / 1024.0,
++           us_scalar, gbs(us_scalar),
++           us_avx_f32, us_scalar / us_avx_f32,
++           us_avx_q8, gbs(us_avx_q8), us_scalar / us_avx_q8,
++           us_rep_f32_1t, us_scalar / us_rep_f32_1t,
++           us_rep_i8_1t, gbs(us_rep_i8_1t), us_scalar / us_rep_i8_1t,
++           n_threads, us_rep_i8_mt, gbs(us_rep_i8_mt), us_scalar / us_rep_i8_mt);
++}
++
++static void run_microbenchmarks(const std::string & svd_q8_path, const std::string & svd_w_path,
++                                uint32_t svd_V, uint32_t svd_D) {
++    printf("\n=== LIVE BREWTOP MICROBENCHMARKS ===\n");
++    const int nt = 6;
++    bench_quant_type(GGML_TYPE_TS_LM9,  "TS_LM9",  2048,  512, nt);
++    bench_quant_type(GGML_TYPE_TS_LM9,  "TS_LM9",   512, 2048, nt);
++    bench_quant_type(GGML_TYPE_TS_LM16, "TS_LM16", 2048,  512, nt);
++    bench_quant_type(GGML_TYPE_TS_LM16, "TS_LM16",  512, 2048, nt);
++
++    // PTQ1_0 & PTQ2_0 PLE row gather microbenchmark (128-wide rows, 1024-row batch)
++    {
++        const int64_t n_rows = 1024;
++        std::vector<float> src((size_t) (n_rows * 128), 0.25f), out((size_t) (n_rows * 128));
++        std::vector<block_ts_ptq1_0> p1((size_t) n_rows);
++        std::vector<block_ts_ptq2_0> p2((size_t) n_rows);
++        quantize_row_ts_ptq1_0_ref(src.data(), p1.data(), n_rows * 128);
++        quantize_row_ts_ptq2_0_ref(src.data(), p2.data(), n_rows * 128);
++
++        const int iters = 1000;
++        double t0 = now_us();
++        for (int i = 0; i < iters; ++i) ggml_cpu_dequantize_row_ts_ptq1_0_generic(p1.data(), out.data(), n_rows * 128);
++        const double p1_sc = (now_us() - t0) / (iters * n_rows);
++
++        t0 = now_us();
++        for (int i = 0; i < iters; ++i) ggml_cpu_dequantize_row_ts_ptq1_0(p1.data(), out.data(), n_rows * 128);
++        const double p1_ax = (now_us() - t0) / (iters * n_rows);
++
++        t0 = now_us();
++        for (int i = 0; i < iters; ++i) ggml_cpu_dequantize_row_ts_ptq2_0_generic(p2.data(), out.data(), n_rows * 128);
++        const double p2_sc = (now_us() - t0) / (iters * n_rows);
++
++        t0 = now_us();
++        for (int i = 0; i < iters; ++i) ggml_cpu_dequantize_row_ts_ptq2_0(p2.data(), out.data(), n_rows * 128);
++        const double p2_ax = (now_us() - t0) / (iters * n_rows);
++
++        printf("  TS_PTQ1_0 [128] row gather: scalar=%.4f us/row | AVX2=%.4f us/row (%.2fx speedup)\n", p1_sc, p1_ax, p1_sc / p1_ax);
++        printf("  TS_PTQ2_0 [128] row gather: scalar=%.4f us/row | AVX2=%.4f us/row (%.2fx speedup)\n", p2_sc, p2_ax, p2_sc / p2_ax);
++    }
++
++    // K6 FWHT R2048 & R256 microbenchmark
++    {
++        for (int64_t n : { 256LL, 2048LL }) {
++            std::vector<float> x((size_t) n, 0.3f), sg((size_t) n, 1.0f), y((size_t) n);
++            const float sc = 1.0f / std::sqrt((float) n);
++            const int iters = (n == 256) ? 100000 : 20000;
++            double t0 = now_us();
++            for (int i = 0; i < iters; ++i) ggml_ts_fwht_row_f32_scalar(x.data(), sg.data(), y.data(), n, sc);
++            const double sc_us = (now_us() - t0) / iters;
++            t0 = now_us();
++            for (int i = 0; i < iters; ++i) ggml_ts_fwht_row_f32(x.data(), sg.data(), y.data(), n, sc);
++            const double ax_us = (now_us() - t0) / iters;
++            printf("  K6 FWHT R%-4lld (fused sign+scale): scalar=%.3f us | AVX2=%.3f us (%.2fx speedup)\n",
++                   (long long) n, sc_us, ax_us, sc_us / ax_us);
++        }
++    }
++
++    // TSSVDLH2 exact top-1 / top-40 vs dense lm_head microbenchmark (6T)
++    if (!svd_q8_path.empty() && !svd_w_path.empty()) {
++        auto svd = llama_ts_svd_lm_head::open(svd_q8_path);
++        std::vector<float> w_f32((size_t) svd_V * svd_D);
++        FILE * fp = std::fopen(svd_w_path.c_str(), "rb");
++        if (fp && std::fread(w_f32.data(), sizeof(float), w_f32.size(), fp) == w_f32.size()) {
++            std::fclose(fp);
++            std::vector<uint8_t> w_q6k(ggml_row_size(GGML_TYPE_Q6_K, svd_D) * (size_t) svd_V);
++            quantize_q6_K(w_f32.data(), w_q6k.data(), (int64_t) svd_V, (int64_t) svd_D, nullptr);
++
++            ggml_backend_t cpu = ggml_backend_cpu_init();
++            ggml_backend_cpu_set_n_threads(cpu, nt);
++            ggml_init_params ip { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 4 + 4096, nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, svd_D, svd_V);
++            ggml_tensor * th = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  svd_D, 1);
++            ggml_tensor * ty_dense = ggml_mul_mat(ctx, tw, th);
++
++            auto ws1  = llama_ts_svd_lm_head::create_workspace();
++            auto ws40 = llama_ts_svd_lm_head::create_workspace();
++            llama_ts_svd_op_ctx op_top1 { svd.get(), { 1,  0.0f, 1.0f, 64, 16384 }, ws1.get()  };
++            llama_ts_svd_op_ctx op_top40{ svd.get(), { 40, 0.0f, 1.0f, 80, 16384 }, ws40.get() };
++            ggml_tensor * args[2] = { tw, th };
++            ggml_tensor * ty_t1  = ggml_custom_4d(ctx, GGML_TYPE_F32, svd_V, 1, 1, 1, args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX, &op_top1);
++            ggml_tensor * ty_t40 = ggml_custom_4d(ctx, GGML_TYPE_F32, svd_V, 1, 1, 1, args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX, &op_top40);
++
++            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++            ggml_backend_tensor_set(tw, w_q6k.data(), 0, w_q6k.size());
++
++            std::mt19937 rng(777u);
++            std::normal_distribution<float> nd(0.0f, 1.0f);
++            std::vector<float> h(svd_D, 0.0f);
++            for (uint32_t c = 0; c < std::min<uint32_t>(8u, svd->rank); ++c) {
++                const float coeff = nd(rng);
++                for (uint32_t j = 0; j < svd_D; ++j) h[j] += coeff * svd->v_r[(size_t) c * svd_D + j];
++            }
++            for (uint32_t j = 0; j < svd_D; ++j) h[j] += 0.03f * nd(rng);
++            ggml_backend_tensor_set(th, h.data(), 0, h.size() * sizeof(float));
++
++            ggml_cgraph * gf_d  = ggml_new_graph(ctx); ggml_build_forward_expand(gf_d,  ty_dense);
++            ggml_cgraph * gf_t1 = ggml_new_graph(ctx); ggml_build_forward_expand(gf_t1, ty_t1);
++            ggml_cgraph * gf_40 = ggml_new_graph(ctx); ggml_build_forward_expand(gf_40, ty_t40);
++
++            const int biters = 20;
++            ggml_backend_graph_compute(cpu, gf_d);
++            double t0 = now_us();
++            for (int i = 0; i < biters; ++i) ggml_backend_graph_compute(cpu, gf_d);
++            const double ms_dense = (now_us() - t0) / (biters * 1000.0);
++
++            ggml_backend_graph_compute(cpu, gf_t1);
++            t0 = now_us();
++            for (int i = 0; i < biters; ++i) ggml_backend_graph_compute(cpu, gf_t1);
++            const double ms_t1 = (now_us() - t0) / (biters * 1000.0);
++
++            ggml_backend_graph_compute(cpu, gf_40);
++            t0 = now_us();
++            for (int i = 0; i < biters; ++i) ggml_backend_graph_compute(cpu, gf_40);
++            const double ms_t40 = (now_us() - t0) / (biters * 1000.0);
++
++            std::vector<float> tmp_out(svd_V);
++            llama_ts_svd_eval_stats st1, st40;
++            svd->eval_row(h.data(), tw, tmp_out.data(), op_top1.params,  &st1);
++            svd->eval_row(h.data(), tw, tmp_out.data(), op_top40.params, &st40);
++
++            printf("  TSSVDLH2 Q6_K lm_head [V=%u D=%u r=%u, %dT]: dense=%.3f ms | "
++                   "exact_top1=%.3f ms (|S|/V=%.2f%%, %.2fx) | exact_top40=%.3f ms (|S|/V=%.2f%%, %.2fx)\n",
++                   svd_V, svd_D, svd->rank, nt, ms_dense,
++                   ms_t1,  100.0 * st1.n_surviving  / svd_V, ms_dense / ms_t1,
++                   ms_t40, 100.0 * st40.n_surviving / svd_V, ms_dense / ms_t40);
++
++            ggml_backend_buffer_free(buf);
++            ggml_free(ctx);
++            ggml_backend_free(cpu);
++        } else if (fp) {
++            std::fclose(fp);
++        }
++    }
++}
++
++int main(int argc, char ** argv) {
++    ggml_cpu_init();
++
++    std::string svd_q8, svd_q4, svd_wf32;
++    uint32_t svd_V = 0, svd_D = 0;
++    std::string bench_svd_q8, bench_svd_w;
++    uint32_t bench_V = 0, bench_D = 0;
++    bool do_bench = false;
++
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--svd-test") == 0 && i + 5 < argc) {
++            svd_q8   = argv[++i];
++            svd_q4   = argv[++i];
++            svd_wf32 = argv[++i];
++            svd_V    = (uint32_t) std::stoul(argv[++i]);
++            svd_D    = (uint32_t) std::stoul(argv[++i]);
++        } else if (std::strcmp(argv[i], "--bench-svd") == 0 && i + 4 < argc) {
++            bench_svd_q8 = argv[++i];
++            bench_svd_w  = argv[++i];
++            bench_V      = (uint32_t) std::stoul(argv[++i]);
++            bench_D      = (uint32_t) std::stoul(argv[++i]);
++            do_bench = true;
++        } else if (std::strcmp(argv[i], "--bench") == 0) {
++            do_bench = true;
++        }
++    }
++
++    if (test_arm_neon_vqdmulhq_exhaustive())                  return 1;
++    if (test_saturation_free_extreme_inputs())                return 1;
++    if (test_repack_mul_mat_and_id(GGML_TYPE_TS_LM9,  "TS_LM9"))  return 1;
++    if (test_repack_mul_mat_and_id(GGML_TYPE_TS_LM16, "TS_LM16")) return 1;
++    if (test_ptq_avx2_exact_parity())                         return 1;
++    if (test_k6_fwht_parity())                                return 1;
++    if (test_svd_lmhead_builtin_synthetic())                  return 1;
++    if (!svd_q8.empty()) {
++        if (test_svd_lmhead_sidecar(svd_q8, svd_q4, svd_wf32, svd_V, svd_D)) return 1;
++    }
++
++    if (do_bench) {
++        run_microbenchmarks(bench_svd_q8, bench_svd_w, bench_V, bench_D);
++    }
++
++    printf("ALL TRITSPEED V2 SIMD / REPACK / FWHT / SVD TESTS PASSED!\n");
++    return 0;
++}
+-- 
+2.56.0
+
