@@ -551,18 +551,63 @@ def run_cpp_check(
     return top1, top1_logit, l2
 
 
-def run_cli_smoke(cli_bin: Path, label: str, shard1: Path, tsv5_path: Path | None = None) -> None:
+def run_cli_smoke(
+    cli_bin: Path,
+    label: str,
+    shard1: Path,
+    tsv5_path: Path | None = None,
+    extra_flags: list[str] | None = None,
+) -> tuple[str, str]:
     cmd = [
         str(cli_bin), "-m", str(shard1), "-p", "tok0 tok5", "-n", "4",
         "--temp", "0", "-ngl", "0", "--no-warmup", "--single-turn", "--no-display-prompt",
     ]
     if tsv5_path is not None:
         cmd.extend(["--ts-ple-tsv5", str(tsv5_path)])
+    if extra_flags:
+        cmd.extend(extra_flags)
     cli_proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if cli_proc.returncode != 0:
         print(cli_proc.stdout + "\n" + cli_proc.stderr, file=sys.stderr)
         raise RuntimeError(f"llama-cli failed on {label} (rc={cli_proc.returncode})")
     print(f"  -> llama-cli OK ({label})")
+    return cli_proc.stdout.strip(), cli_proc.stderr
+
+
+def run_runtime_nvme_parity(
+    rt_test_bin: Path,
+    label: str,
+    shard1: Path,
+    tsv5_path: Path | None = None,
+) -> None:
+    cmd = [str(rt_test_bin), "--gguf", str(shard1)]
+    if tsv5_path is not None:
+        cmd.extend(["--tsv5", str(tsv5_path)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    combined = proc.stdout + "\n" + proc.stderr
+    if proc.returncode != 0:
+        print(combined, file=sys.stderr)
+        raise RuntimeError(f"test-tritspeed-v2-runtime --gguf failed on {label} (rc={proc.returncode})")
+    m = re.search(
+        r"e2e_ram_vs_direct_nvme_s3fifo: top1=\((\d+),(\d+)\), ple_diff=([0-9.eE+\-]+), pre_diff=([0-9.eE+\-]+), dec_diff=([0-9.eE+\-]+), nvme_det_diff=([0-9.eE+\-]+), no_alloc_fit=OK",
+        proc.stdout,
+    )
+    if not m:
+        print(combined, file=sys.stderr)
+        raise RuntimeError(f"Missing RAM vs Direct-NVMe parity summary on {label}")
+    ple_diff = float(m.group(3))
+    pre_diff = float(m.group(4))
+    dec_diff = float(m.group(5))
+    det_diff = float(m.group(6))
+    if det_diff != 0.0:
+        raise RuntimeError(f"Non-zero Direct-NVMe det_diff={det_diff} on {label}")
+    if ple_diff > 1e-5 or pre_diff > 1e-4 or dec_diff > 1e-2:
+        raise RuntimeError(f"RAM vs Direct-NVMe logit diff out of tolerance ({ple_diff}, {pre_diff}, {dec_diff}) on {label}")
+    if "[TritSpeed Direct-NVMe PLE]" not in combined or "[TritSpeed S3-FIFO Cold-MoE]" not in combined:
+        print(combined, file=sys.stderr)
+        raise RuntimeError(f"Missing direct-I/O telemetry lines on {label}")
+    print(f"  -> [PASS] RAM vs Direct-NVMe PLE + S3-FIFO + Layer-Major ({label}): "
+          f"top1=({m.group(1)},{m.group(2)}), ple_diff={ple_diff:.6f}, pre_diff={pre_diff:.6f}, dec_diff={dec_diff:.6f}, det_diff={det_diff:.6f}")
 
 
 def main() -> int:
@@ -574,6 +619,7 @@ def main() -> int:
     pr6_dir = Path(args.pr6_dir).resolve()
     bin_dir = Path(args.bin_dir).resolve()
     test_bin = bin_dir / "test-tritspeed-v2"
+    rt_test_bin = bin_dir / "test-tritspeed-v2-runtime"
     cli_bin = bin_dir / "llama-cli"
     if not test_bin.is_file():
         raise FileNotFoundError(f"Missing {test_bin}")
@@ -627,8 +673,33 @@ def main() -> int:
             print(f"  -> [PASS] python_vs_cpp_parity ({cname}): moe_I512_max_err={err_moe:.2e}, ple_max_err={err_ple:.2e} (<= 1e-3)")
             results[cname] = (top1, top1_logit, l2)
 
-            if cli_bin.is_file() and cname in ("iq4_nl_ple", "ts_ptq1_eigen_ple", "tsv5_v2_ple"):
-                run_cli_smoke(cli_bin, cname, shard1, tsv5_path=tsv5_arg)
+            if rt_test_bin.is_file():
+                run_runtime_nvme_parity(rt_test_bin, cname, shard1, tsv5_path=tsv5_arg)
+
+            if cli_bin.is_file():
+                ram_out, _ = run_cli_smoke(
+                    cli_bin, f"{cname} [RAM]", shard1, tsv5_path=tsv5_arg,
+                    extra_flags=["--ts-ple-mode", "ram"],
+                )
+                nvme_out, nvme_err = run_cli_smoke(
+                    cli_bin, f"{cname} [Direct-NVMe+S3-FIFO+LayerMajor]", shard1, tsv5_path=tsv5_arg,
+                    extra_flags=[
+                        "--ts-ple-mode", "direct",
+                        "--ts-ple-cache-mb", "4",
+                        "--ts-cold-tier", "gguf",
+                        "--ts-vram-expert-gb", "0.001",
+                        "--ts-prefill-layer-major",
+                        "--ts-prefill-layer-major-min-tokens", "2",
+                        "--ts-direct-io-telemetry",
+                    ],
+                )
+                if ram_out != nvme_out:
+                    raise RuntimeError(
+                        f"llama-cli output mismatch ({cname}): RAM={ram_out!r} vs Direct-NVMe={nvme_out!r}"
+                    )
+                if "[TritSpeed Direct-NVMe PLE]" not in nvme_err or "[TritSpeed S3-FIFO Cold-MoE]" not in nvme_err:
+                    raise RuntimeError(f"llama-cli missing Direct-I/O telemetry on {cname}:\n{nvme_err}")
+                print(f"  -> [PASS] llama-cli RAM == Direct-NVMe+S3-FIFO+LayerMajor exact token match ({cname})")
 
         # Also test --ts-ple-tsv5 overriding a 2-shard GGUF (P1-3 TENSOR_SKIP + P0-3 llama_params_fit!)
         if cli_bin.is_file():
@@ -642,7 +713,7 @@ def main() -> int:
         for cname, (top1, logit, l2) in results.items():
             rel_l2 = abs(l2 - l2_ref) / max(l2_ref, 1e-6)
             assert l2 > 0.0 and rel_l2 < 0.25, f"{cname} L2={l2} diverged from iq4_nl L2={l2_ref}"
-        print("\nALL 4 CROSS-REPO PR 6 -> PR 2 E2E MINI-QWEN4 (I=512) + PYTHON-VS-C++ PARITY TESTS PASSED (0 warnings, 0.000000 det diff)!")
+        print("\nALL 4 CROSS-REPO PR 6 -> PR 2/5B E2E MINI-QWEN4 (I=512) + RAM-VS-DIRECT-NVME-S3FIFO PARITY TESTS PASSED!")
     return 0
 
 
