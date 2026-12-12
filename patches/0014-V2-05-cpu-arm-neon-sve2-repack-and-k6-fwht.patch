@@ -1,27 +1,27 @@
-From 90a97c8f3d71cc2cb6b60a9b8c496af4444b6e96 Mon Sep 17 00:00:00 2001
+From 29dd8599e4e9640d45ff57b610b9310e4362818a Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 20:31:06 -0500
-Subject: [PATCH 2/4] ggml-cpu: Arm NEON/SVE2 TS_LM9/LM16/PTQ repack+SIMD and
+Subject: [PATCH 14/16] ggml-cpu: Arm NEON/SVE2 TS_LM9/LM16/PTQ repack+SIMD and
  AVX2/NEON K6 radix-8 FWHT
 
 ---
  ggml/src/ggml-cpu/arch/arm/quants.c      | 260 ++++++++++
  ggml/src/ggml-cpu/arch/arm/repack.cpp    | 104 ++++
  ggml/src/ggml-cpu/arch/arm/ts_lm16_arm.h | 245 ++++++++++
- ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h  | 588 +++++++++++++++++++++++
- ggml/src/ggml-cpu/ops.cpp                | 147 +++---
+ ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h  | 594 +++++++++++++++++++++++
+ ggml/src/ggml-cpu/ops.cpp                | 148 +++---
  ggml/src/ggml-cpu/ops.h                  |   2 +
  ggml/src/ggml-cpu/quants.c               |   3 +-
- ggml/src/ggml-cpu/repack.cpp             | 240 +++++++++
+ ggml/src/ggml-cpu/repack.cpp             | 248 ++++++++++
  ggml/src/ggml-cpu/repack.h               |  14 +
  ggml/src/ggml-cpu/ts_fwht.h              | 333 +++++++++++++
- 10 files changed, 1867 insertions(+), 69 deletions(-)
+ 10 files changed, 1882 insertions(+), 69 deletions(-)
  create mode 100644 ggml/src/ggml-cpu/arch/arm/ts_lm16_arm.h
  create mode 100644 ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h
  create mode 100644 ggml/src/ggml-cpu/ts_fwht.h
 
 diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
-index 4df806c..3eebc57 100644
+index 4df806c..2eae535 100644
 --- a/ggml/src/ggml-cpu/arch/arm/quants.c
 +++ b/ggml/src/ggml-cpu/arch/arm/quants.c
 @@ -4549,3 +4549,263 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
@@ -33,13 +33,13 @@ index 4df806c..3eebc57 100644
 +// TritSpeed v2 Arm NEON / SVE2 vec_dot & PTQ1_0/PTQ2_0 SIMD dequantize
 +// =========================================================================
 +
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +#include "ts_lm9_arm.h"
 +#include "ts_lm16_arm.h"
 +#endif
 +
 +void ggml_vec_dot_ts_lm9_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(nrc == 1);
 +    assert(n % QK_TS_LM9 == 0);
 +    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
@@ -115,7 +115,7 @@ index 4df806c..3eebc57 100644
 +}
 +
 +void ggml_vec_dot_ts_lm9_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(nrc == 1);
 +    assert(n % QK_TS_LM9 == 0);
 +    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
@@ -126,7 +126,7 @@ index 4df806c..3eebc57 100644
 +}
 +
 +void ggml_vec_dot_ts_lm16_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(nrc == 1);
 +    assert(n % QK_TS_LM16 == 0);
 +    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
@@ -162,7 +162,7 @@ index 4df806c..3eebc57 100644
 +}
 +
 +void ggml_vec_dot_ts_lm16_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(nrc == 1);
 +    assert(n % QK_TS_LM16 == 0);
 +    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
@@ -173,7 +173,7 @@ index 4df806c..3eebc57 100644
 +}
 +
 +void ggml_cpu_dequantize_row_ts_ptq1_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(k % QK_TS_PTQ1_0 == 0);
 +    const block_ts_ptq1_0 * GGML_RESTRICT x = (const block_ts_ptq1_0 *) vx;
 +    const int64_t nb = k / QK_TS_PTQ1_0;
@@ -227,7 +227,7 @@ index 4df806c..3eebc57 100644
 +}
 +
 +void ggml_cpu_dequantize_row_ts_ptq2_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    assert(k % QK_TS_PTQ2_0 == 0);
 +    const block_ts_ptq2_0 * GGML_RESTRICT x = (const block_ts_ptq2_0 *) vx;
 +    const int64_t nb = k / QK_TS_PTQ2_0;
@@ -289,7 +289,7 @@ index 4df806c..3eebc57 100644
 +#endif
 +}
 diff --git a/ggml/src/ggml-cpu/arch/arm/repack.cpp b/ggml/src/ggml-cpu/arch/arm/repack.cpp
-index 18cb183..173864e 100644
+index 18cb183..cf10d1e 100644
 --- a/ggml/src/ggml-cpu/arch/arm/repack.cpp
 +++ b/ggml/src/ggml-cpu/arch/arm/repack.cpp
 @@ -7052,3 +7052,107 @@ void ggml_gemm_q2_0_8x8_q8_0(int                        n,
@@ -298,13 +298,13 @@ index 18cb183..173864e 100644
  }
 +
 +// TritSpeed v2: Arm NEON (dotprod / i8mm) & SVE2 8-row repacked TS_LM9 & TS_LM16 kernels
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +#include "ts_lm9_arm.h"
 +#include "ts_lm16_arm.h"
 +#endif
 +
 +void ggml_ts_lm9_arm_repack_slice(const void * src, void * dst, int64_t rows, int64_t k) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm9_arm_repack_slice((const block_ts_lm9 *) src, (uint8_t *) dst, rows, k);
 +#else
 +    UNUSED(src); UNUSED(dst); UNUSED(rows); UNUSED(k);
@@ -313,7 +313,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm16_arm_repack_slice(const void * src, void * dst, int64_t rows, int64_t k) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm16_arm_repack_slice((const block_ts_lm16 *) src, (uint8_t *) dst, rows, k);
 +#else
 +    UNUSED(src); UNUSED(dst); UNUSED(rows); UNUSED(k);
@@ -322,7 +322,7 @@ index 18cb183..173864e 100644
 +}
 +
 +size_t ggml_ts_arm_q8k_row_bytes(int64_t k) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    return (size_t) (k / 256) * sizeof(ts_arm_q8k_act_t);
 +#else
 +    return (size_t) (k / 256) * 260u;
@@ -330,7 +330,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_arm_quantize_q8k_row(const float * x, int64_t k, void * out) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_arm_quantize_q8k_row(x, k, (ts_arm_q8k_act_t *) out);
 +#else
 +    UNUSED(x); UNUSED(k); UNUSED(out);
@@ -339,7 +339,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_arm_quantize_q8k_row_strided(const char * x_ptr, size_t nb0, int64_t k, void * out) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_arm_quantize_q8k_row_strided(x_ptr, nb0, k, (ts_arm_q8k_act_t *) out);
 +#else
 +    UNUSED(x_ptr); UNUSED(nb0); UNUSED(k); UNUSED(out);
@@ -348,7 +348,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm9_arm_panels_q8k(const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm9_arm_panels_q8k((const uint8_t *) packed, k, (const ts_arm_q8k_act_t *) acts, dst, p0, p1);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(dst); UNUSED(p0); UNUSED(p1);
@@ -357,7 +357,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm9_arm_panels_m_q8k(const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm9_arm_panels_m_q8k((const uint8_t *) packed, k, (const ts_arm_q8k_act_t *) acts, act_stride, m, p0, p1, dst, ld);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(act_stride); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
@@ -366,7 +366,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm9_arm_panels_f32(const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm9_arm_panels_f32((const uint8_t *) packed, k, x, dst, p0, p1);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(x); UNUSED(dst); UNUSED(p0); UNUSED(p1);
@@ -375,7 +375,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm16_arm_panels_q8k(const void * packed, int64_t k, const void * acts, float * dst, int64_t p0, int64_t p1) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm16_arm_panels_q8k((const uint8_t *) packed, k, (const ts_arm_q8k_act_t *) acts, dst, p0, p1);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(dst); UNUSED(p0); UNUSED(p1);
@@ -384,7 +384,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm16_arm_panels_m_q8k(const void * packed, int64_t k, const void * acts, int64_t act_stride, int64_t m, int64_t p0, int64_t p1, float * dst, int64_t ld) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm16_arm_panels_m_q8k((const uint8_t *) packed, k, (const ts_arm_q8k_act_t *) acts, act_stride, m, p0, p1, dst, ld);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(acts); UNUSED(act_stride); UNUSED(m); UNUSED(p0); UNUSED(p1); UNUSED(dst); UNUSED(ld);
@@ -393,7 +393,7 @@ index 18cb183..173864e 100644
 +}
 +
 +void ggml_ts_lm16_arm_panels_f32(const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1) {
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +    ts_lm16_arm_panels_f32((const uint8_t *) packed, k, x, dst, p0, p1);
 +#else
 +    UNUSED(packed); UNUSED(k); UNUSED(x); UNUSED(dst); UNUSED(p0); UNUSED(p1);
@@ -402,7 +402,7 @@ index 18cb183..173864e 100644
 +}
 diff --git a/ggml/src/ggml-cpu/arch/arm/ts_lm16_arm.h b/ggml/src/ggml-cpu/arch/arm/ts_lm16_arm.h
 new file mode 100644
-index 0000000..4cdb6c3
+index 0000000..530fa02
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/arch/arm/ts_lm16_arm.h
 @@ -0,0 +1,245 @@
@@ -414,7 +414,7 @@ index 0000000..4cdb6c3
 +//   - Signed Int8-Grid M=127 (`vqtbl1q_s8` + `vdotq_s32` / `vmmlaq_s32`): zero bias shift, zero saturation!
 +#pragma once
 +
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +
 +#include "ts_lm9_arm.h"
 +
@@ -650,13 +650,13 @@ index 0000000..4cdb6c3
 +    *s = sumf;
 +}
 +
-+#endif // defined(__aarch64__) && defined(__ARM_NEON)
++#endif // (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 diff --git a/ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h b/ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h
 new file mode 100644
-index 0000000..3f48c3e
+index 0000000..cd686c8
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/arch/arm/ts_lm9_arm.h
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,594 @@
 +// ts_lm9_arm.h: Arm NEON (dotprod / i8mm) & SVE2 8-row repacked & vec_dot kernels for GGML_TYPE_TS_LM9.
 +//
 +// Key Breakthrough — 1-XOR-on-load + 0-XOR Odd-Radix `vqdmulhq_s16` Base-9 Unpack (0/59,049 errors!):
@@ -673,7 +673,7 @@ index 0000000..3f48c3e
 +//   - Signed Int8-Grid M=81 (`vqtbl1q_s8` + `vdotq_s32` / `vmmlaq_s32`): zero bias shift, zero saturation!
 +#pragma once
 +
-+#if defined(__aarch64__) && defined(__ARM_NEON)
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 +
 +#include <arm_neon.h>
 +#if defined(__ARM_FEATURE_SVE2)
@@ -833,7 +833,7 @@ index 0000000..3f48c3e
 +
 +static inline void ts_arm_load_f16x8_as_f32(const ggml_half * h, float32x4_t * lo, float32x4_t * hi) {
 +#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-+    const float16x8_t hv = vld1q_f16((const __fp16 *) h);
++    const float16x8_t hv = vld1q_f16((const float16_t *) h);
 +    *lo = vcvt_f32_f16(vget_low_f16(hv));
 +    *hi = vcvt_f32_f16(vget_high_f16(hv));
 +#else
@@ -1021,10 +1021,10 @@ index 0000000..3f48c3e
 +                    int32_t ya, yb;
 +                    memcpy(&ya, qy0 + k_base + 16, 4);
 +                    memcpy(&yb, qy1 + k_base + 16, 4);
-+                    d0_t0 = vdotq_s32(d0_t0, q03, vreinterpretq_s8_s32(vdupq_n_s32(ya)));
-+                    d1_t0 = vdotq_s32(d1_t0, q47, vreinterpretq_s8_s32(vdupq_n_s32(ya)));
-+                    d0_t1 = vdotq_s32(d0_t1, q03, vreinterpretq_s8_s32(vdupq_n_s32(yb)));
-+                    d1_t1 = vdotq_s32(d1_t1, q47, vreinterpretq_s8_s32(vdupq_n_s32(yb)));
++                    TS_LM9_ARM_DOT_S32(d0_t0, q03, vreinterpretq_s8_s32(vdupq_n_s32(ya)));
++                    TS_LM9_ARM_DOT_S32(d1_t0, q47, vreinterpretq_s8_s32(vdupq_n_s32(ya)));
++                    TS_LM9_ARM_DOT_S32(d0_t1, q03, vreinterpretq_s8_s32(vdupq_n_s32(yb)));
++                    TS_LM9_ARM_DOT_S32(d1_t1, q47, vreinterpretq_s8_s32(vdupq_n_s32(yb)));
 +                }
 +
 +                // Tail 16 weights: 2 pairs of 8 weights via vmmlaq_s32!
@@ -1175,29 +1175,35 @@ index 0000000..3f48c3e
 +
 +        // qs[0..31]: 32 u16 words -> 5 x 32 bytes
 +        {
-+#if defined(__ARM_FEATURE_SVE2)
-+            // Pure SVE2 unsigned svmulh_u16_x (0 XORs!) for arbitrary SVE vector length
++#if defined(__ARM_FEATURE_SVE2) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++            // Pure vectorized SVE2 unsigned svmulh_u16_x + svuzp1_u8 + svtbl_s8 + svdot_s32 (0 XORs, 0 stack spills!)
 +            const uint64_t vl16 = svcnth();
++            const uint64_t vl8  = svcntb();
 +            int8_t lut16[16];
 +            vst1q_s8(lut16, slut);
-+            int32_t sve_sum = 0;
-+            for (uint64_t m = 0; m < 32; m += vl16) {
-+                const svbool_t pg = svwhilelt_b16(m, (uint64_t) 32);
-+                svuint16_t w = svld1_u16(pg, x[i].qs + m);
-+                const svuint16_t sv9 = svdup_n_u16(9);
++            const svint8_t   svlut = svld1rq_s8(svptrue_b8(), lut16);
++            const svuint16_t sv9   = svdup_n_u16(9);
++            svint32_t svacc = svdup_n_s32(0);
++            for (uint64_t m = 0; m < 32; m += vl8) {
++                const svbool_t pg8     = svwhilelt_b8 (m,        (uint64_t) 32);
++                const svbool_t pg16_lo = svwhilelt_b16(m,        (uint64_t) 32);
++                const svbool_t pg16_hi = svwhilelt_b16(m + vl16, (uint64_t) 32);
++                svuint16_t w0 = svld1_u16(pg16_lo, x[i].qs + m);
++                svuint16_t w1 = svld1_u16(pg16_hi, x[i].qs + m + vl16);
 +                for (int l = 0; l < 5; ++l) {
-+                    const svuint16_t d = svmulh_u16_x(pg, w, sv9);
-+                    if (l < 4) w = svmul_u16_x(pg, w, sv9);
-+                    uint16_t dtmp[128];
-+                    svst1_u16(pg, dtmp, d);
-+                    const uint64_t cnt = (32 - m) < vl16 ? (32 - m) : vl16;
-+                    for (uint64_t j = 0; j < cnt; ++j) {
-+                        const uint16_t dig = dtmp[j] < 9u ? dtmp[j] : 4u;
-+                        sve_sum += (int32_t) lut16[dig] * (int32_t) qy[l * 32 + m + j];
++                    const svuint16_t d0 = svmulh_u16_x(pg16_lo, w0, sv9);
++                    const svuint16_t d1 = svmulh_u16_x(pg16_hi, w1, sv9);
++                    if (l < 4) {
++                        w0 = svmul_u16_x(pg16_lo, w0, sv9);
++                        w1 = svmul_u16_x(pg16_hi, w1, sv9);
 +                    }
++                    const svuint8_t idx = svuzp1_u8(svreinterpret_u8_u16(d0), svreinterpret_u8_u16(d1));
++                    const svint8_t  qv  = svtbl_s8(svlut, idx);
++                    const svint8_t  yv  = svld1_s8(pg8, qy + l * 32 + m);
++                    svacc = svdot_s32(svacc, qv, yv);
 +                }
 +            }
-+            acc0 = vsetq_lane_s32(sve_sum, acc0, 0);
++            acc0 = vsetq_lane_s32((int32_t) svaddv_s32(svptrue_b32(), svacc), acc0, 0);
 +#else
 +            int16x8_t s0 = vreinterpretq_s16_u16(veorq_u16(vld1q_u16(x[i].qs +  0), v8000));
 +            int16x8_t s1 = vreinterpretq_s16_u16(veorq_u16(vld1q_u16(x[i].qs +  8), v8000));
@@ -1244,9 +1250,9 @@ index 0000000..3f48c3e
 +    *s = sumf;
 +}
 +
-+#endif // defined(__aarch64__) && defined(__ARM_NEON)
++#endif // (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f15fab6..33eb790 100644
+index f15fab6..1f7d0a9 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -6,6 +6,7 @@
@@ -1292,7 +1298,7 @@ index f15fab6..33eb790 100644
  }
  static void k6_chain_compute(const k6_chain * ch, const ggml_compute_params * params) {
      const int64_t D = ch->D, hn = ch->hn, nblk = D / hn;
-@@ -10298,6 +10273,64 @@ static void k6_chain_compute(const k6_chain * ch, const ggml_compute_params * pa
+@@ -10298,6 +10273,65 @@ static void k6_chain_compute(const k6_chain * ch, const ggml_compute_params * pa
  }
  #endif
  
@@ -1348,8 +1354,9 @@ index f15fab6..33eb790 100644
 +    float       * dp  = (float *) h->data;
 +    const bool sg_bcast = (sg->ne[1] == 1);
 +
++    const int64_t ne1 = x->ne[1];
 +    for (int64_t r = r0; r < r1; ++r) {
-+        ts_fwht_row_f32(xp + r * rdim, sg_bcast ? sgp : (sgp + r * rdim), dp + r * rdim, rdim, fscale);
++        ts_fwht_row_f32(xp + (size_t) r * rdim, sg_bcast ? sgp : (sgp + (size_t) (r % ne1) * rdim), dp + (size_t) r * rdim, rdim, fscale);
 +    }
 +    return true;
 +}
@@ -1357,7 +1364,7 @@ index f15fab6..33eb790 100644
  extern "C" int ggml_k6_node(const struct ggml_cgraph * cg, int i, const struct ggml_compute_params * params);
  extern "C" int ggml_x1_node(const struct ggml_cgraph * cg, int i, const struct ggml_compute_params * params);
  extern "C" int ggml_k6_node(const struct ggml_cgraph * cg, int i, const struct ggml_compute_params * params) {
-@@ -10314,6 +10347,11 @@ extern "C" int ggml_k6_node(const struct ggml_cgraph * cg, int i, const struct g
+@@ -10314,6 +10348,11 @@ extern "C" int ggml_k6_node(const struct ggml_cgraph * cg, int i, const struct g
          }
      }
  #endif
@@ -1369,7 +1376,7 @@ index f15fab6..33eb790 100644
      return -1;
  }
  // ---- end K6 ----
-@@ -12883,10 +12921,6 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
+@@ -12883,10 +12922,6 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
  
      const float scale = 1.0f / sqrtf((float)n);
  
@@ -1380,7 +1387,7 @@ index f15fab6..33eb790 100644
      for (int64_t r = start_row; r < end_row; r++) {
          const int64_t i13 = r / (ne11 * ne12);
          const int64_t i12 = (r - i13 * ne11 * ne12) / ne11;
-@@ -12895,48 +12929,25 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
+@@ -12895,48 +12930,25 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
          const src_t * src_row = (const src_t *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13);
          float * dst_row = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
  
@@ -1471,10 +1478,10 @@ index 69bd2c2..4fe6916 100644
      ggml_vec_dot_ts_lm9_f32_generic(n, s, bs, vx, bx, vy, by, nrc);
  }
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 26a3ac6..f8e4dac 100644
+index fb40d09..6d6f32d 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
-@@ -6097,6 +6097,228 @@ class tensor_traits_ts_repack_avx2 : public tensor_traits_base {
+@@ -6125,6 +6125,236 @@ class tensor_traits_ts_repack_avx2 : public tensor_traits_base {
  };
  #endif // (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
  
@@ -1517,11 +1524,13 @@ index 26a3ac6..f8e4dac 100644
 +
 +            const int ith = params->ith;
 +            const int nth = params->nth;
-+            GGML_ASSERT(src1->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 && nb0 == sizeof(float));
++            GGML_ASSERT(src1->type == GGML_TYPE_F32 && ne12 % ne02 == 0 && ne13 % ne03 == 0 && nb0 == sizeof(float));
 +
 +            const int64_t k       = ne00;
 +            const int64_t rows    = ne01;
 +            const int64_t m       = ne11;
++            const int64_t r2      = ne12 / ne02;
++            const int64_t r3      = ne13 / ne03;
 +            const int64_t npanel  = rows / 8;
 +            const int64_t ld      = nb1 / sizeof(float);
 +            const bool    fast_i8 = (ggml_ts_get_fast_int8() != 0);
@@ -1548,15 +1557,18 @@ index 26a3ac6..f8e4dac 100644
 +                const int64_t p1 = ((ith + 1) * npanel) / nth;
 +                if (p0 < p1) {
 +                    for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                        const int64_t i03 = i13 / r3;
 +                        for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                            const int64_t i02 = i12 / r2;
++                            const void * src0_slice = (const char *) src0->data + (size_t) i03 * nb03 + (size_t) i02 * nb02;
 +                            const uint8_t * acts = wbase + (size_t) ((i13 * ne12 + i12) * m) * rb;
 +                            float * out = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2);
 +                            if (m == 1) {
-+                                if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_q8k(src0->data, k, acts, out, p0, p1);
-+                                else                   ggml_ts_lm9_arm_panels_q8k (src0->data, k, acts, out, p0, p1);
++                                if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_q8k(src0_slice, k, acts, out, p0, p1);
++                                else                   ggml_ts_lm9_arm_panels_q8k (src0_slice, k, acts, out, p0, p1);
 +                            } else {
-+                                if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_m_q8k(src0->data, k, acts, nb, m, p0, p1, out, ld);
-+                                else                   ggml_ts_lm9_arm_panels_m_q8k (src0->data, k, acts, nb, m, p0, p1, out, ld);
++                                if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_m_q8k(src0_slice, k, acts, nb, m, p0, p1, out, ld);
++                                else                   ggml_ts_lm9_arm_panels_m_q8k (src0_slice, k, acts, nb, m, p0, p1, out, ld);
 +                            }
 +                        }
 +                    }
@@ -1583,15 +1595,18 @@ index 26a3ac6..f8e4dac 100644
 +            const int64_t p1 = ((ith + 1) * npanel) / nth;
 +            if (p0 < p1) {
 +                for (int64_t i13 = 0; i13 < ne13; ++i13) {
++                    const int64_t i03 = i13 / r3;
 +                    for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                        const int64_t i02 = i12 / r2;
++                        const void * src0_slice = (const char *) src0->data + (size_t) i03 * nb03 + (size_t) i02 * nb02;
 +                        for (int64_t t = 0; t < m; ++t) {
 +                            const int64_t col = (i13 * ne12 + i12) * m + t;
 +                            const float * xp = strided
 +                                ? (const float *) (wbase + (size_t) col * f32_rb)
 +                                : (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12 + t * nb11);
 +                            float * out = (float *) ((char *) dst->data + i13 * nb3 + i12 * nb2 + t * nb1);
-+                            if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_f32(src0->data, k, xp, out, p0, p1);
-+                            else                   ggml_ts_lm9_arm_panels_f32 (src0->data, k, xp, out, p0, p1);
++                            if constexpr (IS_LM16) ggml_ts_lm16_arm_panels_f32(src0_slice, k, xp, out, p0, p1);
++                            else                   ggml_ts_lm9_arm_panels_f32 (src0_slice, k, xp, out, p0, p1);
 +                        }
 +                    }
 +                }
@@ -1703,7 +1718,7 @@ index 26a3ac6..f8e4dac 100644
  }  // namespace ggml::cpu::repack
  
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-@@ -6114,6 +6336,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+@@ -6142,6 +6372,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
      static const ggml::cpu::repack::tensor_traits_ts_repack_avx2<false>             ts_lm9_avx2;
      static const ggml::cpu::repack::tensor_traits_ts_repack_avx2<true>              ts_lm16_avx2;
  #endif
@@ -1714,7 +1729,7 @@ index 26a3ac6..f8e4dac 100644
  
      // instance for Q4
      static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
-@@ -6385,6 +6611,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+@@ -6413,6 +6647,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                  return &ts_lm9_avx2;
              }
          }
@@ -1728,7 +1743,7 @@ index 26a3ac6..f8e4dac 100644
  #endif
      } else if (cur->type == GGML_TYPE_TS_LM16) {
  #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-@@ -6393,6 +6626,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+@@ -6421,6 +6662,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                  return &ts_lm16_avx2;
              }
          }
@@ -1743,11 +1758,11 @@ index 26a3ac6..f8e4dac 100644
      }
  
 diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
-index 670f54a..af8b108 100644
+index 5927bda..d2f3092 100644
 --- a/ggml/src/ggml-cpu/repack.h
 +++ b/ggml/src/ggml-cpu/repack.h
-@@ -296,6 +296,20 @@ void   ggml_ts_lm16_avx2_panels_m_q8k      (const void * packed, int64_t k, cons
- void   ggml_ts_lm16_avx2_panels_f32        (const void * packed, int64_t k, const float * x, float * dst, int64_t p0, int64_t p1);
+@@ -300,6 +300,20 @@ void   ggml_ts_lm16_avx2_panels_f32        (const void * packed, int64_t k, cons
+ void   ggml_ts_lm16_avx2_panels_ptrs_f32   (const void * packed, int64_t k, const float * const * x_ptrs, float * const * dst_ptrs, int nt, int64_t p0, int64_t p1);
  #endif
  
 +#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
