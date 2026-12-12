@@ -3,15 +3,21 @@
 
 Sub-50 ms hardware profiler that detects OS, CPU/SIMD, RAM, NVIDIA VRAM
 (including Windows WDDM DXGI headroom guard), Apple Silicon unified memory
-wired limit, Vulkan/ROCm GPUs, and NVMe/USB storage tier, then emits or
-launches the exact optimal `tritspeed-server` flags for every deployment tier:
+wired limit, discrete AMD/Intel Vulkan VRAM, and actual mount-backed NVMe/USB
+storage tier, then emits or launches optimal `llama-server` / `tritspeed-server`
+flags for every deployment tier:
 
   - NVIDIA:  N4 (GB10 128G UMA / RTX PRO 6000 96G), N3 (24G/32G RTX 3090/4090/5090),
-             N2 (16G RTX 4060 Ti/4080/5080 w/ WDDM guard), N1 (12G RTX 3060/4070/5070)
+             N2 (16G RTX 4060 Ti/4080/5080 w/ WDDM guard), N1 (12G RTX 3060/4070/5070),
+             N-MULTI-48G (2x24G), N-MULTI-32G (2x16G)
   - Apple:   M3 (48G+ full wired), M2 (24G/32G Mode 2B zero-swap NVMe PLE),
              M1 (16G Mode 1A 65% S3-FIFO + Layer-Major Prefill)
   - Vulkan:  AMD Strix Halo 128G / Radeon RX / Intel Arc
-  - CPU:     32G+ AVX2/VNNI/NEON laptop (NVMe PLE + DDR4/DDR5 resident main)
+  - CPU:     32G+ AVX2/VNNI/NEON laptop & 16G edge fallback
+
+By default, emits 100% valid `llama-server` (b13085+) flags; pass
+`--v2-server-flags` to emit TritSpeed v2 direct-NVMe PLE / S3-FIFO / L2-pin
+server flags (`--ts-*`).
 """
 from __future__ import annotations
 
@@ -20,7 +26,6 @@ import ctypes
 import json
 import os
 import platform
-import re
 import shlex
 import shutil
 import subprocess
@@ -28,7 +33,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Sequence
 
 
 @dataclass
@@ -69,7 +74,15 @@ class LaunchRecommendation:
         return [server_bin, "-m", model_path, "--host", host, "--port", str(port), *self.server_flags]
 
 
-def _run_quick(cmd: Sequence[str], timeout_s: float = 0.04) -> str:
+def _default_server_bin() -> str:
+    """Auto-detect `tritspeed-server`, falling back to `llama-server`."""
+    for cand in ("tritspeed-server", "llama-server"):
+        if shutil.which(cand):
+            return cand
+    return "llama-server"
+
+
+def _run_quick(cmd: Sequence[str], timeout_s: float = 0.15) -> str:
     try:
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=timeout_s)
         return out.decode("utf-8", errors="replace").strip()
@@ -113,29 +126,68 @@ def _detect_linux_cpu_flags() -> tuple[str, bool, bool, bool]:
 
 
 def _detect_linux_storage_tier(model_path: str | None) -> str:
+    """Inspect the actual mount device backing `model_path` (no subprocesses, < 1 ms)."""
     try:
         target = Path(model_path).resolve() if model_path else Path.cwd().resolve()
-        # Fast /sys/block check without spawning subprocesses (<1 ms)
-        blk = Path("/sys/block")
-        if blk.is_dir():
-            names = [p.name for p in blk.iterdir()]
-            if any(n.startswith("nvme") for n in names):
-                if "usb" in str(target).lower() or "wdblack" in str(target).lower():
-                    return "usb4"
+        probe = target if target.exists() else target.parent
+        probe_str = str(probe)
+
+        best_mp = ""
+        best_dev = ""
+        with open("/proc/mounts", "r", encoding="utf-8") as fp:
+            for line in fp:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                dev, mp = parts[0], parts[1].replace("\\040", " ")
+                if probe_str == mp or probe_str.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > len(best_mp):
+                        best_mp = mp
+                        best_dev = dev
+
+        if best_dev.startswith("/dev/"):
+            dev_real = os.path.realpath(best_dev)
+            base = os.path.basename(dev_real)
+            # Strip partition suffixes (nvme0n1p2 -> nvme0n1, sda1 -> sda)
+            if base.startswith("nvme") and "p" in base:
+                base = base.rsplit("p", 1)[0]
+            elif base.startswith(("sd", "vd", "hd")):
+                base = base.rstrip("0123456789")
+            # Follow dm-X slaves to physical block device (LUKS/LVM/btrfs)
+            slaves_dir = Path(f"/sys/class/block/{base}/slaves")
+            if slaves_dir.is_dir():
+                for sl in slaves_dir.iterdir():
+                    sname = sl.name
+                    if sname.startswith("nvme") and "p" in sname:
+                        sname = sname.rsplit("p", 1)[0]
+                    elif sname.startswith(("sd", "vd", "hd")):
+                        sname = sname.rstrip("0123456789")
+                    base = sname
+                    break
+            sys_dev_path = os.path.realpath(f"/sys/class/block/{base}/device") if Path(f"/sys/class/block/{base}").exists() else ""
+            if "/usb" in sys_dev_path.lower() or "usb" in probe_str.lower() or "wdblack" in probe_str.lower():
+                return "usb4"
+            if base.startswith("nvme"):
                 return "nvme"
-            return "sata"
+            if base.startswith(("sd", "hd")):
+                return "sata"
     except OSError:
         pass
-    return "nvme"
+
+    try:
+        blk = Path("/sys/block")
+        if blk.is_dir() and any(p.name.startswith("nvme") for p in blk.iterdir()):
+            return "nvme"
+    except OSError:
+        pass
+    return "unknown"
 
 
 def _detect_nvidia_fast() -> tuple[str, float, int]:
     """Fast NVIDIA detection (< 50 ms via NVML ctypes, falling back to nvidia-smi)."""
-    # First check if /dev/nvidia0 exists on Linux to avoid touching NVML on non-NVIDIA machines (0.1 ms!)
     if sys.platform.startswith("linux") and not Path("/dev/nvidia0").exists():
         return "", 0.0, 0
 
-    # Fast in-process NVML probe (avoids ~100 ms nvidia-smi subprocess startup)
     lib_names = ("libnvidia-ml.so.1", "libnvidia-ml.so") if not sys.platform.startswith("win") else ("nvml.dll",)
     for lname in lib_names:
         try:
@@ -193,12 +245,48 @@ def _detect_nvidia_fast() -> tuple[str, float, int]:
     return name, vram_gb, len(lines)
 
 
-def _detect_windows_ram_and_dxgi() -> tuple[float, float]:
-    """Return (ram_gb, wddm_budget_gb) on Windows; tries libts_direct_io DXGI if present."""
-    ram_gb = 16.0
-    budget_gb = 0.0
+def _query_windows_dxgi_budget_gb(adapter_index: int = 0) -> float:
+    """Query WDDM local VRAM budget via native `ts_win_query_wddm_vram_budget` (DXGI 1.4)."""
     if sys.platform != "win32":
-        return ram_gb, budget_gb
+        return 0.0
+
+    class _TsWinVramBudget(ctypes.Structure):
+        _fields_ = [
+            ("budget_bytes", ctypes.c_uint64),
+            ("current_usage_bytes", ctypes.c_uint64),
+            ("available_bytes", ctypes.c_uint64),
+            ("adapter_index", ctypes.c_uint32),
+            ("valid", ctypes.c_int),
+        ]
+
+    here = Path(__file__).resolve().parent
+    cands = [
+        here.parent / "kernels" / "build" / "ts_direct_io.dll",
+        here.parent / "kernels" / "build" / "libts_direct_io.dll",
+        Path("ts_direct_io.dll"),
+        Path("libts_direct_io.dll"),
+    ]
+    for p in cands:
+        try:
+            lib = ctypes.CDLL(str(p))
+            fn = lib.ts_win_query_wddm_vram_budget
+            fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(_TsWinVramBudget)]
+            fn.restype = ctypes.c_int
+            out = _TsWinVramBudget()
+            if fn(adapter_index, ctypes.byref(out)) == 0 and out.valid:
+                return out.budget_bytes / (1024.0 ** 3)
+        except OSError:
+            continue
+        except Exception:
+            break
+    return 0.0
+
+
+def _detect_windows_ram_and_dxgi() -> tuple[float, float]:
+    """Return `(ram_gb, wddm_budget_gb)` on Windows via GlobalMemoryStatusEx + DXGI."""
+    ram_gb = 16.0
+    if sys.platform != "win32":
+        return ram_gb, 0.0
     try:
         class MEMORYSTATUSEX(ctypes.Structure):
             _fields_ = [
@@ -219,24 +307,32 @@ def _detect_windows_ram_and_dxgi() -> tuple[float, float]:
             ram_gb = ms.ullTotalPhys / (1024.0 ** 3)
     except Exception:
         pass
+    budget_gb = _query_windows_dxgi_budget_gb(0)
     return ram_gb, budget_gb
 
 
-def _detect_linux_vulkan_gpu() -> tuple[str, str]:
-    """Zero-subprocess DRM PCI vendor detection (< 1 ms)."""
+def _detect_linux_vulkan_gpu() -> tuple[str, str, float]:
+    """Zero-subprocess DRM PCI vendor + discrete VRAM detection (< 1 ms)."""
     drm = Path("/sys/class/drm")
     if not drm.is_dir():
-        return "none", ""
-    for card in sorted(drm.glob("card[0-9]*/device/vendor")):
-        try:
-            vid = card.read_text(encoding="utf-8").strip().lower()
-            if vid == "0x1002":
-                return "amd", "AMD Radeon / Strix Halo (Vulkan)"
-            if vid == "0x8086":
-                return "intel", "Intel Arc / Integrated GPU (Vulkan)"
-        except OSError:
+        return "none", "", 0.0
+    for dev_dir in sorted(drm.glob("card[0-9]*/device")):
+        vendor_p = dev_dir / "vendor"
+        if not vendor_p.is_file():
             continue
-    return "none", ""
+        try:
+            vid = vendor_p.read_text(encoding="utf-8").strip().lower()
+            vram_gb = 0.0
+            vram_p = dev_dir / "mem_info_vram_total"
+            if vram_p.is_file():
+                vram_gb = int(vram_p.read_text(encoding="utf-8").strip()) / (1024.0 ** 3)
+            if vid == "0x1002":
+                return "amd", "AMD Radeon / Strix Halo (Vulkan)", round(vram_gb, 2)
+            if vid == "0x8086":
+                return "intel", "Intel Arc / Integrated GPU (Vulkan)", round(vram_gb, 2)
+        except (OSError, ValueError):
+            continue
+    return "none", "", 0.0
 
 
 def detect_hardware(model_path: str | None = None) -> HardwareProfile:
@@ -271,12 +367,14 @@ def detect_hardware(model_path: str | None = None) -> HardwareProfile:
             else:
                 prof.vram_gb = round(nv_vram, 2)
         else:
-            vk_vendor, vk_name = _detect_linux_vulkan_gpu()
+            vk_vendor, vk_name, vk_vram = _detect_linux_vulkan_gpu()
             if vk_vendor != "none":
                 prof.gpu_vendor = vk_vendor
                 prof.gpu_name = vk_name
                 prof.gpu_count = 1
-                if vk_vendor == "amd" and prof.ram_gb >= 96.0:
+                if vk_vram > 0.0:
+                    prof.vram_gb = vk_vram
+                elif vk_vendor == "amd" and prof.ram_gb >= 96.0:
                     prof.is_unified_memory = True
                     prof.vram_gb = round(prof.ram_gb * 0.75, 2)
 
@@ -307,7 +405,6 @@ def detect_hardware(model_path: str | None = None) -> HardwareProfile:
             prof.vram_gb = round(nv_vram, 2)
             prof.gpu_count = nv_cnt
             if prof.wddm_budget_gb <= 0.0:
-                # Conservative WDDM reservation estimate (1.5-2.0 GB)
                 prof.wddm_budget_gb = max(0.0, round(prof.vram_gb - 1.8, 2))
 
     prof.probe_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -320,8 +417,9 @@ def recommend_config(
     draft_lm_head: str | None = None,
     enable_mtp: bool = True,
     context_override: int | None = None,
+    v2_server_flags: bool = False,
 ) -> LaunchRecommendation:
-    """Map detected HardwareProfile to the exact optimal `tritspeed-server` flags."""
+    """Map detected HardwareProfile to optimal `llama-server` (default) or `--v2-server-flags` CLI flags."""
     warnings: list[str] = []
     env_vars: dict[str, str] = {"TRITSPEED_FAST": "0"}
 
@@ -332,7 +430,7 @@ def recommend_config(
         if not enable_mtp:
             return []
         fl = ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(n_max)]
-        if draft_lm_head:
+        if v2_server_flags and draft_lm_head:
             fl += ["--ts-draft-lm-head", draft_lm_head]
         return fl
 
@@ -354,35 +452,39 @@ def recommend_config(
             )
         if ram >= 22.0:
             ctx_def = 131072 if ram >= 30.0 else 65536
+            flags = ["-ngl", "999", "--no-mmap"]
+            if v2_server_flags:
+                flags += ["--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU"]
+            flags += ["-c", _ctx(ctx_def), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(3)]
             return LaunchRecommendation(
                 tier_id="M2",
                 tier_label=f"Apple Silicon {ram:.0f} GB Mac ({prof.gpu_name})",
                 deployment_mode="Mode 2B (Zero-Loss NVMe PLE): 100% Main+MTP Wired, Zero Swap",
                 expected_tok_s_no_mtp="33-80 tok/s (Base/Pro)",
                 expected_tok_s_mtp="49-152 tok/s (+MTP K=3)",
-                server_flags=[
-                    "-ngl", "999", "--no-mmap",
-                    "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512",
-                    "-c", _ctx(ctx_def), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                    *_mtp_flags(3),
-                ],
+                server_flags=flags,
                 env_vars=env_vars,
             )
-        # 16 GB Mac -> Mode 1A (R2b Zero-Swap 65% S3-FIFO + Layer-Major Prefill!)
+        # 16 GB Mac -> Mode 1A (R2b Zero-Swap)
+        flags = ["-ngl", "999", "--no-mmap"]
+        if v2_server_flags:
+            flags += [
+                "--ts-metal-expert-gb", "7.2", "--ts-cold-tier", "direct-nvme",
+                "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256",
+                "--ts-prefill-layer-major",
+            ]
+        else:
+            flags += ["-ot", "per_layer_token_embd.weight=CPU", "-ot", "ffn_.*_exps.tq1_0=CPU"]
+        flags += ["-c", _ctx(16384), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
         return LaunchRecommendation(
             tier_id="M1",
             tier_label=f"Apple Silicon {ram:.0f} GB Mac ({prof.gpu_name})",
             deployment_mode="Mode 1A (R2b Zero-Swap): 65% S3-FIFO Experts + NVMe PLE + Layer-Major Prefill",
             expected_tok_s_no_mtp="29-32 tok/s (M4 Base)",
             expected_tok_s_mtp="44-62 tok/s (+MTP K=2)",
-            server_flags=[
-                "-ngl", "999", "--no-mmap",
-                "--ts-metal-expert-gb", "7.2", "--ts-cold-tier", "direct-nvme",
-                "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256",
-                "--ts-prefill-layer-major",
-                "-c", _ctx(16384), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                *_mtp_flags(2),
-            ],
+            server_flags=flags,
             warnings=["Wired budget capped below macOS recommendedMaxWorkingSetSize to prevent swap death."],
             env_vars=env_vars,
         )
@@ -407,12 +509,29 @@ def recommend_config(
                 env_vars=env_vars,
             )
 
+        if prof.gpu_count >= 2 and prof.vram_gb >= 14.5:
+            flags = ["-ngl", "999", "-sm", "layer"]
+            if v2_server_flags:
+                flags += ["--ts-ple-mode", "uva-pinned"]
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU"]
+            flags += ["-c", _ctx(262144), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(3)]
+            return LaunchRecommendation(
+                tier_id="N-MULTI-32G",
+                tier_label=f"{prof.gpu_count}x {prof.gpu_name} ({prof.vram_gb * prof.gpu_count:.0f} GB Total VRAM)",
+                deployment_mode="Multi-GPU 2x16G Layer-Split (-sm layer): 100% Main+MTP in VRAM + UVA PLE",
+                expected_tok_s_no_mtp="76-82 tok/s (2x 4060 Ti 16G)",
+                expected_tok_s_mtp="140-160 tok/s (+MTP K=3)",
+                server_flags=flags,
+                env_vars=env_vars,
+            )
+
         if prof.is_unified_memory or effective_vram >= 48.0:
             flags = [
                 "-ngl", "999", "-c", _ctx(131072), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
                 *_mtp_flags(3),
             ]
-            if "6000" in name_low or "5090" in name_low:
+            if v2_server_flags and ("6000" in name_low or "5090" in name_low):
                 flags.append("--ts-l2-pin-deltanet")
             return LaunchRecommendation(
                 tier_id="N4",
@@ -425,12 +544,13 @@ def recommend_config(
             )
 
         if effective_vram >= 21.0:
-            flags = [
-                "-ngl", "999", "--ts-ple-mode", "uva-pinned",
-                "-c", _ctx(131072), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                *_mtp_flags(3),
-            ]
-            if "5090" in name_low or effective_vram >= 28.0:
+            flags = ["-ngl", "999"]
+            if v2_server_flags:
+                flags += ["--ts-ple-mode", "uva-pinned"]
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU"]
+            flags += ["-c", _ctx(131072), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(3)]
+            if v2_server_flags and ("5090" in name_low or effective_vram >= 28.0):
                 flags.append("--ts-l2-pin-deltanet")
             return LaunchRecommendation(
                 tier_id="N3",
@@ -448,33 +568,36 @@ def recommend_config(
                     f"Windows WDDM guard active (local budget ~{effective_vram:.1f} GB): "
                     "offloading cold TQ1_0 experts (1.49 GB) to pinned RAM prevents silent 10x WDDM sysmem fallback."
                 )
+            flags = ["-ngl", "999"]
+            if v2_server_flags:
+                flags += ["--ts-offload-gears", "tq1_0", "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU", "-ot", "ffn_.*_exps.tq1_0=CPU"]
+            flags += ["-c", _ctx(65536), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
             return LaunchRecommendation(
                 tier_id="N2",
                 tier_label=f"{prof.gpu_name} ({prof.vram_gb:.0f} GB VRAM)",
                 deployment_mode="Tier N2: Cold-TQ1_0 Pinned-RAM Offload + Direct-NVMe PLE (WDDM-Safe)",
                 expected_tok_s_no_mtp="74-216 tok/s (4060 Ti / 4080 / 5080)",
                 expected_tok_s_mtp="113-422 tok/s (+MTP K=2)",
-                server_flags=[
-                    "-ngl", "999", "--ts-offload-gears", "tq1_0",
-                    "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512",
-                    "-c", _ctx(65536), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                    *_mtp_flags(2),
-                ],
+                server_flags=flags,
                 warnings=warnings,
                 env_vars=env_vars,
             )
 
         if prof.vram_gb >= 10.0:
             cold_tier = "pinned-ram" if prof.ram_gb >= 28.0 else "direct-nvme"
-            flags = [
-                "-ngl", "999", "--ts-vram-expert-gb", "7.8",
-                "--ts-cold-tier", cold_tier,
-                "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512",
-                "-c", _ctx(32768), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                *_mtp_flags(2),
-            ]
-            if cold_tier == "direct-nvme":
-                flags.append("--ts-prefill-layer-major")
+            flags = ["-ngl", "999"]
+            if v2_server_flags:
+                flags += [
+                    "--ts-vram-expert-gb", "7.8", "--ts-cold-tier", cold_tier,
+                    "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512",
+                ]
+                if cold_tier == "direct-nvme":
+                    flags.append("--ts-prefill-layer-major")
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU", "-ot", "ffn_.*_exps.=CPU"]
+            flags += ["-c", _ctx(32768), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
             return LaunchRecommendation(
                 tier_id="N1",
                 tier_label=f"{prof.gpu_name} ({prof.vram_gb:.0f} GB VRAM + {prof.ram_gb:.0f} GB RAM)",
@@ -486,13 +609,22 @@ def recommend_config(
                 env_vars=env_vars,
             )
 
+        # < 10 GB discrete NVIDIA VRAM: warn explicitly and fall back to CPU tier
+        warnings.append(
+            f"Detected {prof.gpu_name} with {prof.vram_gb:.1f} GB VRAM (< 10 GB minimum for GPU MoE tier); "
+            "falling back to CPU RAM + Direct-NVMe PLE tier."
+        )
+
     # 3. AMD Strix Halo / Radeon / Intel Arc (Vulkan)
     if prof.gpu_vendor in ("amd", "intel") and (prof.vram_gb >= 16.0 or (prof.is_unified_memory and prof.ram_gb >= 48.0)):
         ple_mode = "resident" if prof.vram_gb >= 36.0 else "direct-nvme"
-        flags = ["-ngl", "999", "-c", _ctx(65536), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]
+        flags = ["-ngl", "999"]
         if ple_mode == "direct-nvme":
-            flags += ["--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]
-        flags += _mtp_flags(2)
+            if v2_server_flags:
+                flags += ["--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]
+            else:
+                flags += ["-ot", "per_layer_token_embd.weight=CPU"]
+        flags += ["-c", _ctx(65536), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
         return LaunchRecommendation(
             tier_id="VK1",
             tier_label=f"{prof.gpu_name} ({prof.vram_gb:.0f} GB Vulkan)",
@@ -500,92 +632,110 @@ def recommend_config(
             expected_tok_s_no_mtp="65-180 tok/s (Strix Halo / RX 7900 XTX)",
             expected_tok_s_mtp="100-300 tok/s (+MTP K=2)",
             server_flags=flags,
+            warnings=warnings,
             env_vars=env_vars,
         )
 
     # 4. CPU-Only Laptop / Workstation (32 GB+ or 16 GB S3-FIFO Direct-NVMe)
     threads = max(1, prof.cpu_cores // 2 if prof.cpu_cores >= 8 else prof.cpu_cores)
     if prof.ram_gb >= 24.0:
+        flags = ["-ngl", "0", "-t", str(threads), "--no-mmap"]
+        if v2_server_flags:
+            flags += ["--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256"]
+        flags += ["-c", _ctx(16384), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
         return LaunchRecommendation(
             tier_id="CPU-32G",
             tier_label=f"CPU-Only ({prof.cpu_model}, {prof.ram_gb:.0f} GB RAM)",
             deployment_mode="CPU 32 GB Tier: 14.79 GB Main in RAM + Direct-NVMe PLE (256 MB Cache)",
             expected_tok_s_no_mtp="9-24 tok/s (DDR4/DDR5 AVX2/VNNI/NEON)",
             expected_tok_s_mtp="14-38 tok/s (+MTP K=2)",
-            server_flags=[
-                "-ngl", "0", "-t", str(threads), "--no-mmap",
-                "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256",
-                "-c", _ctx(16384), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-                *_mtp_flags(2),
-            ],
+            server_flags=flags,
+            warnings=warnings,
             env_vars=env_vars,
         )
 
+    flags = ["-ngl", "0", "-t", str(threads), "--no-mmap"]
+    if v2_server_flags:
+        flags += [
+            "--ts-ram-expert-gb", "7.2", "--ts-cold-tier", "direct-nvme",
+            "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256",
+            "--ts-prefill-layer-major",
+        ]
+    flags += ["-c", _ctx(8192), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", *_mtp_flags(2)]
+    warnings.append("Limited RAM detected: enabled Layer-Major Cache-Bypass Prefill to prevent SSD thrashing.")
     return LaunchRecommendation(
         tier_id="CPU-16G",
         tier_label=f"CPU-Only Edge ({prof.cpu_model}, {prof.ram_gb:.0f} GB RAM)",
         deployment_mode="CPU 16 GB Tier: 65% S3-FIFO Experts + Direct-NVMe PLE + Layer-Major Prefill",
         expected_tok_s_no_mtp="8-18 tok/s",
         expected_tok_s_mtp="12-28 tok/s (+MTP K=2)",
-        server_flags=[
-            "-ngl", "0", "-t", str(threads), "--no-mmap",
-            "--ts-ram-expert-gb", "7.2", "--ts-cold-tier", "direct-nvme",
-            "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256",
-            "--ts-prefill-layer-major",
-            "-c", _ctx(8192), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on",
-            *_mtp_flags(2),
-        ],
-        warnings=["Limited RAM detected: enabled Layer-Major Cache-Bypass Prefill to prevent SSD thrashing."],
+        server_flags=flags,
+        warnings=warnings,
         env_vars=env_vars,
     )
 
 
 def run_self_test() -> int:
-    """Deterministic unit tests covering ALL hardware tiers + live host probe timing."""
+    """Deterministic unit tests covering ALL hardware tiers (both stock llama-server & --v2-server-flags)."""
     live = detect_hardware()
     assert live.ram_gb > 0.0 and live.cpu_cores >= 1, f"Bad live hardware profile: {live}"
 
-    synthetic_cases: list[tuple[str, HardwareProfile, str, list[str]]] = [
+    synthetic_cases: list[tuple[str, HardwareProfile, str, list[str], list[str]]] = [
         ("RTX 3060 12G", HardwareProfile("linux", "x86_64", "x86", 12, 32.0, "nvidia", "RTX 3060", 12.0, 1),
-         "N1", ["--ts-vram-expert-gb", "7.8", "--ts-cold-tier", "pinned-ram", "--ts-ple-mode", "direct-nvme"]),
+         "N1", ["-ngl", "999", "-ot"], ["--ts-vram-expert-gb", "7.8", "--ts-cold-tier", "pinned-ram", "--ts-ple-mode", "direct-nvme"]),
         ("RTX 4080 16G Windows WDDM", HardwareProfile("windows", "x86_64", "x86", 16, 32.0, "nvidia", "RTX 4080", 16.0, 1, is_wddm_windows=True, wddm_budget_gb=14.1),
-         "N2", ["--ts-offload-gears", "tq1_0", "--ts-ple-mode", "direct-nvme"]),
+         "N2", ["-ngl", "999", "-ot"], ["--ts-offload-gears", "tq1_0", "--ts-ple-mode", "direct-nvme"]),
         ("RTX 4090 24G", HardwareProfile("linux", "x86_64", "x86", 16, 64.0, "nvidia", "RTX 4090", 24.0, 1),
-         "N3", ["--ts-ple-mode", "uva-pinned"]),
+         "N3", ["-ngl", "999", "-ot"], ["--ts-ple-mode", "uva-pinned"]),
         ("RTX 5090 32G", HardwareProfile("linux", "x86_64", "x86", 16, 64.0, "nvidia", "RTX 5090", 32.0, 1),
-         "N3", ["--ts-ple-mode", "uva-pinned", "--ts-l2-pin-deltanet"]),
+         "N3", ["-ngl", "999", "-ot"], ["--ts-ple-mode", "uva-pinned", "--ts-l2-pin-deltanet"]),
         ("Dell GB10 128G UMA", HardwareProfile("linux", "aarch64", "Cortex-X925", 20, 128.0, "nvidia", "NVIDIA GB10", 128.0, 1, is_unified_memory=True),
-         "N4", ["-ngl", "999", "-c", "131072"]),
+         "N4", ["-ngl", "999", "-c", "131072"], ["-ngl", "999", "-c", "131072"]),
         ("RTX PRO 6000 96G", HardwareProfile("linux", "x86_64", "x86", 32, 128.0, "nvidia", "RTX PRO 6000 Blackwell", 96.0, 1),
-         "N4", ["--ts-l2-pin-deltanet"]),
+         "N4", ["-ngl", "999"], ["--ts-l2-pin-deltanet"]),
         ("2x RTX 3090 48G", HardwareProfile("linux", "x86_64", "x86", 16, 64.0, "nvidia", "RTX 3090", 24.0, 2),
-         "N-MULTI-48G", ["-sm", "layer"]),
+         "N-MULTI-48G", ["-sm", "layer"], ["-sm", "layer"]),
+        ("2x RTX 4060 Ti 16G", HardwareProfile("linux", "x86_64", "x86", 16, 64.0, "nvidia", "RTX 4060 Ti", 16.0, 2),
+         "N-MULTI-32G", ["-sm", "layer", "-ot"], ["-sm", "layer", "--ts-ple-mode", "uva-pinned"]),
         ("Apple M4 Base 16G", HardwareProfile("darwin", "arm64", "Apple M4", 10, 16.0, "apple", "Apple M4", 16.0, 1, is_unified_memory=True, mac_wired_limit_gb=10.7),
-         "M1", ["--no-mmap", "--ts-metal-expert-gb", "7.2", "--ts-prefill-layer-major"]),
+         "M1", ["--no-mmap", "-ot"], ["--no-mmap", "--ts-metal-expert-gb", "7.2", "--ts-prefill-layer-major"]),
         ("Apple M4 Pro 24G", HardwareProfile("darwin", "arm64", "Apple M4 Pro", 12, 24.0, "apple", "Apple M4 Pro", 24.0, 1, is_unified_memory=True, mac_wired_limit_gb=16.0),
-         "M2", ["--no-mmap", "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]),
+         "M2", ["--no-mmap", "-ot"], ["--no-mmap", "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "512"]),
         ("Apple M4 Pro 32G", HardwareProfile("darwin", "arm64", "Apple M4 Pro", 14, 32.0, "apple", "Apple M4 Pro", 32.0, 1, is_unified_memory=True, mac_wired_limit_gb=24.0),
-         "M2", ["--no-mmap", "--ts-ple-mode", "direct-nvme", "-c", "131072"]),
+         "M2", ["--no-mmap", "-c", "131072"], ["--no-mmap", "--ts-ple-mode", "direct-nvme", "-c", "131072"]),
         ("Apple M4 Max 64G", HardwareProfile("darwin", "arm64", "Apple M4 Max", 16, 64.0, "apple", "Apple M4 Max", 64.0, 1, is_unified_memory=True, mac_wired_limit_gb=48.0),
-         "M3", ["-ngl", "999", "-c", "131072"]),
+         "M3", ["-ngl", "999", "-c", "131072"], ["-ngl", "999", "-c", "131072"]),
         ("AMD Strix Halo 128G", HardwareProfile("linux", "x86_64", "Ryzen AI Max+ 395", 32, 128.0, "amd", "AMD Strix Halo", 96.0, 1, is_unified_memory=True),
-         "VK1", ["-ngl", "999"]),
+         "VK1", ["-ngl", "999"], ["-ngl", "999"]),
+        ("GTX 1050 Ti 4G Fallback", HardwareProfile("linux", "x86_64", "Core i7-8750H", 12, 32.0, "nvidia", "GTX 1050 Ti", 4.0, 1, has_avx2=True),
+         "CPU-32G", ["-ngl", "0", "--no-mmap"], ["-ngl", "0", "--ts-ple-mode", "direct-nvme"]),
         ("32G CPU Laptop", HardwareProfile("linux", "x86_64", "Core i7-8750H", 12, 32.0, "none", "", 0.0, 0, has_avx2=True),
-         "CPU-32G", ["-ngl", "0", "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256"]),
+         "CPU-32G", ["-ngl", "0", "--no-mmap"], ["-ngl", "0", "--ts-ple-mode", "direct-nvme", "--ts-ple-cache-mb", "256"]),
     ]
 
-    for label, prof, expected_tier, must_contain in synthetic_cases:
-        rec = recommend_config(prof)
-        assert rec.tier_id == expected_tier, f"{label}: got tier {rec.tier_id}, expected {expected_tier}"
-        for tok in must_contain:
-            assert tok in rec.server_flags, f"{label}: missing required flag {tok!r} in {rec.server_flags}"
+    for label, prof, expected_tier, stock_must, v2_must in synthetic_cases:
+        rec_stock = recommend_config(prof, v2_server_flags=False)
+        assert rec_stock.tier_id == expected_tier, f"{label}: got tier {rec_stock.tier_id}, expected {expected_tier}"
+        assert not any(f.startswith("--ts-") for f in rec_stock.server_flags), (
+            f"{label}: stock mode emitted --ts-* flag: {rec_stock.server_flags}"
+        )
+        for tok in stock_must:
+            assert tok in rec_stock.server_flags, f"{label} [stock]: missing {tok!r} in {rec_stock.server_flags}"
+
+        rec_v2 = recommend_config(prof, v2_server_flags=True)
+        assert rec_v2.tier_id == expected_tier
+        for tok in v2_must:
+            assert tok in rec_v2.server_flags, f"{label} [v2]: missing {tok!r} in {rec_v2.server_flags}"
+
         if prof.is_wddm_windows and expected_tier == "N2":
-            assert any("WDDM" in w for w in rec.warnings), "Expected WDDM warning on Windows 16G"
+            assert any("WDDM" in w for w in rec_v2.warnings), "Expected WDDM warning on Windows 16G"
+        if prof.gpu_vendor == "nvidia" and prof.vram_gb < 10.0 and not prof.is_unified_memory:
+            assert any("< 10 GB" in w for w in rec_stock.warnings), "Expected <10GB VRAM warning"
 
     live_rec = recommend_config(live)
-    print(f"[PASS] tritspeed_cli.py --self-test: {len(synthetic_cases)}/{len(synthetic_cases)} hardware tiers verified!")
+    print(f"[PASS] tritspeed_cli.py --self-test: {len(synthetic_cases)}/{len(synthetic_cases)} hardware tiers verified (stock + --v2-server-flags)!")
     print(f"       Live host probe ({live.probe_ms:.2f} ms): {live.os_name}/{live.arch}, "
-          f"{live.ram_gb:.1f} GB RAM, gpu={live.gpu_vendor}:{live.gpu_name or 'none'}, "
+          f"{live.ram_gb:.1f} GB RAM, storage={live.storage_tier}, gpu={live.gpu_vendor}:{live.gpu_name or 'none'}, "
           f"recommended tier={live_rec.tier_id} ({live_rec.deployment_mode})")
     return 0
 
@@ -593,28 +743,31 @@ def run_self_test() -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-m", "--model", default="Qwen4-35B-A3B-Brew3Bit-00001-of-00002.gguf", help="Path to Shard 1 GGUF model")
-    ap.add_argument("--server-bin", default="tritspeed-server", help="Path to tritspeed-server binary")
+    ap.add_argument("--server-bin", default=None, help="Path to tritspeed-server / llama-server binary (auto-detected if omitted)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--draft-lm-head", default=None, help="Optional path to extras/lm_head-svd128-q8.bin")
+    ap.add_argument("--draft-lm-head", default=None, help="Optional path to extras/lm_head-svd128-q8.bin (with --v2-server-flags)")
     ap.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding flags")
+    ap.add_argument("--v2-server-flags", action="store_true", help="Emit TritSpeed v2 --ts-* direct-NVMe/S3-FIFO server flags")
     ap.add_argument("-c", "--ctx-size", type=int, default=None, help="Override auto-selected context window")
     ap.add_argument("--json", action="store_true", help="Emit hardware profile + recommendation as JSON")
-    ap.add_argument("--launch", action="store_true", help="Execute tritspeed-server with the recommended flags")
+    ap.add_argument("--launch", action="store_true", help="Execute server with the recommended flags")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit tests across all hardware tiers")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
 
+    server_bin = args.server_bin or _default_server_bin()
     prof = detect_hardware(args.model)
     rec = recommend_config(
         prof,
         draft_lm_head=args.draft_lm_head,
         enable_mtp=not args.no_mtp,
         context_override=args.ctx_size,
+        v2_server_flags=args.v2_server_flags,
     )
-    cmd = rec.command_line(args.server_bin, args.model, args.host, args.port)
+    cmd = rec.command_line(server_bin, args.model, args.host, args.port)
 
     if args.json:
         print(json.dumps({"hardware": asdict(prof), "recommendation": asdict(rec), "command": cmd}, indent=2))
@@ -632,6 +785,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.launch:
         env = os.environ.copy()
         env.update(rec.env_vars)
+        if sys.platform == "win32":
+            return int(subprocess.call(cmd, env=env))
         os.execvpe(cmd[0], cmd, env)
     return 0
 

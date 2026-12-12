@@ -31,6 +31,8 @@ namespace {
 constexpr uint32_t kDefaultQueueDepth = 128u;
 constexpr uint32_t kDefaultWorkers    = 4u;
 constexpr uint32_t kLinuxDirectAlign  = 4096u;
+/* Linux io_uring_register_buffers enforces SZ_1G (1 GiB) max per iovec */
+constexpr size_t   kMaxUringIovBytes  = (1ULL << 30);
 
 struct PreadWorkItem {
     uint64_t file_offset;
@@ -39,15 +41,28 @@ struct PreadWorkItem {
     uint64_t user_data;
 };
 
+struct UringOpMeta {
+    uint64_t user_data{0};
+    uint64_t file_offset{0};
+    uint32_t length{0};
+};
+
+struct RegisteredIovSpan {
+    uintptr_t base{0};
+    size_t    length{0};
+    int32_t   orig_slab_index{0};
+    int32_t   iov_index{0};
+};
+
 int32_t read_all_preadv2(int fd, void* dst, uint32_t length, uint64_t file_offset,
                          uint64_t file_size, uint32_t* out_bytes) noexcept {
     uint8_t* p = static_cast<uint8_t*>(dst);
     uint32_t done = 0;
-    while (done < length) {
+    const uint64_t expected_eof =
+        (file_offset < file_size) ? std::min<uint64_t>(length, file_size - file_offset) : 0u;
+
+    while (done < expected_eof) {
         const uint64_t off = file_offset + done;
-        if (off >= file_size) {
-            break;
-        }
         struct iovec iov{};
         iov.iov_base = p + done;
         iov.iov_len  = static_cast<size_t>(length - done);
@@ -69,12 +84,12 @@ int32_t read_all_preadv2(int fd, void* dst, uint32_t length, uint64_t file_offse
             break;
         }
         done += static_cast<uint32_t>(n);
-        if (file_offset + done >= file_size) {
-            break;
-        }
     }
     if (out_bytes) {
         *out_bytes = done;
+    }
+    if (static_cast<uint64_t>(done) < expected_eof) {
+        return TS_IO_ERR_SHORT_READ;
     }
     return TS_IO_OK;
 }
@@ -82,34 +97,36 @@ int32_t read_all_preadv2(int fd, void* dst, uint32_t length, uint64_t file_offse
 } // namespace
 
 struct ts_io_ctx {
-    int             fd{-1};
-    ts_io_backend_t backend{TS_IO_BACKEND_POSIX_PREADV2};
-    int             is_direct{0};
-    uint64_t        file_size{0};
-    uint32_t        align_bytes{kLinuxDirectAlign};
-    uint32_t        queue_depth{kDefaultQueueDepth};
-    size_t          inflight{0};
+    int                 fd{-1};
+    ts_io_backend_t     backend{TS_IO_BACKEND_POSIX_PREADV2};
+    int                 is_direct{0};
+    uint64_t            file_size{0};
+    uint32_t            align_bytes{kLinuxDirectAlign};
+    uint32_t            queue_depth{kDefaultQueueDepth};
+    std::atomic<size_t> inflight{0};
 
-    std::vector<ts_io_slab_t> slabs;
+    std::vector<ts_io_slab_t>      slabs;
+    std::vector<RegisteredIovSpan> iov_spans;
 
 #if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
-    struct io_uring ring{};
-    bool            ring_init{false};
-    bool            files_registered{false};
-    bool            buffers_registered{false};
-    std::vector<ts_io_req_t> uring_overflow; /* Safety spillover if batch > ring SQ */
+    struct io_uring          ring{};
+    bool                     ring_init{false};
+    bool                     files_registered{false};
+    bool                     buffers_registered{false};
+    std::vector<UringOpMeta> op_pool;
+    std::vector<uint32_t>    op_free;
 #endif
 
     /* Fallback preadv2 worker pool (Docker/WSL2 EPERM/ENOSYS or forced fallback) */
-    std::vector<std::thread> workers;
-    std::mutex               work_mu;
-    std::condition_variable  work_cv;
+    std::vector<std::thread>  workers;
+    std::mutex                work_mu;
+    std::condition_variable   work_cv;
     std::deque<PreadWorkItem> work_q;
-    bool                     stop_workers{false};
+    bool                      stop_workers{false};
 
-    std::mutex               comp_mu;
-    std::condition_variable  comp_cv;
-    std::deque<ts_io_cqe_t>  comp_q;
+    std::mutex                comp_mu;
+    std::condition_variable   comp_cv;
+    std::deque<ts_io_cqe_t>   comp_q;
 };
 
 namespace {
@@ -144,16 +161,54 @@ void preadv2_worker_loop(ts_io_ctx_t* ctx) {
     }
 }
 
-bool dst_within_slab(const ts_io_slab_t& slab, const void* dst, uint32_t len) noexcept {
-    if (!slab.base || !dst) {
-        return false;
+int32_t find_registered_iov(const ts_io_ctx_t* ctx, int32_t slab_index,
+                            const void* dst, uint32_t len) noexcept {
+    if (slab_index < 0 || !dst || ctx->iov_spans.empty()) {
+        return -1;
     }
-    const uintptr_t s_lo = reinterpret_cast<uintptr_t>(slab.base);
-    const uintptr_t s_hi = s_lo + slab.length;
     const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst);
     const uintptr_t d_hi = d_lo + len;
-    return d_lo >= s_lo && d_hi >= d_lo && d_hi <= s_hi;
+    if (d_hi < d_lo) return -1;
+
+    for (const auto& sp : ctx->iov_spans) {
+        if (sp.orig_slab_index == slab_index &&
+            d_lo >= sp.base && d_hi <= sp.base + sp.length) {
+            return sp.iov_index;
+        }
+    }
+    return -1;
 }
+
+#if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
+void decode_uring_cqe(ts_io_ctx_t* ctx, struct io_uring_cqe* raw_cqe, ts_io_cqe_t* out) noexcept {
+    const uint64_t slot = ::io_uring_cqe_get_data64(raw_cqe);
+    UringOpMeta meta{};
+    if (slot < ctx->op_pool.size()) {
+        meta = ctx->op_pool[static_cast<size_t>(slot)];
+        ctx->op_free.push_back(static_cast<uint32_t>(slot));
+    } else {
+        meta.user_data = slot;
+    }
+
+    out->user_data = meta.user_data;
+    if (raw_cqe->res < 0) {
+        out->status     = (raw_cqe->res == -EINVAL) ? TS_IO_ERR_ALIGNMENT : TS_IO_ERR_IO;
+        out->bytes_read = 0;
+    } else {
+        const uint32_t got = static_cast<uint32_t>(raw_cqe->res);
+        out->bytes_read = got;
+        const uint64_t expected_eof =
+            (meta.file_offset < ctx->file_size)
+                ? std::min<uint64_t>(meta.length, ctx->file_size - meta.file_offset)
+                : 0u;
+        if (static_cast<uint64_t>(got) < expected_eof) {
+            out->status = TS_IO_ERR_SHORT_READ;
+        } else {
+            out->status = TS_IO_OK;
+        }
+    }
+}
+#endif
 
 } // namespace
 
@@ -168,18 +223,16 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
     if (opts) {
         cfg = *opts;
     }
-    if (cfg.flags == 0u) {
-        cfg.flags = TS_IO_OPEN_DIRECT;
-    }
     const uint32_t qd = (cfg.queue_depth > 0u) ? cfg.queue_depth : kDefaultQueueDepth;
     const uint32_t n_workers = (cfg.num_threads > 0u) ? cfg.num_threads : kDefaultWorkers;
-    uint32_t align = (cfg.align_bytes >= kLinuxDirectAlign &&
-                      (cfg.align_bytes & (cfg.align_bytes - 1u)) == 0u)
-                         ? cfg.align_bytes
-                         : kLinuxDirectAlign;
+    const uint32_t align = (cfg.align_bytes >= kLinuxDirectAlign &&
+                            (cfg.align_bytes & (cfg.align_bytes - 1u)) == 0u)
+                               ? cfg.align_bytes
+                               : kLinuxDirectAlign;
 
-    const bool want_direct =
-        ((cfg.flags & TS_IO_OPEN_DIRECT) != 0u) && ((cfg.flags & TS_IO_OPEN_BUFFERED) == 0u);
+    /* P1-4: Default to O_DIRECT unless TS_IO_OPEN_BUFFERED is explicitly requested,
+     * so passing TS_IO_OPEN_FORCE_PREADV2 never silently disables O_DIRECT! */
+    const bool want_direct = ((cfg.flags & TS_IO_OPEN_BUFFERED) == 0u);
 
     int fd = -1;
     int direct = 0;
@@ -259,6 +312,11 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
         if (ret == 0) {
             ctx->ring_init = true;
             ctx->backend   = TS_IO_BACKEND_LINUX_URING;
+            ctx->op_pool.resize(qd);
+            ctx->op_free.resize(qd);
+            for (uint32_t i = 0; i < qd; ++i) {
+                ctx->op_free[i] = qd - 1u - i;
+            }
             int fds[1] = { ctx->fd };
             if (::io_uring_register_files(&ctx->ring, fds, 1) == 0) {
                 ctx->files_registered = true;
@@ -286,11 +344,40 @@ int ts_io_register_slabs(ts_io_ctx_t* ctx, const ts_io_slab_t* slabs, size_t n_s
     if (n_slabs > 0 && !slabs) {
         return TS_IO_ERR_INVALID_ARG;
     }
-    if (ctx->inflight > 0) {
+    if (ctx->inflight.load(std::memory_order_acquire) > 0) {
         return TS_IO_ERR_QUEUE_FULL;
     }
 
+    /* P1-2: Validate ALL slabs BEFORE mutating ctx->slabs or unregistering old buffers! */
+    std::vector<struct iovec> iovs;
+    std::vector<RegisteredIovSpan> spans;
+    iovs.reserve(n_slabs);
+    spans.reserve(n_slabs);
+
+    for (size_t i = 0; i < n_slabs; ++i) {
+        if (!slabs[i].base || slabs[i].length == 0) {
+            return TS_IO_ERR_INVALID_ARG;
+        }
+        /* Split slabs > 1 GiB into <= 1 GiB chunks to respect Linux SZ_1G iovec limit */
+        uint8_t* ptr = static_cast<uint8_t*>(slabs[i].base);
+        size_t rem   = slabs[i].length;
+        while (rem > 0) {
+            const size_t chunk = std::min(rem, kMaxUringIovBytes);
+            const int32_t iov_idx = static_cast<int32_t>(iovs.size());
+            struct iovec iv{};
+            iv.iov_base = ptr;
+            iv.iov_len  = chunk;
+            iovs.push_back(iv);
+            spans.push_back(RegisteredIovSpan{
+                reinterpret_cast<uintptr_t>(ptr), chunk, static_cast<int32_t>(i), iov_idx
+            });
+            ptr += chunk;
+            rem -= chunk;
+        }
+    }
+
     ctx->slabs.assign(slabs, slabs + n_slabs);
+    ctx->iov_spans = std::move(spans);
 
 #if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
     if (ctx->backend == TS_IO_BACKEND_LINUX_URING && ctx->ring_init) {
@@ -298,16 +385,8 @@ int ts_io_register_slabs(ts_io_ctx_t* ctx, const ts_io_slab_t* slabs, size_t n_s
             ::io_uring_unregister_buffers(&ctx->ring);
             ctx->buffers_registered = false;
         }
-        if (n_slabs > 0) {
-            std::vector<struct iovec> iovs(n_slabs);
-            for (size_t i = 0; i < n_slabs; ++i) {
-                if (!slabs[i].base || slabs[i].length == 0) {
-                    return TS_IO_ERR_INVALID_ARG;
-                }
-                iovs[i].iov_base = slabs[i].base;
-                iovs[i].iov_len  = slabs[i].length;
-            }
-            int ret = ::io_uring_register_buffers(&ctx->ring, iovs.data(), static_cast<unsigned>(n_slabs));
+        if (!iovs.empty()) {
+            int ret = ::io_uring_register_buffers(&ctx->ring, iovs.data(), static_cast<unsigned>(iovs.size()));
             if (ret == 0) {
                 ctx->buffers_registered = true;
             }
@@ -346,44 +425,72 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
 
 #if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
     if (ctx->backend == TS_IO_BACKEND_LINUX_URING && ctx->ring_init) {
-        size_t submitted_now = 0;
-        while (submitted_now < count) {
-            size_t batched = 0;
-            while (submitted_now + batched < count) {
-                struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ctx->ring);
-                if (!sqe) {
-                    break;
-                }
-                const ts_io_req_t& r = reqs[submitted_now + batched];
-                const int target_fd = ctx->files_registered ? 0 : ctx->fd;
-                bool use_fixed_buf = false;
-                if (ctx->buffers_registered && r.slab_index >= 0 &&
-                    static_cast<size_t>(r.slab_index) < ctx->slabs.size()) {
-                    if (dst_within_slab(ctx->slabs[static_cast<size_t>(r.slab_index)], r.dst, r.length)) {
-                        use_fixed_buf = true;
-                    }
-                }
-                if (use_fixed_buf) {
-                    ::io_uring_prep_read_fixed(
-                        sqe, target_fd, r.dst, r.length, r.file_offset, r.slab_index);
-                } else {
-                    ::io_uring_prep_read(sqe, target_fd, r.dst, r.length, r.file_offset);
-                }
-                if (ctx->files_registered) {
-                    sqe->flags |= IOSQE_FIXED_FILE;
-                }
-                ::io_uring_sqe_set_data64(sqe, r.user_data);
-                ++batched;
-            }
-            if (batched == 0) {
+        /* P0-2: Reject up front if batch exceeds remaining ring capacity (zero partial state!) */
+        const size_t cur_inflight = ctx->inflight.load(std::memory_order_acquire);
+        if (cur_inflight + count > ctx->queue_depth || count > ctx->op_free.size() ||
+            ::io_uring_sq_space_left(&ctx->ring) < count) {
+            return TS_IO_ERR_QUEUE_FULL;
+        }
+
+        std::vector<uint32_t> alloc_slots;
+        alloc_slots.reserve(count);
+
+        for (size_t i = 0; i < count; ++i) {
+            struct io_uring_sqe* sqe = ::io_uring_get_sqe(&ctx->ring);
+            if (!sqe) {
+                /* Should never trigger after sq_space_left check, but clean rollback */
+                for (uint32_t s : alloc_slots) ctx->op_free.push_back(s);
                 return TS_IO_ERR_QUEUE_FULL;
             }
-            int sret = ::io_uring_submit(&ctx->ring);
+            const uint32_t slot = ctx->op_free.back();
+            ctx->op_free.pop_back();
+            alloc_slots.push_back(slot);
+
+            const ts_io_req_t& r = reqs[i];
+            ctx->op_pool[slot] = UringOpMeta{ r.user_data, r.file_offset, r.length };
+
+            const int target_fd = ctx->files_registered ? 0 : ctx->fd;
+            const int32_t iov_idx = ctx->buffers_registered
+                                        ? find_registered_iov(ctx, r.slab_index, r.dst, r.length)
+                                        : -1;
+            if (iov_idx >= 0) {
+                ::io_uring_prep_read_fixed(sqe, target_fd, r.dst, r.length, r.file_offset, iov_idx);
+            } else {
+                ::io_uring_prep_read(sqe, target_fd, r.dst, r.length, r.file_offset);
+            }
+            if (ctx->files_registered) {
+                sqe->flags |= IOSQE_FIXED_FILE;
+            }
+            ::io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(slot));
+        }
+
+        /* P0-2: Retry -EINTR on io_uring_submit and account ONLY actually submitted SQEs! */
+        size_t total_submitted = 0;
+        while (total_submitted < count) {
+            int sret = 0;
+            do {
+                sret = ::io_uring_submit(&ctx->ring);
+            } while (sret == -EINTR);
             if (sret < 0) {
+                if (total_submitted > 0) {
+                    ctx->inflight.fetch_add(total_submitted, std::memory_order_release);
+                }
+                for (size_t j = total_submitted; j < alloc_slots.size(); ++j) {
+                    ctx->op_free.push_back(alloc_slots[j]);
+                }
                 return TS_IO_ERR_IO;
             }
-            ctx->inflight += batched;
-            submitted_now += batched;
+            if (sret == 0) {
+                break;
+            }
+            total_submitted += static_cast<size_t>(sret);
+        }
+        ctx->inflight.fetch_add(total_submitted, std::memory_order_release);
+        if (total_submitted < count) {
+            for (size_t j = total_submitted; j < alloc_slots.size(); ++j) {
+                ctx->op_free.push_back(alloc_slots[j]);
+            }
+            return TS_IO_ERR_IO;
         }
         return TS_IO_OK;
     }
@@ -399,7 +506,7 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
                 reqs[i].user_data
             });
         }
-        ctx->inflight += count;
+        ctx->inflight.fetch_add(count, std::memory_order_release);
     }
     ctx->work_cv.notify_all();
     return TS_IO_OK;
@@ -409,14 +516,14 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     if (!ctx || (!out_cqes && max_cqes > 0)) {
         return TS_IO_ERR_INVALID_ARG;
     }
-    if (max_cqes == 0 || ctx->inflight == 0) {
+    if (max_cqes == 0 || ctx->inflight.load(std::memory_order_acquire) == 0) {
         return 0;
     }
 
 #if defined(TS_HAVE_LIBURING) && TS_HAVE_LIBURING
     if (ctx->backend == TS_IO_BACKEND_LINUX_URING && ctx->ring_init) {
         size_t got = 0;
-        while (got < max_cqes && ctx->inflight > 0) {
+        while (got < max_cqes && ctx->inflight.load(std::memory_order_acquire) > 0) {
             struct io_uring_cqe* cqe = nullptr;
             int ret = ::io_uring_peek_cqe(&ctx->ring, &cqe);
             if (ret == -EAGAIN || !cqe) {
@@ -425,16 +532,9 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
             if (ret < 0) {
                 return TS_IO_ERR_IO;
             }
-            out_cqes[got].user_data = ::io_uring_cqe_get_data64(cqe);
-            if (cqe->res < 0) {
-                out_cqes[got].status     = (cqe->res == -EINVAL) ? TS_IO_ERR_ALIGNMENT : TS_IO_ERR_IO;
-                out_cqes[got].bytes_read = 0;
-            } else {
-                out_cqes[got].status     = TS_IO_OK;
-                out_cqes[got].bytes_read = static_cast<uint32_t>(cqe->res);
-            }
+            decode_uring_cqe(ctx, cqe, &out_cqes[got]);
             ::io_uring_cqe_seen(&ctx->ring, cqe);
-            --ctx->inflight;
+            ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
             ++got;
         }
         return static_cast<int>(got);
@@ -446,9 +546,7 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     while (got < max_cqes && !ctx->comp_q.empty()) {
         out_cqes[got++] = ctx->comp_q.front();
         ctx->comp_q.pop_front();
-        if (ctx->inflight > 0) {
-            --ctx->inflight;
-        }
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
     }
     return static_cast<int>(got);
 }
@@ -457,7 +555,7 @@ int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     if (!ctx || !out_cqe) {
         return TS_IO_ERR_INVALID_ARG;
     }
-    if (ctx->inflight == 0) {
+    if (ctx->inflight.load(std::memory_order_acquire) == 0) {
         return TS_IO_ERR_NOT_FOUND;
     }
 
@@ -471,16 +569,9 @@ int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
         if (ret < 0 || !cqe) {
             return TS_IO_ERR_IO;
         }
-        out_cqe->user_data = ::io_uring_cqe_get_data64(cqe);
-        if (cqe->res < 0) {
-            out_cqe->status     = (cqe->res == -EINVAL) ? TS_IO_ERR_ALIGNMENT : TS_IO_ERR_IO;
-            out_cqe->bytes_read = 0;
-        } else {
-            out_cqe->status     = TS_IO_OK;
-            out_cqe->bytes_read = static_cast<uint32_t>(cqe->res);
-        }
+        decode_uring_cqe(ctx, cqe, out_cqe);
         ::io_uring_cqe_seen(&ctx->ring, cqe);
-        --ctx->inflight;
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
         return TS_IO_OK;
     }
 #endif
@@ -489,9 +580,7 @@ int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     ctx->comp_cv.wait(lk, [ctx] { return !ctx->comp_q.empty(); });
     *out_cqe = ctx->comp_q.front();
     ctx->comp_q.pop_front();
-    if (ctx->inflight > 0) {
-        --ctx->inflight;
-    }
+    ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
     return TS_IO_OK;
 }
 
@@ -501,7 +590,7 @@ int ts_io_wait_all(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes, siz
     }
     size_t completed = 0;
     int first_err = TS_IO_OK;
-    while (ctx->inflight > 0) {
+    while (ctx->inflight.load(std::memory_order_acquire) > 0) {
         ts_io_cqe_t cqe{};
         int rc = ts_io_wait_one(ctx, &cqe);
         if (rc != TS_IO_OK) {
@@ -526,8 +615,7 @@ void ts_io_close(ts_io_ctx_t* ctx) {
     if (!ctx) {
         return;
     }
-    /* Drain any in-flight completions cleanly before tearing down */
-    if (ctx->inflight > 0) {
+    if (ctx->inflight.load(std::memory_order_acquire) > 0) {
         ts_io_wait_all(ctx, nullptr, 0, nullptr);
     }
 
@@ -584,7 +672,7 @@ uint32_t ts_io_align_bytes(const ts_io_ctx_t* ctx) {
 }
 
 size_t ts_io_inflight_count(const ts_io_ctx_t* ctx) {
-    return ctx ? ctx->inflight : 0u;
+    return ctx ? ctx->inflight.load(std::memory_order_acquire) : 0u;
 }
 
 } // extern "C"

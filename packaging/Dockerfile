@@ -1,5 +1,8 @@
 # TritSpeed v2 Multi-Stage CUDA + Direct-NVMe (`liburing`) Container
 #
+# Portable CPU baseline (`MARCH_FLAGS=-march=x86-64-v3`, AVX2+FMA+BMI2, override
+# via `--build-arg MARCH_FLAGS=...` for arm64/GB10 or AVX-512 hosts).
+#
 # Note on Docker seccomp & `io_uring`:
 #   TritSpeed's `ts_direct_io` NEVER enables `IORING_SETUP_SQPOLL` by default,
 #   and automatically falls back to a concurrent `preadv2` worker pool if the
@@ -9,7 +12,9 @@
 
 FROM nvidia/cuda:12.8.0-devel-ubuntu24.04 AS builder
 
+ARG MARCH_FLAGS="-march=x86-64-v3"
 ENV DEBIAN_FRONTEND=noninteractive
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         cmake \
@@ -23,7 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src/tritspeed
 COPY . .
 
-RUN make -C kernels direct_io cpu
+# Build portable Direct-IO + TSV5PLE2 + CPU native libraries (no non-portable -march=native!)
+RUN make -C kernels direct_io cpu MARCH_FLAGS="${MARCH_FLAGS}"
 
 FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04 AS runtime
 
@@ -44,5 +50,6 @@ RUN chmod +x /usr/local/bin/tritspeed-cli /usr/local/bin/tritspeed-pack-tses && 
 ENV TRITSPEED_FAST=0
 EXPOSE 8080
 
+# Run hardware profiler CLI by default (pass `--self-test`, `--json`, or `--launch -m /models/...`)
 ENTRYPOINT ["/usr/local/bin/tritspeed-cli"]
-CMD ["--help"]
+CMD ["--self-test"]

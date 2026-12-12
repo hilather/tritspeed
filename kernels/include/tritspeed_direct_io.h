@@ -39,7 +39,8 @@ typedef enum {
     TS_IO_ERR_NOT_FOUND     = -9,
     TS_IO_ERR_BUF_TOO_SMALL = -10,
     TS_IO_ERR_POOL_EMPTY    = -11,
-    TS_IO_ERR_WOULD_BLOCK   = -12
+    TS_IO_ERR_WOULD_BLOCK   = -12,
+    TS_IO_ERR_SHORT_READ    = -13
 } ts_io_status_t;
 
 typedef enum {
@@ -153,10 +154,12 @@ typedef struct {
 /* Query Windows WDDM local VRAM budget via IDXGIAdapter3::QueryVideoMemoryInfo */
 int ts_win_query_wddm_vram_budget(uint32_t adapter_index, ts_win_vram_budget_t* out);
 
-/* Default Qwen4 3 Size-Class Slab Pool sizes (zero 2.45x slot waste!) */
-#define TS_SLAB_CLASS_TQ1_0_BYTES   (648u  * 1024u) /* 663,552 B (40.5 -> 41*16 KiB = 656 KiB aligned if needed) */
-#define TS_SLAB_CLASS_LM9_BYTES     (1272u * 1024u) /* 1,302,528 B */
-#define TS_SLAB_CLASS_LM16_BYTES    (1560u * 1024u) /* 1,597,440 B */
+/* Default Qwen4 3 Size-Class Slab Pool sizes (+16 KiB margin for Apple odd-8 KiB over-read brackets
+ * and 256-B .tses v2 headers, zero 2.45x uniform slot waste!) */
+#define TS_SLAB_APPLE_OVERREAD_MARGIN (16u * 1024u)
+#define TS_SLAB_CLASS_TQ1_0_BYTES     ((648u  * 1024u) + TS_SLAB_APPLE_OVERREAD_MARGIN) /* 664 KiB -> 672 KiB @ 16K */
+#define TS_SLAB_CLASS_LM9_BYTES       ((1272u * 1024u) + TS_SLAB_APPLE_OVERREAD_MARGIN) /* 1,288 KiB -> 1,296 KiB @ 16K */
+#define TS_SLAB_CLASS_LM16_BYTES      ((1560u * 1024u) + TS_SLAB_APPLE_OVERREAD_MARGIN) /* 1,576 KiB -> 1,584 KiB @ 16K */
 
 #define TS_FLASH_ROUTER_MAGIC       "TSFLRTR1"
 #define TS_FLASH_ROUTER_VERSION     1u
@@ -231,6 +234,9 @@ public:
     /* Register all 3 contiguous class arenas with a ts_io_ctx_t for IORING_OP_READ_FIXED */
     int register_with_io(ts_io_ctx_t* ctx) const;
 
+    /* Append slab descriptors so decode slabs + PrefillBypassRing can be registered together */
+    void append_slab_descriptors(std::vector<ts_io_slab_t>& out) const;
+
     static SlabClass class_for_packing(ts_packing_t packing) noexcept;
     static SlabClass class_for_bytes(size_t bytes) noexcept;
 
@@ -250,6 +256,7 @@ private:
         size_t   total_slots{0};
         size_t   arena_bytes{0};
         std::vector<uint32_t> free_stack;
+        std::vector<uint8_t>  in_use; /* Double-release guard */
     };
     Arena  arenas_[3]{};
     size_t align_bytes_{TS_SSD_ALIGN};
@@ -378,9 +385,9 @@ private:
     IntrusiveFifo small_q_{};
     IntrusiveFifo main_q_{};
 
-    /* Fixed-size O(1) ghost ring + flat presence bitarray */
+    /* Fixed-size O(1) ghost ring + flat slot index for O(1) tombstoning on consume */
     std::vector<uint32_t> ghost_ring_;
-    std::vector<uint8_t>  in_ghost_;
+    std::vector<int32_t>  ghost_slot_of_; /* flat_id -> index in ghost_ring_, or -1 */
     uint32_t ghost_head_{0};
     uint32_t ghost_count_{0};
 
@@ -515,10 +522,18 @@ public:
     int init(size_t n_slots = 16, size_t slot_bytes = 2u * 1024u * 1024u, size_t align_bytes = TS_SSD_ALIGN);
     void destroy();
 
-    int register_with_io(ts_io_ctx_t* ctx, int32_t* out_slab_index = nullptr) const;
+    /* Register standalone, OR combine with ThreeClassSlabPool in one ts_io_register_slabs call */
+    int register_with_io(ts_io_ctx_t* ctx, int32_t* out_slab_index = nullptr);
+    int register_with_pool_and_io(const ThreeClassSlabPool& pool, ts_io_ctx_t* ctx);
+    ts_io_slab_t slab_descriptor() const noexcept { return ts_io_slab_t{base_, arena_bytes_}; }
+    void set_slab_index(int32_t idx) noexcept { slab_index_ = idx; }
+
+    /* Acquire next free ring slot (returns invalid handle if all slots are still in flight) */
     SlabHandle next_slot() noexcept;
+    void       release_slot(const SlabHandle& h) noexcept;
 
     size_t n_slots() const noexcept { return n_slots_; }
+    size_t in_flight_slots() const noexcept { return in_flight_; }
     size_t slot_bytes() const noexcept { return slot_stride_; }
     size_t total_bytes() const noexcept { return arena_bytes_; }
 
@@ -528,7 +543,9 @@ private:
     size_t slot_stride_{0};
     size_t arena_bytes_{0};
     size_t cursor_{0};
+    size_t in_flight_{0};
     int32_t slab_index_{0};
+    std::vector<uint8_t> slot_in_use_;
 };
 
 struct LayerMajorPrefillReport {
@@ -673,15 +690,17 @@ public:
     int open(const char* path, const DirectPleConfig& cfg, const ts_io_open_opts_t* io_opts = nullptr);
     void close();
 
-    /* Pin hot static rows in the bigram or trigram partition */
+    /* Pin hot static rows in the bigram or trigram partition (upgrades existing dynamic entries) */
     int pin_hot_rows(const uint64_t* row_ids, size_t count);
+    size_t pinned_count() const noexcept;
 
     /* Fetch raw quantized bytes for `count` rows (decode batch: 16 rows/tok, or prefill batch: deduped & sorted at QD=64) */
     int fetch_rows_raw(
         const uint64_t* row_ids,
         size_t count,
         uint8_t* out_raw_packed,   /* [count * row_bytes] */
-        bool is_prefill = false);
+        bool is_prefill = false,
+        bool insert_into_cache = true);
 
     /* Fetch & dequantize (+ optional Q_ple / H128 unrotation) to FP32 [count * hdim] */
     int fetch_rows_fp32(

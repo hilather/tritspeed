@@ -29,7 +29,8 @@ OPENMP_FLAGS ?= -fopenmp
 PTHREAD_FLAGS ?= -pthread
 NVCCFLAGS ?= -O3 -std=c++17 -shared -Xcompiler -fPIC -Iinclude
 
-# Detect liburing on Linux for interrupt-driven IORING_OP_READ_FIXED direct I/O
+# Detect liburing on Linux for interrupt-driven IORING_OP_READ_FIXED direct I/O;
+# on macOS compile ObjC++ Metal MTLIO with -fobjc-arc and proper Mach-O install_name.
 ifeq ($(UNAME_S),Linux)
   HAS_LIBURING := $(shell test -f /usr/include/liburing.h && echo 1 || echo 0)
   ifeq ($(HAS_LIBURING),1)
@@ -39,14 +40,21 @@ ifeq ($(UNAME_S),Linux)
     DIRECT_IO_DEFS := -DTS_HAVE_LIBURING=0
     DIRECT_IO_LIBS := -lpthread -lm
   endif
+  DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.so
+  DIRECT_IO_LINK := -shared
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/ts_direct_io_linux_uring.cpp csrc/tsv5_ple2_reader.cpp
 else ifeq ($(UNAME_S),Darwin)
-  DIRECT_IO_DEFS :=
+  DIRECT_IO_DEFS := -fobjc-arc
   DIRECT_IO_LIBS := -framework Foundation -framework Metal -lpthread -lm
+  DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.dylib
+  INSTALL_NAME   ?= @rpath/libts_direct_io.dylib
+  DIRECT_IO_LINK := -dynamiclib -install_name $(INSTALL_NAME)
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/ts_direct_io_apple_mtlio.mm csrc/tsv5_ple2_reader.cpp
 else
   DIRECT_IO_DEFS :=
   DIRECT_IO_LIBS := -lpthread -lm
+  DIRECT_IO_LIB  := $(BUILD_DIR)/libts_direct_io.so
+  DIRECT_IO_LINK := -shared
   DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/tsv5_ple2_reader.cpp
 endif
 
@@ -72,12 +80,12 @@ $(BUILD_DIR)/libts_matmul_cpu.so: csrc/matmul_cpu.cpp include/tritspeed_common.h
 $(BUILD_DIR)/libts_ssd_store.so: csrc/ssd_expert_store.cpp include/tritspeed_common.h include/tritspeed_ssd_store.h | $(BUILD_DIR)
 	$(CXX) -std=c++20 $(CXXFLAGS) $(PTHREAD_FLAGS) csrc/ssd_expert_store.cpp -o $@
 
-direct_io: $(BUILD_DIR)/libts_direct_io.so
+direct_io: $(DIRECT_IO_LIB)
 
-$(BUILD_DIR)/libts_direct_io.so: $(DIRECT_IO_SRCS) $(DIRECT_IO_HDRS) | $(BUILD_DIR)
-	$(CXX) -std=c++17 $(CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) $(DIRECT_IO_SRCS) -o $@ $(DIRECT_IO_LIBS)
+$(DIRECT_IO_LIB): $(DIRECT_IO_SRCS) $(DIRECT_IO_HDRS) | $(BUILD_DIR)
+	$(CXX) -std=c++17 -O3 $(MARCH_FLAGS) -fPIC $(DIRECT_IO_LINK) -Wall -Wextra -Werror -Iinclude $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) $(DIRECT_IO_SRCS) -o $@ $(DIRECT_IO_LIBS)
 
-$(BUILD_DIR)/test_direct_io_s3fifo_ple: tests/test_direct_io_s3fifo_ple.cpp $(BUILD_DIR)/libts_direct_io.so $(DIRECT_IO_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_direct_io_s3fifo_ple: tests/test_direct_io_s3fifo_ple.cpp $(DIRECT_IO_LIB) $(DIRECT_IO_HDRS) | $(BUILD_DIR)
 	$(CXX) -std=c++17 $(EXE_CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) tests/test_direct_io_s3fifo_ple.cpp -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lts_direct_io $(DIRECT_IO_LIBS) -o $@
 
 test_direct_io: $(BUILD_DIR)/test_direct_io_s3fifo_ple

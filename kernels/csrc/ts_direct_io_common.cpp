@@ -1,6 +1,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 
 #include "tritspeed_direct_io.h"
 
@@ -12,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -40,6 +44,30 @@ inline size_t align_up_sz(size_t n, size_t a) noexcept {
 
 inline uint64_t align_up_u64(uint64_t n, uint64_t a) noexcept {
     return (n + a - 1u) & ~(a - 1u);
+}
+
+/* P0-5: 64-bit portable file seek/tell (safe for >2 GiB / >4 GiB files on Windows LLP64!) */
+inline int ts_fseek64(FILE* fp, int64_t offset, int whence) noexcept {
+#if defined(_WIN32)
+    return ::_fseeki64(fp, static_cast<__int64>(offset), whence);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), whence);
+#endif
+}
+
+inline int64_t ts_ftell64(FILE* fp) noexcept {
+#if defined(_WIN32)
+    return static_cast<int64_t>(::_ftelli64(fp));
+#else
+    return static_cast<int64_t>(::ftello(fp));
+#endif
+}
+
+/* Safe size_t multiplication helper (P1-10) */
+inline bool safe_mul_sz(size_t a, size_t b, size_t* out) noexcept {
+    if (a != 0 && b > (std::numeric_limits<size_t>::max() / a)) return false;
+    *out = a * b;
+    return true;
 }
 
 /* ==========================================================================
@@ -77,14 +105,9 @@ struct Crc32cTables {
             }
             sw_tbl[i] = c;
         }
-        /* Build GF(2) operator for appending kCrcStripe zero bytes */
         uint32_t odd[32], even[32], op[32], res[32], tmp[32];
         odd[0] = kCrc32cPoly;
         for (int i = 1; i < 32; ++i) odd[i] = 1u << (i - 1);
-        /* Wait: check reflected 1-bit shift:
-         * For reflected CRC, shifting 1 zero bit maps bit 0 -> poly, bit k (k>=1) -> bit k-1.
-         * Let's verify: if c = 1 (bit 0), (c >> 1) ^ poly = poly.
-         * If c = 1<<k (k>=1), (c >> 1) = 1<<(k-1). EXACT! */
         gf2_mat_sq(even, odd);   /* 2 bits */
         gf2_mat_sq(odd, even);   /* 4 bits */
         gf2_mat_sq(op, odd);     /* 8 bits = 1 byte */
@@ -160,14 +183,15 @@ inline void dequant_ptq1_0_block(const uint8_t* blk, float* out128) noexcept {
     }
 }
 
-/* Minimal GGUF v3 reader helpers (for SplitGearGgufStreamer) */
+/* Minimal 64-bit-offset-safe GGUF v3 reader helpers (for SplitGearGgufStreamer) */
 struct FileSliceReader {
     FILE* fp{nullptr};
     bool read_exact(void* dst, size_t n) noexcept {
         return std::fread(dst, 1, n, fp) == n;
     }
     bool skip(uint64_t n) noexcept {
-        return std::fseek(fp, static_cast<long>(n), SEEK_CUR) == 0;
+        if (n > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        return ts_fseek64(fp, static_cast<int64_t>(n), SEEK_CUR) == 0;
     }
     bool read_u32(uint32_t& v) noexcept { return read_exact(&v, 4); }
     bool read_u64(uint64_t& v) noexcept { return read_exact(&v, 8); }
@@ -193,12 +217,13 @@ struct FileSliceReader {
                 uint64_t cnt = 0;
                 if (!read_u32(sub) || !read_u64(cnt)) return false;
                 if (sub != 8 && sub != 9) {
-                    size_t esz = 0;
+                    uint64_t esz = 0;
                     if (sub == 0 || sub == 1 || sub == 7) esz = 1;
                     else if (sub == 2 || sub == 3) esz = 2;
                     else if (sub == 4 || sub == 5 || sub == 6) esz = 4;
                     else if (sub == 10 || sub == 11 || sub == 12) esz = 8;
                     else return false;
+                    if (cnt > (std::numeric_limits<uint64_t>::max() / esz)) return false;
                     return skip(cnt * esz);
                 }
                 for (uint64_t i = 0; i < cnt; ++i) {
@@ -214,21 +239,39 @@ struct FileSliceReader {
 
 size_t ggml_type_block_bytes(uint32_t gtype, uint32_t* out_qk) noexcept {
     switch (gtype) {
-        case 0:   *out_qk = 1;   return 4;
-        case 1:   *out_qk = 1;   return 2;
-        case 2:   *out_qk = 32;  return 18;
-        case 8:   *out_qk = 32;  return 34;
-        case 12:  *out_qk = 256; return 144;
-        case 13:  *out_qk = 256; return 176;
-        case 14:  *out_qk = 256; return 210;
-        case 20:  *out_qk = 32;  return 18;
-        case 24:  *out_qk = 1;   return 1;
-        case 25:  *out_qk = 1;   return 2;
-        case 26:  *out_qk = 1;   return 4;
-        case 27:  *out_qk = 1;   return 8;
-        case 30:  *out_qk = 1;   return 2;
+        case 0:   *out_qk = 1;   return 4;   /* F32 */
+        case 1:   *out_qk = 1;   return 2;   /* F16 */
+        case 2:   *out_qk = 32;  return 18;  /* Q4_0 */
+        case 3:   *out_qk = 32;  return 20;  /* Q4_1 */
+        case 6:   *out_qk = 32;  return 22;  /* Q5_0 */
+        case 7:   *out_qk = 32;  return 24;  /* Q5_1 */
+        case 8:   *out_qk = 32;  return 34;  /* Q8_0 */
+        case 9:   *out_qk = 32;  return 36;  /* Q8_1 */
+        case 10:  *out_qk = 256; return 84;  /* Q2_K */
+        case 11:  *out_qk = 256; return 110; /* Q3_K */
+        case 12:  *out_qk = 256; return 144; /* Q4_K */
+        case 13:  *out_qk = 256; return 176; /* Q5_K */
+        case 14:  *out_qk = 256; return 210; /* Q6_K */
+        case 15:  *out_qk = 256; return 292; /* Q8_K */
+        case 16:  *out_qk = 256; return 66;  /* IQ2_XXS */
+        case 17:  *out_qk = 256; return 74;  /* IQ2_XS */
+        case 18:  *out_qk = 256; return 98;  /* IQ3_XXS */
+        case 19:  *out_qk = 256; return 50;  /* IQ1_S */
+        case 20:  *out_qk = 32;  return 18;  /* IQ4_NL */
+        case 21:  *out_qk = 256; return 110; /* IQ3_S */
+        case 22:  *out_qk = 256; return 82;  /* IQ2_S */
+        case 23:  *out_qk = 256; return 136; /* IQ4_XS */
+        case 24:  *out_qk = 1;   return 1;   /* I8 */
+        case 25:  *out_qk = 1;   return 2;   /* I16 */
+        case 26:  *out_qk = 1;   return 4;   /* I32 */
+        case 27:  *out_qk = 1;   return 8;   /* I64 */
+        case 28:  *out_qk = 1;   return 8;   /* F64 */
+        case 29:  *out_qk = 256; return 56;  /* IQ1_M */
+        case 30:  *out_qk = 1;   return 2;   /* BF16 */
         case TS_GGML_TYPE_TQ1_0:     *out_qk = 256; return TS_BLOCK_TQ1_0_BYTES;
-        case 42:                     *out_qk = 64;  return 18;
+        case 35:                     *out_qk = 256; return 66; /* TQ2_0 */
+        case 42:                     *out_qk = 64;  return 18; /* Q2_0 */
+        case 43:                     *out_qk = 1;   return 1;  /* F8_E4M3 */
         case TS_GGML_TYPE_TS_LM9:    *out_qk = 256; return TS_BLOCK_TS_LM9_BYTES;
         case TS_GGML_TYPE_TS_LM16:   *out_qk = 256; return TS_BLOCK_TS_LM16_BYTES;
         case TS_GGML_TYPE_TS_TP2_0:  *out_qk = 128; return TS_BLOCK_TP2_0_BYTES;
@@ -295,13 +338,11 @@ uint32_t ts_crc32c_hw_update(uint32_t crc, const void* data, size_t len) {
 #if defined(__x86_64__) && defined(__SSE4_2__)
     uint64_t c = static_cast<uint32_t>(~crc);
 
-    /* Align head to 8 bytes */
     while (len > 0 && (reinterpret_cast<uintptr_t>(p) & 7u) != 0u) {
         c = _mm_crc32_u8(static_cast<uint32_t>(c), *p++);
         --len;
     }
 
-    /* 3-way unrolled parallel SSE4.2 CRC32C streams (3 * 1024 B = 3072 B/iter) */
     while (len >= 3u * kCrcStripe) {
         uint64_t c0 = c;
         uint64_t c1 = 0;
@@ -448,6 +489,7 @@ const char* ts_io_strerror(int status) {
         case TS_IO_ERR_BUF_TOO_SMALL: return "Buffer too small";
         case TS_IO_ERR_POOL_EMPTY:    return "Slab pool exhausted";
         case TS_IO_ERR_WOULD_BLOCK:   return "Operation would block";
+        case TS_IO_ERR_SHORT_READ:    return "Short read before EOF";
         default:                      return "Unknown error";
     }
 }
@@ -460,7 +502,7 @@ const char* ts_io_strerror(int status) {
 namespace tritspeed {
 
 /* --------------------------------------------------------------------------
- * 1. ThreeClassSlabPool
+ * 1. ThreeClassSlabPool (with double-release guard & combined slab export)
  * -------------------------------------------------------------------------- */
 ThreeClassSlabPool::~ThreeClassSlabPool() {
     destroy();
@@ -476,7 +518,12 @@ int ThreeClassSlabPool::init(const Config& cfg) {
         arenas_[c].total_slots = cfg.slots_per_class[c];
         arenas_[c].slot_stride = align_up_sz(
             std::max<size_t>(cfg.slot_bytes[c], align_bytes_), align_bytes_);
-        arenas_[c].arena_bytes = arenas_[c].total_slots * arenas_[c].slot_stride;
+        size_t abytes = 0;
+        if (!safe_mul_sz(arenas_[c].total_slots, arenas_[c].slot_stride, &abytes)) {
+            destroy();
+            return TS_IO_ERR_OOM;
+        }
+        arenas_[c].arena_bytes = abytes;
         if (arenas_[c].arena_bytes > 0) {
             arenas_[c].base = ts_io_alloc_aligned(arenas_[c].arena_bytes, align_bytes_);
             if (!arenas_[c].base) {
@@ -484,6 +531,7 @@ int ThreeClassSlabPool::init(const Config& cfg) {
                 return TS_IO_ERR_OOM;
             }
             arenas_[c].free_stack.resize(arenas_[c].total_slots);
+            arenas_[c].in_use.assign(arenas_[c].total_slots, 0u);
             for (size_t i = 0; i < arenas_[c].total_slots; ++i) {
                 arenas_[c].free_stack[i] = static_cast<uint32_t>(arenas_[c].total_slots - 1u - i);
             }
@@ -503,19 +551,24 @@ void ThreeClassSlabPool::destroy() {
         arenas_[c].total_slots = 0;
         arenas_[c].arena_bytes = 0;
         arenas_[c].free_stack.clear();
+        arenas_[c].in_use.clear();
     }
     initialized_ = false;
+}
+
+void ThreeClassSlabPool::append_slab_descriptors(std::vector<ts_io_slab_t>& out) const {
+    for (size_t c = 0; c < 3; ++c) {
+        if (arenas_[c].base && arenas_[c].arena_bytes > 0) {
+            out.push_back(ts_io_slab_t{arenas_[c].base, arenas_[c].arena_bytes});
+        }
+    }
 }
 
 int ThreeClassSlabPool::register_with_io(ts_io_ctx_t* ctx) const {
     if (!ctx || !initialized_) return TS_IO_ERR_INVALID_ARG;
     std::vector<ts_io_slab_t> active;
     active.reserve(3);
-    for (size_t c = 0; c < 3; ++c) {
-        if (arenas_[c].base && arenas_[c].arena_bytes > 0) {
-            active.push_back(ts_io_slab_t{arenas_[c].base, arenas_[c].arena_bytes});
-        }
-    }
+    append_slab_descriptors(active);
     if (active.empty()) return TS_IO_OK;
     return ts_io_register_slabs(ctx, active.data(), active.size());
 }
@@ -550,8 +603,8 @@ SlabHandle ThreeClassSlabPool::acquire(SlabClass cls) {
     }
     const uint32_t slot = arenas_[c].free_stack.back();
     arenas_[c].free_stack.pop_back();
+    arenas_[c].in_use[slot] = 1u;
 
-    /* Compute active slab index matching register_with_io */
     int32_t sidx = 0;
     for (size_t k = 0; k < c; ++k) {
         if (arenas_[k].base && arenas_[k].arena_bytes > 0) ++sidx;
@@ -569,6 +622,11 @@ SlabHandle ThreeClassSlabPool::acquire(SlabClass cls) {
 void ThreeClassSlabPool::release(const SlabHandle& h) {
     const size_t c = static_cast<size_t>(h.cls);
     if (!initialized_ || c >= 3 || !h.ptr) return;
+    /* P2-1: Double-release & bounds guard */
+    if (h.slot_index >= arenas_[c].total_slots || arenas_[c].in_use[h.slot_index] == 0u) {
+        return;
+    }
+    arenas_[c].in_use[h.slot_index] = 0u;
     arenas_[c].free_stack.push_back(h.slot_index);
 }
 
@@ -600,7 +658,7 @@ size_t ThreeClassSlabPool::allocated_bytes() const noexcept {
 }
 
 /* --------------------------------------------------------------------------
- * 2. GlobalS3FifoExpertCache (O(1) Flat Index + Static Pin + S3-FIFO + Ghost)
+ * 2. GlobalS3FifoExpertCache (O(1) Flat Index + Static Pin + S3-FIFO + Ghost Tombstone)
  * -------------------------------------------------------------------------- */
 int GlobalS3FifoExpertCache::init(const S3FifoConfig& cfg) {
     if (cfg.n_layers == 0 || cfg.experts_per_layer == 0 || cfg.total_dynamic_slots < 2) {
@@ -632,7 +690,7 @@ int GlobalS3FifoExpertCache::init(const S3FifoConfig& cfg) {
     main_count_   = 0;
 
     ghost_ring_.assign(ghost_cap_, UINT32_MAX);
-    in_ghost_.assign(total_keys, 0);
+    ghost_slot_of_.assign(total_keys, -1);
     ghost_head_  = 0;
     ghost_count_ = 0;
     stats_       = {};
@@ -645,7 +703,6 @@ int GlobalS3FifoExpertCache::pin_static(uint32_t layer, uint32_t expert, uint64_
     }
     const uint32_t fid = flat_id_of(layer, expert);
     if (!pinned_flags_[fid]) {
-        /* If currently in dynamic S3-FIFO, detach and return node to free list */
         const int32_t nidx = flat_to_node_[fid];
         if (nidx >= 0) {
             if (nodes_[nidx].loc == QueueLoc::SMALL) {
@@ -659,6 +716,7 @@ int GlobalS3FifoExpertCache::pin_static(uint32_t layer, uint32_t expert, uint64_
             flat_to_node_[fid] = -1;
             free_nodes_.push_back(nidx);
         }
+        (void)ghost_consume(fid);
         pinned_flags_[fid] = 1;
         ++pinned_count_;
     }
@@ -743,29 +801,38 @@ void GlobalS3FifoExpertCache::fifo_remove(IntrusiveFifo& q, int32_t idx) noexcep
     --q.count;
 }
 
+/* P1-1: O(1) Ghost Queue with exact Tombstoning on consume! */
 void GlobalS3FifoExpertCache::ghost_insert(uint32_t flat_id) noexcept {
-    if (ghost_cap_ == 0 || in_ghost_[flat_id]) return;
+    if (ghost_cap_ == 0 || flat_id >= ghost_slot_of_.size()) return;
+    if (ghost_slot_of_[flat_id] >= 0) return;
+
+    uint32_t pos = 0;
     if (ghost_count_ >= ghost_cap_) {
-        const uint32_t victim = ghost_ring_[ghost_head_];
-        if (victim != UINT32_MAX && victim < in_ghost_.size()) {
-            in_ghost_[victim] = 0;
+        pos = ghost_head_;
+        const uint32_t victim = ghost_ring_[pos];
+        if (victim != UINT32_MAX && victim < ghost_slot_of_.size()) {
+            /* Only clear if the victim still points to this exact slot */
+            if (ghost_slot_of_[victim] == static_cast<int32_t>(pos)) {
+                ghost_slot_of_[victim] = -1;
+            }
         }
-        ghost_ring_[ghost_head_] = flat_id;
         ghost_head_ = (ghost_head_ + 1u) % ghost_cap_;
     } else {
-        const uint32_t pos = (ghost_head_ + ghost_count_) % ghost_cap_;
-        ghost_ring_[pos] = flat_id;
+        pos = (ghost_head_ + ghost_count_) % ghost_cap_;
         ++ghost_count_;
     }
-    in_ghost_[flat_id] = 1;
+    ghost_ring_[pos] = flat_id;
+    ghost_slot_of_[flat_id] = static_cast<int32_t>(pos);
 }
 
 bool GlobalS3FifoExpertCache::ghost_consume(uint32_t flat_id) noexcept {
-    if (flat_id < in_ghost_.size() && in_ghost_[flat_id]) {
-        in_ghost_[flat_id] = 0;
-        return true;
-    }
-    return false;
+    if (flat_id >= ghost_slot_of_.size()) return false;
+    const int32_t slot = ghost_slot_of_[flat_id];
+    if (slot < 0) return false;
+    /* Tombstone consumed ring slot so a future re-insertion is NEVER prematurely evicted! */
+    ghost_ring_[static_cast<size_t>(slot)] = UINT32_MAX;
+    ghost_slot_of_[flat_id] = -1;
+    return true;
 }
 
 void GlobalS3FifoExpertCache::evict_from_main(S3FifoInsertResult& res) noexcept {
@@ -779,9 +846,9 @@ void GlobalS3FifoExpertCache::evict_from_main(S3FifoInsertResult& res) noexcept 
             ++main_count_;
         } else {
             flat_to_node_[nd.flat_id] = -1;
-            res.evicted        = true;
-            res.evicted_layer  = nd.flat_id / cfg_.experts_per_layer;
-            res.evicted_expert = nd.flat_id % cfg_.experts_per_layer;
+            res.evicted         = true;
+            res.evicted_layer   = nd.flat_id / cfg_.experts_per_layer;
+            res.evicted_expert  = nd.flat_id % cfg_.experts_per_layer;
             res.evicted_payload = nd.payload_tag;
             ++stats_.evictions;
             free_nodes_.push_back(idx);
@@ -796,7 +863,6 @@ void GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept
         --small_count_;
         Node& nd = nodes_[idx];
         if (nd.freq > 0) {
-            /* Promote hot probation item to Main queue */
             nd.freq = 0;
             if (main_count_ >= main_cap_) {
                 evict_from_main(res);
@@ -808,7 +874,6 @@ void GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept
                 ++main_count_;
             }
         } else {
-            /* Cold 1-hit wonder: evict to Ghost queue */
             flat_to_node_[nd.flat_id] = -1;
             ghost_insert(nd.flat_id);
             res.evicted         = true;
@@ -820,7 +885,6 @@ void GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept
             return;
         }
     }
-    /* Small became empty via promotions -> evict from Main */
     evict_from_main(res);
 }
 
@@ -868,9 +932,6 @@ S3FifoInsertResult GlobalS3FifoExpertCache::insert(uint32_t layer, uint32_t expe
     flat_to_node_[fid] = idx;
 
     if (was_in_ghost) {
-        if (main_count_ >= main_cap_) {
-            /* Maintain small/main ratio softly; node is already allocated from free_nodes_ */
-        }
         fifo_push_back(main_q_, idx, QueueLoc::MAIN);
         ++main_count_;
     } else {
@@ -891,7 +952,6 @@ void GlobalS3FifoExpertCache::touch_bypass(uint32_t layer, uint32_t expert) noex
             ++nodes_[nidx].freq;
         }
     } else {
-        /* Record domain activity in ghost queue WITHOUT evicting decode entries! */
         ghost_insert(fid);
     }
 }
@@ -909,6 +969,22 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
 
     FILE* fp = std::fopen(gguf_path, "rb");
     if (!fp) return TS_IO_ERR_IO;
+
+    /* P0-5: 64-bit file size check */
+    if (ts_fseek64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return TS_IO_ERR_IO;
+    }
+    const int64_t fsz64 = ts_ftell64(fp);
+    if (fsz64 < 24) {
+        std::fclose(fp);
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(fsz64);
+    if (ts_fseek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return TS_IO_ERR_IO;
+    }
 
     FileSliceReader rd{fp};
     uint32_t magic = 0, version = 0;
@@ -943,6 +1019,11 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
                 return TS_IO_ERR_BAD_FORMAT;
             }
         }
+    }
+
+    if (align == 0 || (align & (align - 1u)) != 0u) {
+        std::fclose(fp);
+        return TS_IO_ERR_BAD_FORMAT;
     }
 
     struct TensorMeta {
@@ -991,12 +1072,16 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
         tensors.emplace(tm.name, std::move(tm));
     }
 
-    const long tell_pos = std::ftell(fp);
+    const int64_t tell_pos = ts_ftell64(fp);
     if (tell_pos < 0) {
         std::fclose(fp);
         return TS_IO_ERR_IO;
     }
     const uint64_t data_start = align_up_u64(static_cast<uint64_t>(tell_pos), align);
+    if (data_start > file_size) {
+        std::fclose(fp);
+        return TS_IO_ERR_BAD_FORMAT;
+    }
 
     n_layers_          = std::max(kv_layers, max_layer_seen);
     experts_per_layer_ = detected_experts;
@@ -1018,17 +1103,30 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
         if (it_map == tensors.end()) continue;
 
         const TensorMeta& map_tm = it_map->second;
-        if (map_tm.dims.empty() || map_tm.dims[0] < experts_per_layer_) continue;
+        /* P1-5: Strictly validate ffn_exp_map ggml_type == I16 (25) and file bounds! */
+        if (map_tm.ggml_type != 25u || map_tm.dims.empty() || map_tm.dims[0] < experts_per_layer_) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
+        const uint64_t map_off = data_start + map_tm.rel_offset;
+        if (map_off + static_cast<uint64_t>(experts_per_layer_) * sizeof(int16_t) > file_size) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
 
         std::vector<int16_t> exp_map_row0(experts_per_layer_);
-        if (std::fseek(fp, static_cast<long>(data_start + map_tm.rel_offset), SEEK_SET) != 0 ||
+        if (ts_fseek64(fp, static_cast<int64_t>(map_off), SEEK_SET) != 0 ||
             std::fread(exp_map_row0.data(), sizeof(int16_t), experts_per_layer_, fp) != experts_per_layer_) {
             std::fclose(fp);
+            close();
             return TS_IO_ERR_IO;
         }
 
         const TensorMeta* gu_meta[3]{nullptr, nullptr, nullptr};
         const TensorMeta* dn_meta[3]{nullptr, nullptr, nullptr};
+        uint64_t ne_gear[3]{0, 0, 0};
         uint32_t gu_slice_bytes[3]{0, 0, 0};
         uint32_t dn_slice_bytes[3]{0, 0, 0};
 
@@ -1040,10 +1138,22 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
                 dn_meta[g] = &it_dn->second;
                 const uint64_t ne_gu = gu_meta[g]->dims.back();
                 const uint64_t ne_dn = dn_meta[g]->dims.back();
-                if (ne_gu > 0 && ne_dn > 0) {
-                    gu_slice_bytes[g] = static_cast<uint32_t>(gu_meta[g]->nbytes / ne_gu);
-                    dn_slice_bytes[g] = static_cast<uint32_t>(dn_meta[g]->nbytes / ne_dn);
+                if (ne_gu == 0 || ne_dn == 0 || ne_gu != ne_dn) {
+                    std::fclose(fp);
+                    close();
+                    return TS_IO_ERR_BAD_FORMAT;
                 }
+                const uint64_t gsb = gu_meta[g]->nbytes / ne_gu;
+                const uint64_t dsb = dn_meta[g]->nbytes / ne_dn;
+                if (gsb == 0 || dsb == 0 || gsb > UINT32_MAX || dsb > UINT32_MAX ||
+                    gsb + dsb > UINT32_MAX) {
+                    std::fclose(fp);
+                    close();
+                    return TS_IO_ERR_BAD_FORMAT;
+                }
+                ne_gear[g]        = ne_gu;
+                gu_slice_bytes[g] = static_cast<uint32_t>(gsb);
+                dn_slice_bytes[g] = static_cast<uint32_t>(dsb);
             }
         }
 
@@ -1052,15 +1162,30 @@ int SplitGearGgufStreamer::open(const char* gguf_path, const ts_io_open_opts_t* 
             if (code < 0) continue;
             const uint32_t gid     = static_cast<uint32_t>((code >> 12) & 0x7);
             const uint32_t local_i = static_cast<uint32_t>(code & 0x0FFF);
-            if (gid >= 3 || !gu_meta[gid] || !dn_meta[gid]) continue;
+            /* P1-5: Validate gid, local_i, and exact slice file bounds */
+            if (gid >= 3 || !gu_meta[gid] || !dn_meta[gid] || local_i >= ne_gear[gid]) {
+                std::fclose(fp);
+                close();
+                return TS_IO_ERR_BAD_FORMAT;
+            }
+            const uint64_t gu_off = data_start + gu_meta[gid]->rel_offset +
+                                    static_cast<uint64_t>(local_i) * gu_slice_bytes[gid];
+            const uint64_t dn_off = data_start + dn_meta[gid]->rel_offset +
+                                    static_cast<uint64_t>(local_i) * dn_slice_bytes[gid];
+            if (gu_off + gu_slice_bytes[gid] > file_size ||
+                dn_off + dn_slice_bytes[gid] > file_size) {
+                std::fclose(fp);
+                close();
+                return TS_IO_ERR_BAD_FORMAT;
+            }
 
             SplitGearExpertSlice& sl = flat_index_[static_cast<size_t>(li) * experts_per_layer_ + e];
             sl.layer_id       = li;
             sl.expert_id      = e;
             sl.packing        = kGearPacking[gid];
-            sl.gate_up_offset = data_start + gu_meta[gid]->rel_offset + static_cast<uint64_t>(local_i) * gu_slice_bytes[gid];
+            sl.gate_up_offset = gu_off;
             sl.gate_up_bytes  = gu_slice_bytes[gid];
-            sl.down_offset    = data_start + dn_meta[gid]->rel_offset + static_cast<uint64_t>(local_i) * dn_slice_bytes[gid];
+            sl.down_offset    = dn_off;
             sl.down_bytes     = dn_slice_bytes[gid];
             sl.total_bytes    = sl.gate_up_bytes + sl.down_bytes;
             sl.valid          = true;
@@ -1132,13 +1257,21 @@ int SplitGearGgufStreamer::submit_expert_2sqe(
 }
 
 int SplitGearGgufStreamer::read_expert_sync(uint32_t layer, uint32_t expert, const SlabHandle& dst_slot) {
+    const SplitGearExpertSlice* sl = lookup(layer, expert);
+    if (!sl) return TS_IO_ERR_NOT_FOUND;
     int rc = submit_expert_2sqe(layer, expert, dst_slot, 1u);
     if (rc != TS_IO_OK) return rc;
     ts_io_cqe_t cqes[2]{};
     size_t got = 0;
     rc = ts_io_wait_all(io_, cqes, 2, &got);
     if (rc != TS_IO_OK) return rc;
-    return (got == 2) ? TS_IO_OK : TS_IO_ERR_IO;
+    if (got != 2) return TS_IO_ERR_IO;
+    /* P0-2: Verify exact bytes_read on both gate_up and down SQEs! */
+    for (size_t i = 0; i < 2; ++i) {
+        const uint32_t want = ((cqes[i].user_data & 1u) == 0u) ? sl->gate_up_bytes : sl->down_bytes;
+        if (cqes[i].bytes_read < want) return TS_IO_ERR_SHORT_READ;
+    }
+    return TS_IO_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -1170,14 +1303,16 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
     }
 
     ts_io_req_t hreq{0, hdr_buf, static_cast<uint32_t>(hdr_read_len), -1, 0};
+    ts_io_cqe_t hcqe{};
+    size_t hgot = 0;
     int rc = ts_io_submit_async(io_, &hreq, 1);
     if (rc == TS_IO_OK) {
-        rc = ts_io_wait_all(io_, nullptr, 0, nullptr);
+        rc = ts_io_wait_all(io_, &hcqe, 1, &hgot);
     }
-    if (rc != TS_IO_OK) {
+    if (rc != TS_IO_OK || hgot != 1 || hcqe.bytes_read < sizeof(header_)) {
         ts_io_free_aligned(hdr_buf);
         close();
-        return rc;
+        return (rc != TS_IO_OK) ? rc : TS_IO_ERR_SHORT_READ;
     }
 
     std::memcpy(&header_, hdr_buf, sizeof(header_));
@@ -1207,7 +1342,9 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
 
     if (header_.total_experts > 0) {
         const uint64_t idx_read_bytes = align_up_u64(header_.index_bytes, std::max<uint64_t>(align, io_a));
-        if (header_.index_offset + idx_read_bytes > align_up_u64(fsize, std::max<uint64_t>(align, io_a))) {
+        /* P1-6: Guard UINT32_MAX overflow on idx_read_bytes */
+        if (idx_read_bytes > UINT32_MAX ||
+            header_.index_offset + idx_read_bytes > align_up_u64(fsize, std::max<uint64_t>(align, io_a))) {
             close();
             return TS_IO_ERR_BAD_FORMAT;
         }
@@ -1217,12 +1354,14 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
             return TS_IO_ERR_OOM;
         }
         ts_io_req_t ireq{header_.index_offset, idx_buf, static_cast<uint32_t>(idx_read_bytes), -1, 1};
+        ts_io_cqe_t icqe{};
+        size_t igot = 0;
         rc = ts_io_submit_async(io_, &ireq, 1);
-        if (rc == TS_IO_OK) rc = ts_io_wait_all(io_, nullptr, 0, nullptr);
-        if (rc != TS_IO_OK) {
+        if (rc == TS_IO_OK) rc = ts_io_wait_all(io_, &icqe, 1, &igot);
+        if (rc != TS_IO_OK || igot != 1 || icqe.bytes_read < header_.index_bytes) {
             ts_io_free_aligned(idx_buf);
             close();
-            return rc;
+            return (rc != TS_IO_OK) ? rc : TS_IO_ERR_SHORT_READ;
         }
         const uint32_t idx_crc = ts_crc32c_hw(idx_buf, static_cast<size_t>(header_.index_bytes));
         if (idx_crc != header_.index_crc32c) {
@@ -1247,10 +1386,27 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
                 close();
                 return TS_IO_ERR_BAD_FORMAT;
             }
+            /* P1-6: Validate HOBBIT shadow block bounds & alignment! */
+            if (e.shadow_block_bytes > 0 || e.shadow_file_offset > 0) {
+                if (e.shadow_block_bytes == 0 ||
+                    e.shadow_block_bytes < sizeof(ts_expert_block_header_t) ||
+                    (e.shadow_file_offset % align) != 0 ||
+                    (e.shadow_block_bytes % align) != 0 ||
+                    e.shadow_file_offset < header_.data_offset ||
+                    e.shadow_file_offset + e.shadow_block_bytes > fsize) {
+                    close();
+                    return TS_IO_ERR_BAD_FORMAT;
+                }
+            }
             if (e.expert_id + 1 > max_e) max_e = e.expert_id + 1;
         }
         experts_per_layer_ = max_e;
-        flat_idx_.assign(static_cast<size_t>(header_.n_layers) * experts_per_layer_, -1);
+        size_t flat_sz = 0;
+        if (!safe_mul_sz(header_.n_layers, experts_per_layer_, &flat_sz)) {
+            close();
+            return TS_IO_ERR_OOM;
+        }
+        flat_idx_.assign(flat_sz, -1);
         for (size_t i = 0; i < entries_.size(); ++i) {
             const size_t pos = static_cast<size_t>(entries_[i].layer_id) * experts_per_layer_ + entries_[i].expert_id;
             if (flat_idx_[pos] != -1) {
@@ -1369,17 +1525,23 @@ int TsesV2Reader::read_expert_sync(
     ts_crc_mode_t crc_mode,
     bool use_hobbit_shadow)
 {
+    const ts_ssd_index_entry_t* e = lookup(layer, expert);
+    if (!e) return TS_IO_ERR_NOT_FOUND;
+    const uint32_t expected_len = use_hobbit_shadow ? e->shadow_block_bytes : e->block_bytes;
+
     int rc = submit_expert_1sqe(layer, expert, dst_slot, 1u, use_hobbit_shadow);
     if (rc != TS_IO_OK) return rc;
     ts_io_cqe_t cqe{};
     rc = ts_io_wait_one(io_, &cqe);
     if (rc != TS_IO_OK) return rc;
     if (cqe.status != TS_IO_OK) return cqe.status;
+    /* P0-2: Verify full block bytes were transferred */
+    if (cqe.bytes_read < expected_len) return TS_IO_ERR_SHORT_READ;
     return verify_block(layer, expert, dst_slot.ptr, dst_slot.capacity, crc_mode, use_hobbit_shadow);
 }
 
 /* --------------------------------------------------------------------------
- * 4. PrefillBypassRing & LayerMajorPrefillScheduler
+ * 4. PrefillBypassRing & LayerMajorPrefillScheduler (P1-2 In-Flight Wrap Guard)
  * -------------------------------------------------------------------------- */
 PrefillBypassRing::~PrefillBypassRing() {
     destroy();
@@ -1392,14 +1554,18 @@ int PrefillBypassRing::init(size_t n_slots, size_t slot_bytes, size_t align_byte
                              ? align_bytes
                              : TS_SSD_ALIGN;
     slot_stride_ = align_up_sz(slot_bytes, align);
+    size_t abytes = 0;
+    if (!safe_mul_sz(n_slots, slot_stride_, &abytes)) return TS_IO_ERR_OOM;
     n_slots_     = n_slots;
-    arena_bytes_ = n_slots_ * slot_stride_;
+    arena_bytes_ = abytes;
     base_        = ts_io_alloc_aligned(arena_bytes_, align);
     if (!base_) {
         destroy();
         return TS_IO_ERR_OOM;
     }
-    cursor_ = 0;
+    cursor_    = 0;
+    in_flight_ = 0;
+    slot_in_use_.assign(n_slots_, 0u);
     return TS_IO_OK;
 }
 
@@ -1412,27 +1578,61 @@ void PrefillBypassRing::destroy() {
     slot_stride_ = 0;
     arena_bytes_ = 0;
     cursor_      = 0;
+    in_flight_   = 0;
+    slot_in_use_.clear();
 }
 
-int PrefillBypassRing::register_with_io(ts_io_ctx_t* ctx, int32_t* out_slab_index) const {
+int PrefillBypassRing::register_with_io(ts_io_ctx_t* ctx, int32_t* out_slab_index) {
     if (!ctx || !base_) return TS_IO_ERR_INVALID_ARG;
     ts_io_slab_t slab{base_, arena_bytes_};
     int rc = ts_io_register_slabs(ctx, &slab, 1);
-    if (rc == TS_IO_OK && out_slab_index) *out_slab_index = 0;
+    if (rc == TS_IO_OK) {
+        slab_index_ = 0;
+        if (out_slab_index) *out_slab_index = 0;
+    }
+    return rc;
+}
+
+/* P1-2: Register decode ThreeClassSlabPool + PrefillBypassRing together in one call! */
+int PrefillBypassRing::register_with_pool_and_io(const ThreeClassSlabPool& pool, ts_io_ctx_t* ctx) {
+    if (!ctx || !base_) return TS_IO_ERR_INVALID_ARG;
+    std::vector<ts_io_slab_t> slabs;
+    slabs.reserve(4);
+    pool.append_slab_descriptors(slabs);
+    const int32_t ring_idx = static_cast<int32_t>(slabs.size());
+    slabs.push_back(slab_descriptor());
+    int rc = ts_io_register_slabs(ctx, slabs.data(), slabs.size());
+    if (rc == TS_IO_OK) {
+        slab_index_ = ring_idx;
+    }
     return rc;
 }
 
 SlabHandle PrefillBypassRing::next_slot() noexcept {
-    if (!base_ || n_slots_ == 0) return SlabHandle{};
-    const uint32_t s = static_cast<uint32_t>(cursor_ % n_slots_);
-    ++cursor_;
-    SlabHandle h{};
-    h.cls        = SlabClass::TS_LM16;
-    h.slab_index = slab_index_;
-    h.slot_index = s;
-    h.ptr        = static_cast<uint8_t*>(base_) + static_cast<size_t>(s) * slot_stride_;
-    h.capacity   = slot_stride_;
-    return h;
+    if (!base_ || n_slots_ == 0 || in_flight_ >= n_slots_) return SlabHandle{};
+    /* Scan from cursor_ for a free slot; never overwrite an in-flight slot! */
+    for (size_t probe = 0; probe < n_slots_; ++probe) {
+        const size_t s = (cursor_ + probe) % n_slots_;
+        if (slot_in_use_[s] == 0u) {
+            slot_in_use_[s] = 1u;
+            cursor_ = (s + 1u) % n_slots_;
+            ++in_flight_;
+            SlabHandle h{};
+            h.cls        = SlabClass::TS_LM16;
+            h.slab_index = slab_index_;
+            h.slot_index = static_cast<uint32_t>(s);
+            h.ptr        = static_cast<uint8_t*>(base_) + s * slot_stride_;
+            h.capacity   = slot_stride_;
+            return h;
+        }
+    }
+    return SlabHandle{};
+}
+
+void PrefillBypassRing::release_slot(const SlabHandle& h) noexcept {
+    if (!base_ || h.slot_index >= n_slots_ || slot_in_use_[h.slot_index] == 0u) return;
+    slot_in_use_[h.slot_index] = 0u;
+    if (in_flight_ > 0) --in_flight_;
 }
 
 LayerMajorPrefillReport LayerMajorPrefillScheduler::run_schedule(
@@ -1464,7 +1664,6 @@ LayerMajorPrefillReport LayerMajorPrefillScheduler::run_schedule(
         const uint32_t* layer_picks = picks_flat + static_cast<size_t>(L) * n_tokens * top_k;
         const uint32_t* layer_eb    = expert_bytes_flat + static_cast<size_t>(L) * n_experts;
 
-        /* Layer-Major Sweep: group all L * top_k picks by expert; cold experts read ONCE! */
         for (uint32_t t = 0; t < n_tokens; ++t) {
             for (uint32_t k = 0; k < top_k; ++k) {
                 const uint32_t e = layer_picks[static_cast<size_t>(t) * top_k + k];
@@ -1476,17 +1675,18 @@ LayerMajorPrefillReport LayerMajorPrefillScheduler::run_schedule(
                 } else {
                     if (!layer_seen[e]) {
                         layer_seen[e] = 1;
-                        (void)ring.next_slot(); /* Double-buffered 32 MB scratch ring slot */
+                        SlabHandle sh = ring.next_slot();
+                        if (sh.valid()) {
+                            ring.release_slot(sh);
+                        }
                         ++rep.cold_expert_ssd_reads;
                         rep.cold_ssd_bytes_read += layer_eb[e];
                     }
-                    /* Record prompt domain in ghost queue WITHOUT evicting decode S3-FIFO! */
                     cache.touch_bypass(L, e);
                 }
             }
         }
 
-        /* Counterfactual naive chunk=512 prefill SSD reads (re-reads cold experts every chunk) */
         for (uint32_t c = 0; c < n_chunks; ++c) {
             std::fill(chunk_seen.begin(), chunk_seen.end(), 0);
             const uint32_t t0 = c * chunk_sz;
@@ -1510,19 +1710,25 @@ LayerMajorPrefillReport LayerMajorPrefillScheduler::run_schedule(
 }
 
 /* --------------------------------------------------------------------------
- * 5. FlashRouterPredictor (`TSFLRTR1` 4-stream rank-8 FP16 reader)
+ * 5. FlashRouterPredictor (P0-5 64-bit, P1-10 Overflow/Theta, P2-3 Stack Scratch)
  * -------------------------------------------------------------------------- */
 int FlashRouterPredictor::load_file(const char* path) {
     if (!path || path[0] == '\0') return TS_IO_ERR_INVALID_ARG;
     FILE* fp = std::fopen(path, "rb");
     if (!fp) return TS_IO_ERR_IO;
-    std::fseek(fp, 0, SEEK_END);
-    const long sz = std::ftell(fp);
-    if (sz < 52) {
+    if (ts_fseek64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return TS_IO_ERR_IO;
+    }
+    const int64_t sz = ts_ftell64(fp);
+    if (sz < 52 || sz > (256LL << 20)) {
         std::fclose(fp);
         return TS_IO_ERR_BAD_FORMAT;
     }
-    std::fseek(fp, 0, SEEK_SET);
+    if (ts_fseek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return TS_IO_ERR_IO;
+    }
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     const size_t got = std::fread(buf.data(), 1, buf.size(), fp);
     std::fclose(fp);
@@ -1555,19 +1761,31 @@ int FlashRouterPredictor::load_buffer(const void* data, size_t size) {
     std::memcpy(&hdr_crc,  p + 44, 4);
     std::memcpy(&body_crc, p + 48, 4);
 
-    if (ver != TS_FLASH_ROUTER_VERSION || dtype_id != 1u /* GGMLType::F16 */ ||
-        nL == 0 || nS == 0 || D == 0 || r == 0 || E == 0) {
+    /* P1-10: Validate theta finiteness & range [0, 1] + non-zero dims */
+    if (ver != TS_FLASH_ROUTER_VERSION || dtype_id != 1u ||
+        nL == 0 || nS == 0 || D == 0 || r == 0 || E == 0 ||
+        !std::isfinite(theta) || theta < 0.0f || theta > 1.0f) {
         return TS_IO_ERR_BAD_FORMAT;
     }
     if (ts_crc32c_hw(p, 44) != hdr_crc || ts_crc32c_hw(p + 52, size - 52) != body_crc) {
         return TS_IO_ERR_CRC_MISMATCH;
     }
 
-    const size_t sw_cnt = static_cast<size_t>(nL) * nS;
-    const size_t a_cnt  = static_cast<size_t>(nL) * r * D;
-    const size_t b_cnt  = static_cast<size_t>(nL) * E * r;
-    const size_t expected = 52u + (sw_cnt + a_cnt + b_cnt) * 2u;
-    if (size != expected) return TS_IO_ERR_BAD_FORMAT;
+    /* P1-10: Overflow-safe size_t element count calculation */
+    size_t sw_cnt = 0, rd_prod = 0, a_cnt = 0, er_prod = 0, b_cnt = 0, total_elems = 0, body_bytes = 0;
+    if (!safe_mul_sz(nL, nS, &sw_cnt) ||
+        !safe_mul_sz(r, D, &rd_prod) || !safe_mul_sz(nL, rd_prod, &a_cnt) ||
+        !safe_mul_sz(E, r, &er_prod) || !safe_mul_sz(nL, er_prod, &b_cnt)) {
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+    if (sw_cnt > std::numeric_limits<size_t>::max() - a_cnt) return TS_IO_ERR_BAD_FORMAT;
+    total_elems = sw_cnt + a_cnt;
+    if (total_elems > std::numeric_limits<size_t>::max() - b_cnt) return TS_IO_ERR_BAD_FORMAT;
+    total_elems += b_cnt;
+    if (!safe_mul_sz(total_elems, 2u, &body_bytes) || body_bytes > std::numeric_limits<size_t>::max() - 52u) {
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+    if (size != 52u + body_bytes) return TS_IO_ERR_BAD_FORMAT;
 
     stream_weights_.resize(sw_cnt);
     A_.resize(a_cnt);
@@ -1609,18 +1827,28 @@ FlashRouterPrefetchPlan FlashRouterPredictor::predict_prefetch(
     if (!loaded_ || !h_streams || next_layer >= n_layers_) {
         return plan;
     }
-    /* Demand-miss priority preemption: NEVER contend with active Layer L misses! */
     if (active_demand_misses > 0) {
         plan.preempted_by_demand_miss = true;
         return plan;
     }
 
-    const float theta = (theta_override >= 0.0f) ? theta_override : theta_default_;
+    const float theta = (theta_override >= 0.0f && std::isfinite(theta_override))
+                            ? theta_override
+                            : theta_default_;
     const uint32_t max_pf = std::min<uint32_t>(
         8u, (max_prefetch_override > 0u) ? max_prefetch_override : max_prefetch_default_);
 
-    /* 1. Mix 4 hyper-connection residual streams: h_mix[D] = sum_s sw[L, s] * h_streams[s, D] */
-    std::vector<float> h_mix(d_model_, 0.0f);
+    /* P2-3: Zero heap allocations on Qwen4 hot path (D<=4096, r<=64, E<=512) via stack scratch */
+    float h_mix_stack[4096];
+    float z_stack[64];
+    float logits_stack[512];
+    std::vector<float> h_mix_heap, z_heap, logits_heap;
+
+    float* h_mix = (d_model_ <= 4096u) ? h_mix_stack : (h_mix_heap.resize(d_model_), h_mix_heap.data());
+    float* z     = (rank_ <= 64u)      ? z_stack     : (z_heap.resize(rank_), z_heap.data());
+    float* logits = (n_experts_ <= 512u) ? logits_stack : (logits_heap.resize(n_experts_), logits_heap.data());
+
+    std::memset(h_mix, 0, static_cast<size_t>(d_model_) * sizeof(float));
     const float* sw = stream_weights_.data() + static_cast<size_t>(next_layer) * n_streams_;
     for (uint32_t s = 0; s < n_streams_; ++s) {
         const float w = sw[s];
@@ -1630,8 +1858,6 @@ FlashRouterPrefetchPlan FlashRouterPredictor::predict_prefetch(
         }
     }
 
-    /* 2. Low-rank projection: z[r] = A[L, r, D] @ h_mix[D] */
-    std::vector<float> z(rank_, 0.0f);
     const float* a_l = A_.data() + static_cast<size_t>(next_layer) * rank_ * d_model_;
     for (uint32_t rr = 0; rr < rank_; ++rr) {
         const float* a_row = a_l + static_cast<size_t>(rr) * d_model_;
@@ -1642,8 +1868,6 @@ FlashRouterPrefetchPlan FlashRouterPredictor::predict_prefetch(
         z[rr] = acc;
     }
 
-    /* 3. Expert logits + numerically stable softmax */
-    std::vector<float> logits(n_experts_, 0.0f);
     const float* b_l = B_.data() + static_cast<size_t>(next_layer) * n_experts_ * rank_;
     float max_l = -1e30f;
     for (uint32_t e = 0; e < n_experts_; ++e) {
@@ -1656,39 +1880,48 @@ FlashRouterPrefetchPlan FlashRouterPredictor::predict_prefetch(
         if (acc > max_l) max_l = acc;
     }
 
-    std::vector<float> probs(n_experts_, 0.0f);
     double sum_exp = 0.0;
     for (uint32_t e = 0; e < n_experts_; ++e) {
         const float ex = std::exp(logits[e] - max_l);
-        probs[e] = ex;
+        logits[e] = ex; /* Reuse buffer for unnormalized probs */
         sum_exp += ex;
     }
     const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
 
-    /* 4. Select top cold experts above confidence threshold theta */
-    std::vector<std::pair<float, uint32_t>> cands;
-    cands.reserve(16);
+    /* Maintain top-`max_pf` (<= 8) directly in stack array -> zero heap allocations! */
+    uint32_t top_e[8]{};
+    float    top_p[8]{};
+    uint32_t top_n = 0;
+
     for (uint32_t e = 0; e < n_experts_; ++e) {
-        const float p = probs[e] * inv_sum;
+        const float p = logits[e] * inv_sum;
         if (p < theta) continue;
         if (cache && cache->contains(next_layer, e)) continue;
-        cands.emplace_back(p, e);
+        uint32_t pos = top_n;
+        while (pos > 0 && p > top_p[pos - 1]) {
+            if (pos < max_pf) {
+                top_p[pos] = top_p[pos - 1];
+                top_e[pos] = top_e[pos - 1];
+            }
+            --pos;
+        }
+        if (pos < max_pf) {
+            top_p[pos] = p;
+            top_e[pos] = e;
+            if (top_n < max_pf) ++top_n;
+        }
     }
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-        return a.first > b.first;
-    });
 
-    const uint32_t take = std::min<uint32_t>(max_pf, static_cast<uint32_t>(cands.size()));
-    plan.count = take;
-    for (uint32_t i = 0; i < take; ++i) {
-        plan.probs[i]   = cands[i].first;
-        plan.experts[i] = cands[i].second;
+    plan.count = top_n;
+    for (uint32_t i = 0; i < top_n; ++i) {
+        plan.probs[i]   = top_p[i];
+        plan.experts[i] = top_e[i];
     }
     return plan;
 }
 
 /* --------------------------------------------------------------------------
- * 6. DirectPleStreamer (Fixed-Width NVMe PLE + Hybrid Static+S3-FIFO Cache)
+ * 6. DirectPleStreamer (P0-1 pin_hot_rows Fix, P1-1 Ghost Tombstone, P2-4 Bounds+H128)
  * -------------------------------------------------------------------------- */
 struct DirectPleStreamer::PartitionCache {
     struct Entry {
@@ -1716,16 +1949,15 @@ struct DirectPleStreamer::PartitionCache {
     int32_t small_head{-1}, small_tail{-1};
     int32_t main_head{-1},  main_tail{-1};
 
-    /* Ghost ring for S3-FIFO scan resistance */
+    /* P1-1: Ghost ring with O(1) tombstoning via row_id -> ring_slot map */
     std::vector<uint64_t> ghost_ring;
-    std::unordered_map<uint64_t, uint8_t> ghost_set;
+    std::unordered_map<uint64_t, size_t> ghost_slot_of;
     size_t ghost_cap{0};
     size_t ghost_head{0};
     size_t ghost_cnt{0};
 
     void init(size_t budget_bytes, uint32_t rbytes) {
         row_bytes = rbytes;
-        /* Reserve ~64 bytes/entry metadata overhead */
         const size_t entry_stride = static_cast<size_t>(rbytes) + 64u;
         max_slots = budget_bytes / std::max<size_t>(entry_stride, 1u);
         if (max_slots < 4) max_slots = 4;
@@ -1746,7 +1978,7 @@ struct DirectPleStreamer::PartitionCache {
         main_head  = main_tail  = -1;
         small_cnt = main_cnt = pinned_cnt = 0;
         ghost_ring.assign(ghost_cap, UINT64_MAX);
-        ghost_set.clear();
+        ghost_slot_of.clear();
         ghost_head = ghost_cnt = 0;
     }
 
@@ -1770,18 +2002,43 @@ struct DirectPleStreamer::PartitionCache {
         return idx;
     }
 
+    void q_remove(int32_t& h, int32_t& t, int32_t idx) {
+        Entry& e = entries[idx];
+        if (e.prev >= 0) entries[e.prev].next = e.next;
+        else h = e.next;
+        if (e.next >= 0) entries[e.next].prev = e.prev;
+        else t = e.prev;
+        e.prev = e.next = -1;
+        e.loc = 0;
+    }
+
     void ghost_add(uint64_t row_id) {
-        if (ghost_cap == 0 || ghost_set.count(row_id)) return;
+        if (ghost_cap == 0 || ghost_slot_of.count(row_id)) return;
+        size_t pos = 0;
         if (ghost_cnt >= ghost_cap) {
-            uint64_t old = ghost_ring[ghost_head];
-            if (old != UINT64_MAX) ghost_set.erase(old);
-            ghost_ring[ghost_head] = row_id;
+            pos = ghost_head;
+            const uint64_t old = ghost_ring[pos];
+            if (old != UINT64_MAX) {
+                auto it = ghost_slot_of.find(old);
+                if (it != ghost_slot_of.end() && it->second == pos) {
+                    ghost_slot_of.erase(it);
+                }
+            }
             ghost_head = (ghost_head + 1u) % ghost_cap;
         } else {
-            ghost_ring[(ghost_head + ghost_cnt) % ghost_cap] = row_id;
+            pos = (ghost_head + ghost_cnt) % ghost_cap;
             ++ghost_cnt;
         }
-        ghost_set[row_id] = 1;
+        ghost_ring[pos] = row_id;
+        ghost_slot_of[row_id] = pos;
+    }
+
+    bool ghost_consume(uint64_t row_id) {
+        auto it = ghost_slot_of.find(row_id);
+        if (it == ghost_slot_of.end()) return false;
+        ghost_ring[it->second] = UINT64_MAX; /* Tombstone consumed slot! */
+        ghost_slot_of.erase(it);
+        return true;
     }
 
     void evict_main() {
@@ -1840,8 +2097,24 @@ struct DirectPleStreamer::PartitionCache {
         return data_arena.data() + static_cast<size_t>(e.slot) * row_bytes;
     }
 
+    /* P0-1: Upgrade existing SMALL/MAIN entries to pinned when pin=true! */
     void insert(uint64_t row_id, const uint8_t* raw, bool pin = false) {
-        if (map.count(row_id)) return;
+        auto it = map.find(row_id);
+        if (it != map.end()) {
+            Entry& e = entries[it->second];
+            if (pin && e.loc != 1) {
+                if (e.loc == 2) {
+                    q_remove(small_head, small_tail, it->second);
+                    --small_cnt;
+                } else if (e.loc == 3) {
+                    q_remove(main_head, main_tail, it->second);
+                    --main_cnt;
+                }
+                e.loc = 1;
+                ++pinned_cnt;
+            }
+            return;
+        }
         if (free_entries.empty()) evict_one();
         if (free_entries.empty()) return;
         int32_t idx = free_entries.back();
@@ -1852,9 +2125,10 @@ struct DirectPleStreamer::PartitionCache {
         std::memcpy(data_arena.data() + static_cast<size_t>(e.slot) * row_bytes, raw, row_bytes);
         map[row_id] = idx;
         if (pin) {
+            (void)ghost_consume(row_id);
             e.loc = 1;
             ++pinned_cnt;
-        } else if (ghost_set.erase(row_id) > 0) {
+        } else if (ghost_consume(row_id)) {
             q_push(main_head, main_tail, idx, 3);
             ++main_cnt;
         } else {
@@ -1908,6 +2182,16 @@ int DirectPleStreamer::open(const char* path, const DirectPleConfig& cfg, const 
 
     io_ = ts_io_open(path, io_opts);
     if (!io_) return TS_IO_ERR_IO;
+
+    /* P2-4: Verify table fits inside actual file size */
+    const uint64_t fsize = ts_io_file_size(io_);
+    if (cfg.n_rows > (std::numeric_limits<uint64_t>::max() / row_bytes_) ||
+        cfg.tensor_file_offset > fsize ||
+        cfg.n_rows * static_cast<uint64_t>(row_bytes_) > (fsize - cfg.tensor_file_offset)) {
+        close();
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+
     align_bytes_ = ts_io_align_bytes(io_);
 
     stage_slots_ = std::max<uint32_t>(16u, cfg.prefill_qd ? cfg.prefill_qd : 64u);
@@ -1956,25 +2240,32 @@ void DirectPleStreamer::close() {
     h128_signs_.clear();
 }
 
+/* P0-1: Fetch with insert_into_cache=false, then pin (and upgrade any pre-existing SMALL/MAIN entries)! */
 int DirectPleStreamer::pin_hot_rows(const uint64_t* row_ids, size_t count) {
     if (!io_ || !row_ids || count == 0) return TS_IO_OK;
     std::vector<uint8_t> tmp(count * row_bytes_);
-    int rc = fetch_rows_raw(row_ids, count, tmp.data(), true);
+    int rc = fetch_rows_raw(row_ids, count, tmp.data(), /*is_prefill=*/true, /*insert_into_cache=*/false);
     if (rc != TS_IO_OK) return rc;
     for (size_t i = 0; i < count; ++i) {
         auto* part = (cfg_.bigram_row_boundary == 0 || row_ids[i] < cfg_.bigram_row_boundary)
                          ? bigram_cache_.get()
                          : trigram_cache_.get();
-        part->insert(row_ids[i], tmp.data() + i * row_bytes_, true);
+        part->insert(row_ids[i], tmp.data() + i * row_bytes_, /*pin=*/true);
     }
     return TS_IO_OK;
+}
+
+size_t DirectPleStreamer::pinned_count() const noexcept {
+    return (bigram_cache_ ? bigram_cache_->pinned_cnt : 0u) +
+           (trigram_cache_ ? trigram_cache_->pinned_cnt : 0u);
 }
 
 int DirectPleStreamer::fetch_rows_raw(
     const uint64_t* row_ids,
     size_t count,
     uint8_t* out_raw_packed,
-    bool is_prefill)
+    bool is_prefill,
+    bool insert_into_cache)
 {
     if (!io_ || (!row_ids && count > 0) || (!out_raw_packed && count > 0)) {
         return TS_IO_ERR_INVALID_ARG;
@@ -2016,14 +2307,12 @@ int DirectPleStreamer::fetch_rows_raw(
 
     if (cold.empty()) return TS_IO_OK;
 
-    /* Prefill optimization: deduplicate & sort cold row offsets ascending for QD=64 sequential sweep */
     if (is_prefill && cold.size() > 1) {
         std::sort(cold.begin(), cold.end(), [](const ColdJob& a, const ColdJob& b) {
             return a.read_off < b.read_off || (a.read_off == b.read_off && a.row_id < b.row_id);
         });
     }
 
-    /* Group identical cold row_ids (eliminates duplicate NVMe reads inside prefill batch!) */
     std::vector<size_t> unique_indices;
     unique_indices.reserve(cold.size());
     std::unordered_map<uint64_t, size_t> first_pos;
@@ -2041,6 +2330,7 @@ int DirectPleStreamer::fetch_rows_raw(
     }
 
     std::vector<ts_io_req_t> reqs;
+    std::vector<ts_io_cqe_t> cqes(stage_slots_);
     reqs.reserve(stage_slots_);
 
     size_t pos = 0;
@@ -2061,22 +2351,35 @@ int DirectPleStreamer::fetch_rows_raw(
         }
         int rc = ts_io_submit_async(io_, reqs.data(), reqs.size());
         if (rc != TS_IO_OK) return rc;
-        rc = ts_io_wait_all(io_, nullptr, 0, nullptr);
+        size_t got = 0;
+        rc = ts_io_wait_all(io_, cqes.data(), batch, &got);
         if (rc != TS_IO_OK) return rc;
+        if (got != batch) return TS_IO_ERR_IO;
+
+        /* P0-2: Verify bytes_read covers [in_page .. in_page + row_bytes_) for every CQE! */
+        for (size_t c = 0; c < got; ++c) {
+            const size_t b = static_cast<size_t>(cqes[c].user_data);
+            if (b >= batch) return TS_IO_ERR_IO;
+            const ColdJob& j = cold[unique_indices[pos + b]];
+            if (cqes[c].bytes_read < j.in_page + row_bytes_) {
+                return TS_IO_ERR_SHORT_READ;
+            }
+        }
 
         for (size_t b = 0; b < batch; ++b) {
             const ColdJob& j = cold[unique_indices[pos + b]];
             const uint8_t* src = static_cast<const uint8_t*>(stage_buf_) + b * stage_slot_bytes_ + j.in_page;
             std::memcpy(out_raw_packed + j.out_idx * row_bytes_, src, row_bytes_);
-            auto* part = (cfg_.bigram_row_boundary == 0 || j.row_id < cfg_.bigram_row_boundary)
-                             ? bigram_cache_.get()
-                             : trigram_cache_.get();
-            part->insert(j.row_id, src, false);
+            if (insert_into_cache) {
+                auto* part = (cfg_.bigram_row_boundary == 0 || j.row_id < cfg_.bigram_row_boundary)
+                                 ? bigram_cache_.get()
+                                 : trigram_cache_.get();
+                part->insert(j.row_id, src, false);
+            }
         }
         pos += batch;
     }
 
-    /* Fan out deduplicated prefill hits */
     if (is_prefill && unique_indices.size() < cold.size()) {
         for (size_t i = 0; i < cold.size(); ++i) {
             const size_t first = first_pos[cold[i].row_id];
@@ -2141,7 +2444,6 @@ void DirectPleStreamer::dequant_row(PleRowFormat fmt, const uint8_t* raw, uint32
 }
 
 void DirectPleStreamer::unrotate_eigen(const float* in_eig, const float* q_ple, uint32_t hdim, float* out_fp32) noexcept {
-    /* out[j] = (in_eig @ q_ple.T)[j] = sum_k in_eig[k] * q_ple[j, k] */
     for (uint32_t j = 0; j < hdim; ++j) {
         const float* qrow = q_ple + static_cast<size_t>(j) * hdim;
         float acc = 0.0f;
@@ -2153,7 +2455,6 @@ void DirectPleStreamer::unrotate_eigen(const float* in_eig, const float* q_ple, 
 }
 
 void DirectPleStreamer::unrotate_h128_signed(const float* in_rot, const int8_t* signs, uint32_t hdim, float* out_fp32) noexcept {
-    /* Inverse of W @ (diag(s) * H_d / sqrt(d)) is (y @ H_d / sqrt(d)) * s */
     std::memcpy(out_fp32, in_rot, static_cast<size_t>(hdim) * sizeof(float));
     for (uint32_t h = 1; h < hdim; h <<= 1) {
         for (uint32_t i = 0; i < hdim; i += (h << 1)) {
@@ -2179,7 +2480,7 @@ int DirectPleStreamer::fetch_rows_fp32(
 {
     if (!io_ || (!out_fp32 && count > 0)) return TS_IO_ERR_INVALID_ARG;
     std::vector<uint8_t> raw(count * row_bytes_);
-    int rc = fetch_rows_raw(row_ids, count, raw.data(), is_prefill);
+    int rc = fetch_rows_raw(row_ids, count, raw.data(), is_prefill, true);
     if (rc != TS_IO_OK) return rc;
 
     std::vector<float> scratch(cfg_.hdim);
@@ -2191,6 +2492,10 @@ int DirectPleStreamer::fetch_rows_fp32(
         } else if ((cfg_.unrot_mode == TS_ROT_SIGNED_R128 || cfg_.unrot_mode == TS_ROT_EXPLICIT_SIGNS) && !h128_signs_.empty()) {
             dequant_row(cfg_.format, raw.data() + i * row_bytes_, cfg_.hdim, scratch.data());
             unrotate_h128_signed(scratch.data(), h128_signs_.data(), cfg_.hdim, dst);
+        } else if (cfg_.unrot_mode == TS_ROT_PLAIN_H128) {
+            /* P2-4: Handle TS_ROT_PLAIN_H128 (plain FWHT without sign flip) */
+            dequant_row(cfg_.format, raw.data() + i * row_bytes_, cfg_.hdim, scratch.data());
+            unrotate_h128_signed(scratch.data(), nullptr, cfg_.hdim, dst);
         } else {
             dequant_row(cfg_.format, raw.data() + i * row_bytes_, cfg_.hdim, dst);
         }

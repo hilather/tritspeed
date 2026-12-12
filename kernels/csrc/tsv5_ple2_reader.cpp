@@ -1,6 +1,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 
 #include "tritspeed_tsv5_ple2.h"
 
@@ -12,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -23,10 +27,33 @@
 
 namespace {
 
-constexpr uint16_t kPow3[5] = { 1u, 3u, 9u, 27u, 81u };
+constexpr uint16_t kPow3[5]       = { 1u, 3u, 9u, 27u, 81u };
+constexpr uint32_t kMaxTsv5Hdim   = 1024u;
+constexpr uint32_t kMaxTsv5Groups = 64u;
 
 inline uint64_t align_up_u64(uint64_t n, uint64_t a) noexcept {
     return (n + a - 1u) & ~(a - 1u);
+}
+
+/* P0-5: 64-bit portable file seek/tell (Windows LLP64 & POSIX 64-bit safe!) */
+inline int ts_fseek64(FILE* fp, int64_t offset, int whence) noexcept {
+#if defined(_WIN32)
+    return ::_fseeki64(fp, static_cast<__int64>(offset), whence);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), whence);
+#endif
+}
+
+inline int64_t ts_ftell64(FILE* fp) noexcept {
+#if defined(_WIN32)
+    return static_cast<int64_t>(::_ftelli64(fp));
+#else
+    return static_cast<int64_t>(::ftello(fp));
+#endif
+}
+
+inline bool range_within_u64(uint64_t off, uint64_t len, uint64_t limit) noexcept {
+    return off <= limit && len <= (limit - off);
 }
 
 /* ==========================================================================
@@ -82,7 +109,8 @@ struct JsonParser {
         return false;
     }
 
-    bool parse_val(JsonVal& out) {
+    bool parse_val(JsonVal& out, int depth = 0) {
+        if (depth > 32) return false;
         skip_ws();
         if (pos >= len) return false;
         char c = s[pos];
@@ -102,7 +130,7 @@ struct JsonParser {
                 if (pos >= len || s[pos] != ':') return false;
                 ++pos;
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.obj.emplace_back(std::move(k), std::move(v));
                 skip_ws();
                 if (pos < len && s[pos] == ',') { ++pos; continue; }
@@ -118,7 +146,7 @@ struct JsonParser {
             if (pos < len && s[pos] == ']') { ++pos; return true; }
             while (pos < len) {
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.arr.push_back(std::move(v));
                 skip_ws();
                 if (pos < len && s[pos] == ',') { ++pos; continue; }
@@ -127,18 +155,18 @@ struct JsonParser {
             }
             return false;
         }
-        if (std::strncmp(s + pos, "null", 4) == 0) {
+        if (len - pos >= 4 && std::strncmp(s + pos, "null", 4) == 0) {
             out.type = JsonVal::J_NULL;
             pos += 4;
             return true;
         }
-        if (std::strncmp(s + pos, "true", 4) == 0) {
+        if (len - pos >= 4 && std::strncmp(s + pos, "true", 4) == 0) {
             out.type = JsonVal::J_BOOL;
             out.bval = true;
             pos += 4;
             return true;
         }
-        if (std::strncmp(s + pos, "false", 5) == 0) {
+        if (len - pos >= 5 && std::strncmp(s + pos, "false", 5) == 0) {
             out.type = JsonVal::J_BOOL;
             out.bval = false;
             pos += 5;
@@ -146,7 +174,7 @@ struct JsonParser {
         }
         char* endp = nullptr;
         out.num = std::strtod(s + pos, &endp);
-        if (endp == s + pos) return false;
+        if (endp == s + pos || !std::isfinite(out.num)) return false;
         out.type = JsonVal::J_NUM;
         pos = static_cast<size_t>(endp - s);
         return true;
@@ -222,6 +250,7 @@ int Tsv5Ple2Reader::parse_plan_json(const std::string& json_str) {
     }
 
     if (const auto* cbo = root.get("checkpoint_base_offset")) {
+        if (cbo->type != JsonVal::J_NUM || cbo->num < 0.0) return TS_IO_ERR_BAD_FORMAT;
         checkpoint_base_offset_ = static_cast<uint64_t>(cbo->num);
     } else {
         checkpoint_base_offset_ = 0;
@@ -235,11 +264,13 @@ int Tsv5Ple2Reader::parse_plan_json(const std::string& json_str) {
     bands_.reserve(jb->arr.size());
     for (const auto& b : jb->arr) {
         if (b.type != JsonVal::J_ARR || b.arr.size() != 3) return TS_IO_ERR_BAD_FORMAT;
+        if (b.arr[0].num < 0.0 || b.arr[1].num < 0.0 || b.arr[2].num <= 0.0) return TS_IO_ERR_BAD_FORMAT;
         Tsv5BandDef bd{};
         bd.lo = static_cast<uint32_t>(b.arr[0].num);
         bd.hi = static_cast<uint32_t>(b.arr[1].num);
         bd.gs = static_cast<uint32_t>(b.arr[2].num);
-        if (bd.hi <= bd.lo || bd.hi > header_.hdim || bd.gs == 0 || ((bd.hi - bd.lo) % bd.gs) != 0) {
+        if (bd.hi <= bd.lo || bd.hi > header_.hdim || bd.gs == 0 ||
+            ((bd.hi - bd.lo) % bd.gs) != 0 || ((bd.hi - bd.lo) / bd.gs) > kMaxTsv5Groups) {
             return TS_IO_ERR_BAD_FORMAT;
         }
         bands_.push_back(bd);
@@ -260,25 +291,40 @@ int Tsv5Ple2Reader::parse_plan_json(const std::string& json_str) {
         const auto* jrb = jt->get("row_bytes");
         const auto* jtb = jt->get("bands");
         const auto* jlu = jt->get("scale_lut");
-        if (!jrb || !jtb || !jlu || jtb->type != JsonVal::J_ARR || jlu->type != JsonVal::J_ARR ||
-            jtb->arr.size() != header_.n_bands) {
+        if (!jrb || !jtb || !jlu || jrb->num < 0.0 ||
+            jtb->type != JsonVal::J_ARR || jlu->type != JsonVal::J_ARR ||
+            jtb->arr.size() != header_.n_bands || jlu->arr.empty()) {
             return TS_IO_ERR_BAD_FORMAT;
         }
         tm.row_bytes = static_cast<uint32_t>(jrb->num);
         tier_row_bytes_[t] = tm.row_bytes;
 
+        uint32_t computed_rb = 0;
         tm.bands.reserve(jtb->arr.size());
-        for (const auto& bm : jtb->arr) {
+        for (size_t bi = 0; bi < jtb->arr.size(); ++bi) {
+            const auto& bm = jtb->arr[bi];
             Tsv5TierBandMeta tbm{};
             const auto* jp = bm.get("planes");
             const auto* jg = bm.get("gs");
             const auto* jy = bm.get("bytes");
-            if (!jp || !jg || !jy) return TS_IO_ERR_BAD_FORMAT;
+            if (!jp || !jg || !jy || jp->num < 0.0 || jg->num < 0.0 || jy->num < 0.0) {
+                return TS_IO_ERR_BAD_FORMAT;
+            }
             tbm.planes = static_cast<uint32_t>(jp->num);
             tbm.gs     = static_cast<uint32_t>(jg->num);
             tbm.bytes  = static_cast<uint32_t>(jy->num);
+            if (tbm.planes > 10u) return TS_IO_ERR_BAD_FORMAT;
+            if (tbm.planes > 0u) {
+                const uint32_t w   = bands_[bi].width();
+                const uint32_t n_g = w / bands_[bi].gs;
+                const uint32_t exp_b = n_g + tbm.planes * packed_plane_bytes(w);
+                if (tbm.bytes != exp_b) return TS_IO_ERR_BAD_FORMAT;
+                computed_rb += exp_b;
+            }
             tm.bands.push_back(tbm);
         }
+        if (computed_rb != tm.row_bytes) return TS_IO_ERR_BAD_FORMAT;
+
         tm.scale_lut.resize(jlu->arr.size());
         for (size_t i = 0; i < jlu->arr.size(); ++i) {
             tm.scale_lut[i] = static_cast<float>(jlu->arr[i].num);
@@ -292,8 +338,9 @@ int Tsv5Ple2Reader::parse_plan_json(const std::string& json_str) {
     if (jl2 && jl2->type == JsonVal::J_OBJ) {
         const auto* jrb = jl2->get("row_bytes");
         const auto* jlb = jl2->get("bands");
-        if (!jrb || !jlb || jlb->type != JsonVal::J_ARR) return TS_IO_ERR_BAD_FORMAT;
+        if (!jrb || !jlb || jrb->num < 0.0 || jlb->type != JsonVal::J_ARR) return TS_IO_ERR_BAD_FORMAT;
         l2_row_bytes_ = static_cast<uint32_t>(jrb->num);
+        uint32_t computed_l2_rb = 0;
         for (const auto& bm : jlb->arr) {
             Tsv5L2BandMeta lb{};
             const auto* jlo = bm.get("lo");
@@ -302,15 +349,35 @@ int Tsv5Ple2Reader::parse_plan_json(const std::string& json_str) {
             const auto* jg  = bm.get("gs");
             const auto* jp  = bm.get("planes");
             const auto* jy  = bm.get("bytes");
-            if (!jlo || !jhi || !jw || !jg || !jp || !jy) return TS_IO_ERR_BAD_FORMAT;
+            if (!jlo || !jhi || !jw || !jg || !jp || !jy ||
+                jlo->num < 0.0 || jhi->num <= 0.0 || jw->num <= 0.0 ||
+                jg->num <= 0.0 || jp->num < 0.0 || jy->num < 0.0) {
+                return TS_IO_ERR_BAD_FORMAT;
+            }
             lb.lo     = static_cast<uint32_t>(jlo->num);
             lb.hi     = static_cast<uint32_t>(jhi->num);
             lb.width  = static_cast<uint32_t>(jw->num);
             lb.gs     = static_cast<uint32_t>(jg->num);
             lb.planes = static_cast<uint32_t>(jp->num);
             lb.bytes  = static_cast<uint32_t>(jy->num);
+            /* P0-6: Strict L2 band bounds validation (prevents div-by-0, stack/OOB writes!) */
+            if (lb.gs == 0 || lb.width == 0 || lb.hi <= lb.lo ||
+                (lb.hi - lb.lo) != lb.width || lb.lo + lb.width > header_.hdim ||
+                (lb.width % lb.gs) != 0 || (lb.width / lb.gs) > kMaxTsv5Groups ||
+                lb.planes > 10u) {
+                return TS_IO_ERR_BAD_FORMAT;
+            }
+            const uint32_t n_g = lb.width / lb.gs;
+            const uint32_t exp_b = 2u * n_g + lb.planes * packed_plane_bytes(lb.width);
+            if (lb.bytes != exp_b) return TS_IO_ERR_BAD_FORMAT;
+            computed_l2_rb += exp_b;
             l2_bands_.push_back(lb);
         }
+        if (computed_l2_rb != l2_row_bytes_) return TS_IO_ERR_BAD_FORMAT;
+    }
+    /* P0-6: If sparse L2 rows exist, L2 metadata MUST be present and non-zero */
+    if (header_.l2_n_rows > 0 && l2_row_bytes_ == 0) {
+        return TS_IO_ERR_BAD_FORMAT;
     }
     return TS_IO_OK;
 }
@@ -327,28 +394,35 @@ int Tsv5Ple2Reader::open(
     FILE* fp = std::fopen(path, "rb");
     if (!fp) return TS_IO_ERR_IO;
 
-    if (std::fseek(fp, 0, SEEK_END) != 0) {
+    /* P0-5: 64-bit file size check */
+    if (ts_fseek64(fp, 0, SEEK_END) != 0) {
         std::fclose(fp);
         return TS_IO_ERR_IO;
     }
-    const long fsz = std::ftell(fp);
-    if (fsz < static_cast<long>(TSV5_HEADER_BYTES)) {
+    const int64_t fsz = ts_ftell64(fp);
+    if (fsz < static_cast<int64_t>(TSV5_HEADER_BYTES)) {
         std::fclose(fp);
         return TS_IO_ERR_BAD_FORMAT;
     }
     file_size_ = static_cast<uint64_t>(fsz);
-    std::fseek(fp, 0, SEEK_SET);
+    if (ts_fseek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return TS_IO_ERR_IO;
+    }
 
     if (std::fread(&header_, 1, sizeof(header_), fp) != sizeof(header_)) {
         std::fclose(fp);
         return TS_IO_ERR_IO;
     }
 
+    /* P0-6: Strict header dimension & count validation (hdim <= 1024, n_tiers <= 16) */
     if (std::memcmp(header_.magic, TSV5_PLE2_MAGIC, 8) != 0 ||
         header_.version != TSV5_PLE2_VERSION ||
         (header_.flags & TSV5_PLE2_FLAG_RECIPROCAL_TRITS) == 0u ||
-        header_.hdim == 0 || header_.n_tiers == 0 || header_.n_tiers > 16u ||
-        header_.n_bands == 0 || header_.checkpoint_stride == 0) {
+        header_.hdim == 0 || header_.hdim > kMaxTsv5Hdim ||
+        header_.n_tiers == 0 || header_.n_tiers > 16u ||
+        header_.n_bands == 0 || header_.n_bands > 64u ||
+        header_.checkpoint_stride == 0) {
         std::fclose(fp);
         return TS_IO_ERR_BAD_FORMAT;
     }
@@ -380,14 +454,20 @@ int Tsv5Ple2Reader::open(
         }
     }
 
-    auto read_section = [&](uint64_t off, void* dst, size_t nbytes) -> bool {
-        if (off + nbytes > file_size_) return false;
+    auto read_section = [&](uint64_t off, void* dst, uint64_t nbytes) -> bool {
+        if (!range_within_u64(off, nbytes, file_size_)) return false;
         if (nbytes == 0) return true;
-        return std::fseek(fp, static_cast<long>(off), SEEK_SET) == 0 &&
-               std::fread(dst, 1, nbytes, fp) == nbytes;
+        if (off > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        return ts_fseek64(fp, static_cast<int64_t>(off), SEEK_SET) == 0 &&
+               std::fread(dst, 1, static_cast<size_t>(nbytes), fp) == static_cast<size_t>(nbytes);
     };
 
     /* 1. JSON rate plan */
+    if (header_.len_plan == 0 || header_.len_plan > (16u << 20) ||
+        !range_within_u64(header_.off_plan, header_.len_plan, file_size_)) {
+        std::fclose(fp);
+        return TS_IO_ERR_BAD_FORMAT;
+    }
     std::string plan_json(header_.len_plan, '\0');
     if (!read_section(header_.off_plan, &plan_json[0], header_.len_plan)) {
         std::fclose(fp);
@@ -403,52 +483,104 @@ int Tsv5Ple2Reader::open(
     if ((header_.flags & TSV5_PLE2_FLAG_HAS_EIGEN128) != 0u && header_.off_q > 0) {
         const size_t q_elems = static_cast<size_t>(header_.hdim) * header_.hdim;
         q_ple_.resize(q_elems);
-        if (!read_section(header_.off_q, q_ple_.data(), q_elems * sizeof(float))) {
+        if (!read_section(header_.off_q, q_ple_.data(), static_cast<uint64_t>(q_elems) * sizeof(float))) {
             std::fclose(fp);
             close();
             return TS_IO_ERR_BAD_FORMAT;
         }
     }
 
-    /* 3. 4-bit packed tier_map */
-    const size_t tm_bytes = static_cast<size_t>((header_.n_rows + 1u) / 2u);
-    tier_map_.resize(tm_bytes);
+    /* 3. 4-bit packed tier_map + P0-6 validate EVERY tier_of(r) < header_.n_tiers! */
+    const uint64_t tm_bytes = (header_.n_rows + 1u) / 2u;
+    if (!range_within_u64(header_.off_tm, tm_bytes, file_size_)) {
+        std::fclose(fp);
+        close();
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+    tier_map_.resize(static_cast<size_t>(tm_bytes));
     if (!read_section(header_.off_tm, tier_map_.data(), tm_bytes)) {
         std::fclose(fp);
         close();
         return TS_IO_ERR_BAD_FORMAT;
     }
-
-    /* 4. uint64_t 64-row checkpoint table (> 4 GiB safe!) */
-    const uint64_t n_ckpt_blocks = (header_.n_rows + header_.checkpoint_stride - 1u) / header_.checkpoint_stride;
-    checkpoints_.resize(static_cast<size_t>(n_ckpt_blocks + 1u));
-    if (!read_section(header_.off_ckpt, checkpoints_.data(), checkpoints_.size() * sizeof(uint64_t))) {
-        std::fclose(fp);
-        close();
-        return TS_IO_ERR_BAD_FORMAT;
-    }
-
-    /* 5. Sorted uint32_t sparse L2 row IDs */
-    if (header_.l2_n_rows > 0) {
-        l2_row_ids_.resize(header_.l2_n_rows);
-        if (!read_section(header_.off_l2_ids, l2_row_ids_.data(), l2_row_ids_.size() * sizeof(uint32_t))) {
+    for (uint64_t r = 0; r < header_.n_rows; ++r) {
+        if (tier_of(r) >= header_.n_tiers) {
             std::fclose(fp);
             close();
             return TS_IO_ERR_BAD_FORMAT;
         }
     }
 
-    std::fclose(fp);
-
-    /* Validate payload bounds */
-    if (header_.off_pay + header_.len_pay > file_size_) {
+    /* 4. uint64_t 64-row checkpoint table + P0-6 validate monotonicity & bounds! */
+    const uint64_t n_ckpt_blocks = (header_.n_rows + header_.checkpoint_stride - 1u) / header_.checkpoint_stride;
+    const uint64_t n_ckpt = n_ckpt_blocks + 1u;
+    const uint64_t ckpt_bytes = n_ckpt * sizeof(uint64_t);
+    if (!range_within_u64(header_.off_ckpt, ckpt_bytes, file_size_)) {
+        std::fclose(fp);
         close();
         return TS_IO_ERR_BAD_FORMAT;
     }
-    if (header_.l2_n_rows > 0 &&
-        header_.off_l2_pay + static_cast<uint64_t>(header_.l2_n_rows) * l2_row_bytes_ > file_size_) {
+    checkpoints_.resize(static_cast<size_t>(n_ckpt));
+    if (!read_section(header_.off_ckpt, checkpoints_.data(), ckpt_bytes)) {
+        std::fclose(fp);
         close();
         return TS_IO_ERR_BAD_FORMAT;
+    }
+    for (size_t i = 0; i < checkpoints_.size(); ++i) {
+        if (checkpoints_[i] < checkpoint_base_offset_ ||
+            (checkpoints_[i] - checkpoint_base_offset_) > header_.len_pay) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
+        if (i > 0 && checkpoints_[i] < checkpoints_[i - 1]) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
+    }
+
+    /* 5. Sorted uint32_t sparse L2 row IDs + P0-6 validate strictly sorted & < n_rows! */
+    if (header_.l2_n_rows > 0) {
+        const uint64_t l2_ids_bytes = static_cast<uint64_t>(header_.l2_n_rows) * sizeof(uint32_t);
+        if (!range_within_u64(header_.off_l2_ids, l2_ids_bytes, file_size_)) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
+        l2_row_ids_.resize(header_.l2_n_rows);
+        if (!read_section(header_.off_l2_ids, l2_row_ids_.data(), l2_ids_bytes)) {
+            std::fclose(fp);
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
+        for (size_t i = 0; i < l2_row_ids_.size(); ++i) {
+            if (static_cast<uint64_t>(l2_row_ids_[i]) >= header_.n_rows) {
+                std::fclose(fp);
+                close();
+                return TS_IO_ERR_BAD_FORMAT;
+            }
+            if (i > 0 && l2_row_ids_[i] <= l2_row_ids_[i - 1]) {
+                std::fclose(fp);
+                close();
+                return TS_IO_ERR_BAD_FORMAT;
+            }
+        }
+    }
+
+    std::fclose(fp);
+
+    /* Validate Layer-1 & Layer-2 payload bounds */
+    if (!range_within_u64(header_.off_pay, header_.len_pay, file_size_)) {
+        close();
+        return TS_IO_ERR_BAD_FORMAT;
+    }
+    if (header_.l2_n_rows > 0) {
+        const uint64_t l2_pay_bytes = static_cast<uint64_t>(header_.l2_n_rows) * l2_row_bytes_;
+        if (!range_within_u64(header_.off_l2_pay, l2_pay_bytes, file_size_)) {
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
+        }
     }
 
     mode_ = mode;
@@ -561,9 +693,8 @@ void Tsv5Ple2Reader::decode_l1_from_bytes(uint8_t tier, const uint8_t* row_bytes
     const Tsv5TierMeta& tm = tiers_[tier];
     const uint8_t* cur = row_bytes;
 
-    /* Stack buffers sufficient for hdim <= 1024 */
-    int8_t  trits_buf[1024];
-    int32_t acc_buf[1024];
+    int8_t  trits_buf[kMaxTsv5Hdim];
+    int32_t acc_buf[kMaxTsv5Hdim];
 
     for (uint32_t bi = 0; bi < header_.n_bands; ++bi) {
         const Tsv5TierBandMeta& bm = tm.bands[bi];
@@ -588,7 +719,9 @@ void Tsv5Ple2Reader::decode_l1_from_bytes(uint8_t tier, const uint8_t* row_bytes
         }
 
         for (uint32_t g = 0; g < n_g; ++g) {
-            const float sc = tm.scale_lut[s_idx[g]];
+            /* P0-6: Bounds-checked scale_lut lookup */
+            const uint8_t si = s_idx[g];
+            const float sc = (si < tm.scale_lut.size()) ? tm.scale_lut[si] : 0.0f;
             const uint32_t base = g * bd.gs;
             for (uint32_t i = 0; i < bd.gs; ++i) {
                 out_eig[bd.lo + base + i] = static_cast<float>(acc_buf[base + i]) * sc;
@@ -599,15 +732,15 @@ void Tsv5Ple2Reader::decode_l1_from_bytes(uint8_t tier, const uint8_t* row_bytes
 
 void Tsv5Ple2Reader::add_l2_from_bytes(const uint8_t* l2_bytes, float* inout_eig) const noexcept {
     const uint8_t* cur = l2_bytes;
-    int8_t  trits_buf[1024];
-    int32_t acc_buf[1024];
+    int8_t  trits_buf[kMaxTsv5Hdim];
+    int32_t acc_buf[kMaxTsv5Hdim];
 
     for (const auto& bm : l2_bands_) {
         const uint32_t w   = bm.width;
         const uint32_t n_g = w / bm.gs;
         const uint32_t pb  = packed_plane_bytes(w);
 
-        float scales[64];
+        float scales[kMaxTsv5Groups];
         for (uint32_t g = 0; g < n_g; ++g) {
             uint16_t h = 0;
             std::memcpy(&h, cur, 2);
@@ -653,6 +786,9 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
             uint32_t rbytes = 0;
             uint8_t  tier = 0;
             locate_row_l1(rid, &foff, &rbytes, &tier);
+            if (!range_within_u64(foff, rbytes, header_.off_pay + header_.len_pay)) {
+                return TS_IO_ERR_BAD_FORMAT;
+            }
 
             float* eig_dst = do_unrot ? eig_tmp.data() : (out_fp32 + i * header_.hdim);
             decode_l1_from_bytes(tier, mmap_base_ + foff, eig_dst);
@@ -669,24 +805,28 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
         return TS_IO_OK;
     }
 
-    /* Direct-NVMe async batched reads (straddle-safe via ts_direct_io!) */
     struct DirectJob {
         size_t   out_idx;
         uint8_t  tier;
         uint32_t l1_in_page;
-        int64_t  l2_slot;    /* >= 0 if an L2 read was queued in this batch */
+        uint32_t l1_row_bytes;
+        int64_t  l2_slot;
         uint32_t l2_in_page;
     };
 
     std::vector<ts_io_req_t> reqs;
+    std::vector<ts_io_cqe_t> cqes(stage_slots_);
     std::vector<DirectJob> jobs;
+    std::vector<uint32_t> min_bytes_req;
     reqs.reserve(stage_slots_);
     jobs.reserve(stage_slots_);
+    min_bytes_req.reserve(stage_slots_);
 
     size_t idx = 0;
     while (idx < count) {
         reqs.clear();
         jobs.clear();
+        min_bytes_req.clear();
 
         while (idx < count) {
             const uint64_t rid = row_ids[idx];
@@ -702,6 +842,9 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
             uint32_t rbytes = 0;
             uint8_t  tier = 0;
             locate_row_l1(rid, &foff, &rbytes, &tier);
+            if (!range_within_u64(foff, rbytes, header_.off_pay + header_.len_pay)) {
+                return TS_IO_ERR_BAD_FORMAT;
+            }
 
             const uint64_t a = static_cast<uint64_t>(io_align_);
             const uint64_t r1_off = foff & ~(a - 1u);
@@ -716,13 +859,15 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
                 0,
                 static_cast<uint64_t>(l1_slot)
             });
+            min_bytes_req.push_back(r1_inp + rbytes);
 
             DirectJob dj{};
-            dj.out_idx    = idx;
-            dj.tier       = tier;
-            dj.l1_in_page = r1_inp;
-            dj.l2_slot    = -1;
-            dj.l2_in_page = 0;
+            dj.out_idx      = idx;
+            dj.tier         = tier;
+            dj.l1_in_page   = r1_inp;
+            dj.l1_row_bytes = rbytes;
+            dj.l2_slot      = -1;
+            dj.l2_in_page   = 0;
 
             if (l2_pos >= 0) {
                 const uint64_t l2_foff = header_.off_l2_pay + static_cast<uint64_t>(l2_pos) * l2_row_bytes_;
@@ -737,6 +882,7 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
                     0,
                     static_cast<uint64_t>(l2_slot)
                 });
+                min_bytes_req.push_back(r2_inp + l2_row_bytes_);
                 dj.l2_slot    = static_cast<int64_t>(l2_slot);
                 dj.l2_in_page = r2_inp;
             }
@@ -747,8 +893,18 @@ int Tsv5Ple2Reader::decode_batch(const uint64_t* row_ids, size_t count, float* o
 
         int rc = ts_io_submit_async(io_, reqs.data(), reqs.size());
         if (rc != TS_IO_OK) return rc;
-        rc = ts_io_wait_all(io_, nullptr, 0, nullptr);
+        size_t got = 0;
+        rc = ts_io_wait_all(io_, cqes.data(), reqs.size(), &got);
         if (rc != TS_IO_OK) return rc;
+        if (got != reqs.size()) return TS_IO_ERR_IO;
+
+        /* P0-2: Verify every CQE returned at least the required payload bytes */
+        for (size_t c = 0; c < got; ++c) {
+            const size_t s = static_cast<size_t>(cqes[c].user_data);
+            if (s >= min_bytes_req.size() || cqes[c].bytes_read < min_bytes_req[s]) {
+                return TS_IO_ERR_SHORT_READ;
+            }
+        }
 
         size_t l1_cursor = 0;
         for (const auto& dj : jobs) {

@@ -12,6 +12,8 @@
 #include <windows.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -30,12 +32,13 @@
 
 namespace {
 
-constexpr uint32_t kWinDirectAlign = 4096u;
-constexpr ULONG_PTR kIocpKey       = 0x5453494Fu; /* "TSIO" */
+constexpr uint32_t  kWinDirectAlign = 4096u;
+constexpr ULONG_PTR kIocpKey        = 0x5453494Fu; /* "TSIO" */
 
 struct WinOverlappedReq {
     OVERLAPPED ov{};
     uint64_t   user_data{0};
+    uint64_t   file_offset{0};
     uint32_t   req_length{0};
 };
 
@@ -52,13 +55,13 @@ std::wstring utf8_to_wide(const char* s) {
 } // namespace
 
 struct ts_io_ctx {
-    HANDLE          file_handle{INVALID_HANDLE_VALUE};
-    HANDLE          iocp{nullptr};
-    ts_io_backend_t backend{TS_IO_BACKEND_WIN_IOCP};
-    int             is_direct{0};
-    uint64_t        file_size{0};
-    uint32_t        align_bytes{kWinDirectAlign};
-    size_t          inflight{0};
+    HANDLE              file_handle{INVALID_HANDLE_VALUE};
+    HANDLE              iocp{nullptr};
+    ts_io_backend_t     backend{TS_IO_BACKEND_WIN_IOCP};
+    int                 is_direct{0};
+    uint64_t            file_size{0};
+    uint32_t            align_bytes{kWinDirectAlign};
+    std::atomic<size_t> inflight{0};
     std::vector<ts_io_slab_t> slabs;
     std::deque<ts_io_cqe_t>   immediate_cqes;
 };
@@ -114,14 +117,15 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
 
     ts_io_open_opts_t cfg{};
     if (opts) cfg = *opts;
-    if (cfg.flags == 0u) cfg.flags = TS_IO_OPEN_DIRECT;
 
-    const bool want_direct =
-        ((cfg.flags & TS_IO_OPEN_DIRECT) != 0u) && ((cfg.flags & TS_IO_OPEN_BUFFERED) == 0u);
+    /* P1-4: Default direct unless TS_IO_OPEN_BUFFERED is explicitly set */
+    const bool want_direct = ((cfg.flags & TS_IO_OPEN_BUFFERED) == 0u);
 
     std::wstring wpath = utf8_to_wide(path);
     if (wpath.empty()) return nullptr;
 
+    /* P0-4: Use FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */
+    const DWORD share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
     if (want_direct) {
         flags |= FILE_FLAG_NO_BUFFERING;
@@ -129,11 +133,11 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
 
     int direct = want_direct ? 1 : 0;
     HANDLE h = ::CreateFileW(
-        wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+        wpath.c_str(), GENERIC_READ, share_mode, nullptr, OPEN_EXISTING, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE && want_direct) {
         flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
         h = ::CreateFileW(
-            wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+            wpath.c_str(), GENERIC_READ, share_mode, nullptr, OPEN_EXISTING, flags, nullptr);
         direct = 0;
     }
     if (h == INVALID_HANDLE_VALUE) {
@@ -172,7 +176,11 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
 
 int ts_io_register_slabs(ts_io_ctx_t* ctx, const ts_io_slab_t* slabs, size_t n_slabs) {
     if (!ctx || (n_slabs > 0 && !slabs)) return TS_IO_ERR_INVALID_ARG;
-    if (ctx->inflight > 0) return TS_IO_ERR_QUEUE_FULL;
+    if (ctx->inflight.load(std::memory_order_acquire) > 0) return TS_IO_ERR_QUEUE_FULL;
+    /* P1-2: Validate ALL slabs BEFORE mutating ctx->slabs */
+    for (size_t i = 0; i < n_slabs; ++i) {
+        if (!slabs[i].base || slabs[i].length == 0) return TS_IO_ERR_INVALID_ARG;
+    }
     ctx->slabs.assign(slabs, slabs + n_slabs);
     return TS_IO_OK;
 }
@@ -200,10 +208,11 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
         ov->ov.Offset     = static_cast<DWORD>(reqs[i].file_offset & 0xFFFFFFFFULL);
         ov->ov.OffsetHigh = static_cast<DWORD>(reqs[i].file_offset >> 32);
         ov->user_data     = reqs[i].user_data;
+        ov->file_offset   = reqs[i].file_offset;
         ov->req_length    = reqs[i].length;
 
-        DWORD nread = 0;
-        BOOL ok = ::ReadFile(ctx->file_handle, reqs[i].dst, reqs[i].length, &nread, &ov->ov);
+        /* P0-4: MUST pass nullptr (NOT &nread) for lpNumberOfBytesRead on FILE_FLAG_OVERLAPPED handles! */
+        BOOL ok = ::ReadFile(ctx->file_handle, reqs[i].dst, reqs[i].length, nullptr, &ov->ov);
         if (!ok) {
             DWORD err = ::GetLastError();
             if (err != ERROR_IO_PENDING) {
@@ -213,16 +222,35 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
                 cqe.status     = (err == ERROR_HANDLE_EOF) ? TS_IO_OK : TS_IO_ERR_IO;
                 cqe.bytes_read = 0;
                 ctx->immediate_cqes.push_back(cqe);
-                ++ctx->inflight;
+                ctx->inflight.fetch_add(1, std::memory_order_release);
                 continue;
             }
         }
-        /* Both sync-completed and pending ReadFile post a packet to IOCP unless
-         * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is explicitly set. */
-        ++ctx->inflight;
+        ctx->inflight.fetch_add(1, std::memory_order_release);
     }
     return TS_IO_OK;
 }
+
+namespace {
+void decode_win_iocp_cqe(const ts_io_ctx_t* ctx, BOOL ok, DWORD err, DWORD bytes,
+                         WinOverlappedReq* wov, ts_io_cqe_t* out) noexcept {
+    out->user_data  = wov->user_data;
+    out->bytes_read = static_cast<uint32_t>(bytes);
+    if (ok) {
+        const uint64_t expected_eof =
+            (wov->file_offset < ctx->file_size)
+                ? std::min<uint64_t>(wov->req_length, ctx->file_size - wov->file_offset)
+                : 0u;
+        out->status = (static_cast<uint64_t>(bytes) < expected_eof) ? TS_IO_ERR_SHORT_READ : TS_IO_OK;
+    } else if (err == ERROR_HANDLE_EOF) {
+        /* P0-4: Treat ERROR_HANDLE_EOF with raw_ov != nullptr as TS_IO_OK with bytes_read = 0! */
+        out->status     = TS_IO_OK;
+        out->bytes_read = 0u;
+    } else {
+        out->status = TS_IO_ERR_IO;
+    }
+}
+} // namespace
 
 int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     if (!ctx || (!out_cqes && max_cqes > 0)) return TS_IO_ERR_INVALID_ARG;
@@ -230,9 +258,9 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     while (got < max_cqes && !ctx->immediate_cqes.empty()) {
         out_cqes[got++] = ctx->immediate_cqes.front();
         ctx->immediate_cqes.pop_front();
-        if (ctx->inflight > 0) --ctx->inflight;
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
     }
-    while (got < max_cqes && ctx->inflight > 0) {
+    while (got < max_cqes && ctx->inflight.load(std::memory_order_acquire) > 0) {
         DWORD bytes = 0;
         ULONG_PTR key = 0;
         LPOVERLAPPED raw_ov = nullptr;
@@ -240,12 +268,11 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
         if (!raw_ov) {
             break;
         }
+        const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
         auto* wov = reinterpret_cast<WinOverlappedReq*>(raw_ov);
-        out_cqes[got].user_data  = wov->user_data;
-        out_cqes[got].bytes_read = static_cast<uint32_t>(bytes);
-        out_cqes[got].status     = ok ? TS_IO_OK : TS_IO_ERR_IO;
+        decode_win_iocp_cqe(ctx, ok, err, bytes, wov, &out_cqes[got]);
         delete wov;
-        --ctx->inflight;
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
         ++got;
     }
     return static_cast<int>(got);
@@ -253,11 +280,11 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
 
 int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     if (!ctx || !out_cqe) return TS_IO_ERR_INVALID_ARG;
-    if (ctx->inflight == 0) return TS_IO_ERR_NOT_FOUND;
+    if (ctx->inflight.load(std::memory_order_acquire) == 0) return TS_IO_ERR_NOT_FOUND;
     if (!ctx->immediate_cqes.empty()) {
         *out_cqe = ctx->immediate_cqes.front();
         ctx->immediate_cqes.pop_front();
-        --ctx->inflight;
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
         return TS_IO_OK;
     }
     DWORD bytes = 0;
@@ -267,12 +294,11 @@ int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     if (!raw_ov) {
         return TS_IO_ERR_IO;
     }
+    const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
     auto* wov = reinterpret_cast<WinOverlappedReq*>(raw_ov);
-    out_cqe->user_data  = wov->user_data;
-    out_cqe->bytes_read = static_cast<uint32_t>(bytes);
-    out_cqe->status     = ok ? TS_IO_OK : TS_IO_ERR_IO;
+    decode_win_iocp_cqe(ctx, ok, err, bytes, wov, out_cqe);
     delete wov;
-    --ctx->inflight;
+    ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
     return TS_IO_OK;
 }
 
@@ -280,7 +306,7 @@ int ts_io_wait_all(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes, siz
     if (!ctx) return TS_IO_ERR_INVALID_ARG;
     size_t completed = 0;
     int first_err = TS_IO_OK;
-    while (ctx->inflight > 0) {
+    while (ctx->inflight.load(std::memory_order_acquire) > 0) {
         ts_io_cqe_t cqe{};
         int rc = ts_io_wait_one(ctx, &cqe);
         if (rc != TS_IO_OK) {
@@ -297,8 +323,16 @@ int ts_io_wait_all(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes, siz
 
 void ts_io_close(ts_io_ctx_t* ctx) {
     if (!ctx) return;
-    if (ctx->inflight > 0) {
-        ts_io_wait_all(ctx, nullptr, 0, nullptr);
+    if (ctx->inflight.load(std::memory_order_acquire) > 0) {
+        int rc = ts_io_wait_all(ctx, nullptr, 0, nullptr);
+        if (rc != TS_IO_OK && ctx->file_handle != INVALID_HANDLE_VALUE) {
+            /* P0-4: Cancel any lingering overlapped I/O so kernel never writes freed memory */
+            ::CancelIoEx(ctx->file_handle, nullptr);
+            while (ctx->inflight.load(std::memory_order_acquire) > 0) {
+                ts_io_cqe_t tmp{};
+                if (ts_io_wait_one(ctx, &tmp) != TS_IO_OK) break;
+            }
+        }
     }
     if (ctx->iocp) {
         ::CloseHandle(ctx->iocp);
@@ -317,7 +351,9 @@ ts_io_backend_t ts_io_backend_active(const ts_io_ctx_t* ctx) {
 int ts_io_is_direct(const ts_io_ctx_t* ctx) { return ctx ? ctx->is_direct : 0; }
 uint64_t ts_io_file_size(const ts_io_ctx_t* ctx) { return ctx ? ctx->file_size : 0u; }
 uint32_t ts_io_align_bytes(const ts_io_ctx_t* ctx) { return ctx ? ctx->align_bytes : kWinDirectAlign; }
-size_t ts_io_inflight_count(const ts_io_ctx_t* ctx) { return ctx ? ctx->inflight : 0u; }
+size_t ts_io_inflight_count(const ts_io_ctx_t* ctx) {
+    return ctx ? ctx->inflight.load(std::memory_order_acquire) : 0u;
+}
 
 } // extern "C"
 
