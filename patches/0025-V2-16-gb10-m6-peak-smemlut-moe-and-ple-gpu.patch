@@ -1,23 +1,20 @@
-From f1dcaefa625746082fcf95f878a61dddaa1f487a Mon Sep 17 00:00:00 2001
+From f79ecb3bcac4cebbf325927bc3ae9b35d17c9564 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 03:02:43 -0500
-Subject: [PATCH] V2-16: GB10 CUDA + Apple M6 Metal SMEM-LUT NR=4 MoE, paired
- grouped MoE, GPU PLE & fast SVD draft head
+Subject: [PATCH] V2-16: GB10 CUDA + Apple M6 Metal peak SMEM/TG-LUT MoE, GPU
+ PLE & fast SVD draft head
 
 ---
  common/arg.cpp                              |    7 +
  common/common.cpp                           |    1 +
  common/common.h                             |    1 +
  ggml/include/ggml.h                         |    6 +
- ggml/src/ggml-backend.cpp                   |    1 +
  ggml/src/ggml-cpu/ops.cpp                   |   22 +
- ggml/src/ggml-cuda/ts-cuda.cu               | 2014 ++++++++++++++++---
- ggml/src/ggml-metal/ggml-metal-device.cpp   |   12 +-
- ggml/src/ggml-metal/ggml-metal-impl.h       |   44 +-
- ggml/src/ggml-metal/ggml-metal-ops.cpp      |  226 ++-
- ggml/src/ggml-metal/ggml-metal-ops.h        |    1 +
- ggml/src/ggml-metal/ggml-metal.cpp          |    4 +
- ggml/src/ggml-metal/kernels/tritspeed.metal | 1754 +++++++++++++---
+ ggml/src/ggml-cuda/ts-cuda.cu               | 1023 ++++++++++++++-----
+ ggml/src/ggml-metal/ggml-metal-device.cpp   |    3 +-
+ ggml/src/ggml-metal/ggml-metal-impl.h       |    2 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      |   49 +-
+ ggml/src/ggml-metal/kernels/tritspeed.metal |  897 ++++++++++------
  ggml/src/ggml.c                             |    8 +
  include/llama.h                             |    1 +
  src/llama-model.cpp                         |   50 +-
@@ -26,8 +23,8 @@ Subject: [PATCH] V2-16: GB10 CUDA + Apple M6 Metal SMEM-LUT NR=4 MoE, paired
  src/llama-ts-svd-lmhead.h                   |    1 +
  src/models/qwen4exp.cpp                     |    5 +
  tests/test-arg-parser.cpp                   |   19 +
- tests/test-tritspeed-v2-gpu.cpp             |  162 +-
- 22 files changed, 3772 insertions(+), 617 deletions(-)
+ tests/test-tritspeed-v2-gpu.cpp             |  162 ++-
+ 19 files changed, 1703 insertions(+), 604 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 645c87278..9080dcbdb 100644
@@ -88,18 +85,6 @@ index 5aa86153e..dea423521 100644
      // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
      //
      // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
-diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index d49ce802a..89c765d58 100644
---- a/ggml/src/ggml-backend.cpp
-+++ b/ggml/src/ggml-backend.cpp
-@@ -2680,6 +2680,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
-         case GGML_OP_TOP_K:
-         case GGML_OP_ARGMAX:
-         case GGML_OP_CONV_2D:
-+        case GGML_OP_TS_MOE_3GEAR:
-         case GGML_OP_TS_SVD_LMHEAD:
-             return true;
-         default:
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index 69b8e83d5..73499cdd5 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
@@ -141,7 +126,7 @@ index 69b8e83d5..73499cdd5 100644
  
          std::fill(h_proj.begin(), h_proj.end(), 0.0);
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
-index 32d790f03..eca9e1213 100644
+index 32d790f03..54d42cba6 100644
 --- a/ggml/src/ggml-cuda/ts-cuda.cu
 +++ b/ggml/src/ggml-cuda/ts-cuda.cu
 @@ -8,6 +8,7 @@
@@ -152,23 +137,21 @@ index 32d790f03..eca9e1213 100644
  
  // ============================================================================
  // Runtime Config: L2 DeltaNet Persistent State Pinning (RAII Scope Guard)
-@@ -1902,14 +1903,67 @@ bool ggml_cuda_ts_op_fwht_signed(
- }
+@@ -1903,13 +1904,66 @@ bool ggml_cuda_ts_op_fwht_signed(
  
  // ============================================================================
--// Native GGML_OP_TS_MOE_3GEAR Single-Launch 3-Gear MoE on CUDA (100% Bit-Exact!)
+ // Native GGML_OP_TS_MOE_3GEAR Single-Launch 3-Gear MoE on CUDA (100% Bit-Exact!)
 -//   - Zero-spill low-reg (__launch_bounds__(128, 4) -> <= 64 regs, STACK: 0!)
 -//   - SoA 32-bit LUTs (lut81_a/b, lut256_a/b, lut27_x/y/z) + SMEM sx[2048]/sx[1024]
 -//   - Mode 0 (GATE_UP):     1 launch, NWARPS=4, NR=2, ~11.0 KiB SMEM (8 CTAs/SM)
 -//   - Mode 1 (DOWN_REDUCE): 1 launch, NWARPS=4, NR=2, ~7.0 KiB SMEM, strict k=0..K-1 order
-+// Native GGML_OP_TS_MOE_3GEAR Single-Launch / Grouped 3-Gear MoE on CUDA (100% Bit-Exact!)
 +//   - Tiny 100-byte __constant__ raw codebooks (c_ts_cb9[9], c_ts_cb16[16], zero stack args -> STACK: 0!)
 +//   - Cooperative CTA-prologue __shared__ SoA LUTs (3056 B, 1-cycle 32-lane parallel lookups!)
-+//   - B=1..7 fast path: L1-cached x (__ldg), ZERO sx SMEM, ZERO per-slot barriers,
-+//     true simultaneous multi-row NR=4 on BOTH gate_up & down_reduce (__launch_bounds__(128, 4))
-+//   - B>=8 grouped path: on-GPU expert bucketing (BT=8 tiles, static grid -> CUDA Graph safe!),
-+//     paired 2-block sx[8][512] (16 KiB + 3.05 KiB SMEM LUTs = ~19.1 KiB), NR=2 rows/warp reusing sx,
-+//     branchless m==8 fast path, plus strict k=0..K-1 fmaf reduce (0-ULP bit-exact with B=1!)
++//   - Single-launch zero-barrier path for ALL n_tok >= 1 (B=1, MTP verify, prefill):
++//     L1-cached x (__ldg), ZERO sx SMEM, ZERO per-slot barriers, simultaneous NR=2 rows/warp:
++//     - Mode 0 (GATE_UP):     k_ts_moe_3gear_gate_up<4, 2>     (__launch_bounds__(128, 6) -> REG: 80,  STACK: 0)
++//     - Mode 1 (DOWN_REDUCE): k_ts_moe_3gear_down_reduce<4, 2> (__launch_bounds__(128, 4) -> REG: 128, STACK: 0),
++//                             strict deterministic k=0..K-1 fmaf reduce (0-ULP bit-exact!)
  //   - Mode 2 (SWIGLU_R256): 1 zero-barrier warp kernel (silu(g)*u * signs -> FWHT_256 / 16)
  // ============================================================================
  
@@ -250,7 +233,7 @@ index 32d790f03..eca9e1213 100644
      }
      if (tid < 27) {
          luts.lut27_x[tid] = (float)((tid / 9) - 1);
-@@ -1941,12 +1993,437 @@ static __device__ __forceinline__ void ts_moe_3gear_init_luts(
+@@ -1941,13 +1993,438 @@ static __device__ __forceinline__ void ts_moe_3gear_init_luts(
          luts.lut27_z[tid] = (float)((tid % 3) - 1);
      }
      if (tid < 9) {
@@ -260,7 +243,6 @@ index 32d790f03..eca9e1213 100644
 -    __syncthreads();
  }
  
--template <int NWARPS = 4, int NR = 2>
 +static __device__ __forceinline__ float ts_ldg_f32(const float * ptr) {
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
 +    return __ldg(ptr);
@@ -317,7 +299,7 @@ index 32d790f03..eca9e1213 100644
 +    return s;
 +}
 +
-+// Simultaneous multi-row B=1..7 dot helpers using __shared__ LUTs + L1-cached x (__ldg)
++// Simultaneous multi-row dot helpers using __shared__ LUTs + L1-cached x (__ldg)
 +// Explicit scalar accumulators (zero local arrays -> STACK: 0!)
 +template <int NR>
 +static __device__ __forceinline__ void ts_dot_lm9_nr(
@@ -686,12 +668,14 @@ index 32d790f03..eca9e1213 100644
 +    }
 +}
 +
-+// B=1..7 SMEM-LUT, Zero-sx-SMEM, Zero-Per-Slot-Barrier, Zero-Stack Simultaneous NR=4 Gate+Up Kernel
-+template <int NWARPS = 4, int NR = 4>
- __launch_bounds__(32 * NWARPS, 4)
++// Single-launch SMEM-LUT, Zero-sx-SMEM, Zero-Per-Slot-Barrier, Zero-Stack Simultaneous NR=2 Gate+Up Kernel
+ template <int NWARPS = 4, int NR = 2>
+-__launch_bounds__(32 * NWARPS, 4)
++__launch_bounds__(32 * NWARPS, 6)
  static __global__ void k_ts_moe_3gear_gate_up(
          const char * __restrict__ w_tq1,
-@@ -1978,93 +2455,63 @@ static __global__ void k_ts_moe_3gear_gate_up(
+         const char * __restrict__ w_lm9,
+@@ -1978,92 +2455,64 @@ static __global__ void k_ts_moe_3gear_gate_up(
          const int32_t gid_tq1,
          const int32_t gid_lm9,
          const int32_t gid_lm16,
@@ -700,7 +684,7 @@ index 32d790f03..eca9e1213 100644
 -        const ts_lm16_cb_arg cb16) {
 -    static_assert(NR == 2, "k_ts_moe_3gear_gate_up uses zero-array scalar NR=2");
 +        const int32_t present_mask) {
-+    static_assert(NR == 4, "k_ts_moe_3gear_gate_up uses zero-array scalar NR=4");
++    static_assert(NR == 2 || NR == 4, "k_ts_moe_3gear_gate_up uses zero-array scalar NR=2 or NR=4");
      __shared__ ts_moe_3gear_luts_smem luts;
 -    __shared__ float sx[2048]; // 8 KiB -> total ~11.0 KiB (8 CTAs/SM on Blackwell)
 -
@@ -721,8 +705,6 @@ index 32d790f03..eca9e1213 100644
 +        return;
 +    }
 +    const bool    has_r1 = (row0 + 1 < n_out);
-+    const bool    has_r2 = (row0 + 2 < n_out);
-+    const bool    has_r3 = (row0 + 3 < n_out);
 +    const int64_t nb     = k_in / 256;
  
      for (int64_t tok = (int64_t)blockIdx.z; tok < n_tok; tok += (int64_t)gridDim.z) {
@@ -804,26 +786,28 @@ index 32d790f03..eca9e1213 100644
 -                __syncthreads();
 +            acc0 = warp_reduce_sum<32, true>(acc0);
 +            if (has_r1) acc1 = warp_reduce_sum<32, true>(acc1);
-+            if (has_r2) acc2 = warp_reduce_sum<32, true>(acc2);
-+            if (has_r3) acc3 = warp_reduce_sum<32, true>(acc3);
++            if constexpr (NR == 4) {
++                if (row0 + 2 < n_out) acc2 = warp_reduce_sum<32, true>(acc2);
++                if (row0 + 3 < n_out) acc3 = warp_reduce_sum<32, true>(acc3);
++            }
 +            if (lane == 0) {
 +                float * d_out = dst_base + slot * sd1 + tok * sd2 + row0;
 +                d_out[0] = acc0;
 +                if (has_r1) d_out[1] = acc1;
-+                if (has_r2) d_out[2] = acc2;
-+                if (has_r3) d_out[3] = acc3;
++                if constexpr (NR == 4) {
++                    if (row0 + 2 < n_out) d_out[2] = acc2;
++                    if (row0 + 3 < n_out) d_out[3] = acc3;
++                }
              }
          }
      }
  }
  
--template <int NWARPS = 4, int NR = 2>
-+// B=1..7 SMEM-LUT, Zero-sx-SMEM, Zero-Per-Slot-Barrier, Zero-Stack Simultaneous NR=4 Down+Reduce Kernel (strict k=0..K-1)
-+template <int NWARPS = 4, int NR = 4>
++// Single-launch SMEM-LUT, Zero-sx-SMEM, Zero-Per-Slot-Barrier, Zero-Stack Simultaneous NR=2 Down+Reduce Kernel (strict k=0..K-1)
+ template <int NWARPS = 4, int NR = 2>
  __launch_bounds__(32 * NWARPS, 4)
  static __global__ void k_ts_moe_3gear_down_reduce(
-         const char * __restrict__ w_tq1,
-@@ -2096,99 +2543,952 @@ static __global__ void k_ts_moe_3gear_down_reduce(
+@@ -2096,96 +2545,72 @@ static __global__ void k_ts_moe_3gear_down_reduce(
          const int32_t gid_tq1,
          const int32_t gid_lm9,
          const int32_t gid_lm16,
@@ -832,729 +816,44 @@ index 32d790f03..eca9e1213 100644
 -        const ts_lm16_cb_arg cb16) {
 -    static_assert(NR == 2, "k_ts_moe_3gear_down_reduce uses zero-array scalar NR=2");
 +        const int32_t present_mask) {
-+    static_assert(NR == 4, "k_ts_moe_3gear_down_reduce uses zero-array scalar NR=4");
++    static_assert(NR == 2 || NR == 4, "k_ts_moe_3gear_down_reduce uses zero-array scalar NR=2 or NR=4");
      __shared__ ts_moe_3gear_luts_smem luts;
 -    __shared__ float sx[1024]; // 4 KiB -> total ~7.0 KiB (14 CTAs/SM on Blackwell)
-+    const int lane = (int)threadIdx.x;
-+    const int wid  = (int)threadIdx.y;
-+    const int tid  = wid * 32 + lane;
-+    ts_moe_3gear_init_luts_smem(luts, tid, 32 * NWARPS);
-+    __syncthreads();
-+
-+    const int64_t row0 = ((int64_t)blockIdx.x * NWARPS + (int64_t)wid) * NR;
-+    if (row0 >= d_out) {
-+        return;
-+    }
-+    const bool    has_r1 = (row0 + 1 < d_out);
-+    const bool    has_r2 = (row0 + 2 < d_out);
-+    const bool    has_r3 = (row0 + 3 < d_out);
-+    const int64_t nb     = k_in / 256;
-+
-+    for (int64_t tok = (int64_t)blockIdx.y; tok < n_tok; tok += (int64_t)gridDim.y) {
-+        float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
-+
-+        // Strict deterministic slot order k = 0..K_used-1 with explicit fmaf (0-ULP bit-exact!)
-+        for (int64_t slot = 0; slot < k_used; ++slot) {
-+            const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
-+            const float   rw     = weights[slot * sw_slot + tok * sw_tok];
-+            float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
-+
-+            if (exp_id >= 0 && exp_id < n_exp) {
-+                const float * x_vec = mid_rot + (size_t)slot * sx1 + (size_t)tok * sx2;
-+                const int16_t code  = exp_map[n_exp + exp_id]; // row 1 = down
-+                const int gid = (code >> 12) & 0x7;
-+                const int loc = code & 0xFFF;
-+
-+                if (gid == gid_lm9 && (present_mask & 2) && loc < ne_lm9) {
-+                    ts_dot_lm9_nr<NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
-+                } else if (gid == gid_lm16 && (present_mask & 4) && loc < ne_lm16) {
-+                    ts_dot_lm16_nr<NR>(w_lm16 + (size_t)loc * nb_lm16_2, nb_lm16_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
-+                } else if (gid == gid_tq1 && (present_mask & 1) && loc < ne_tq1) {
-+                    ts_dot_tq1_nr<NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
-+                }
-+            }
-+
-+            y0 = warp_reduce_sum<32, true>(y0);
-+            if (has_r1) y1 = warp_reduce_sum<32, true>(y1);
-+            if (has_r2) y2 = warp_reduce_sum<32, true>(y2);
-+            if (has_r3) y3 = warp_reduce_sum<32, true>(y3);
-+
-+            if (lane == 0) {
-+                out0 = (slot == 0) ? (y0 * rw) : fmaf(y0, rw, out0);
-+                out1 = (slot == 0) ? (y1 * rw) : fmaf(y1, rw, out1);
-+                out2 = (slot == 0) ? (y2 * rw) : fmaf(y2, rw, out2);
-+                out3 = (slot == 0) ? (y3 * rw) : fmaf(y3, rw, out3);
-+            }
-+        }
-+
-+        if (lane == 0) {
-+            float * d_row = dst_base + (size_t)tok * sd1 + row0;
-+            d_row[0] = out0;
-+            if (has_r1) d_row[1] = out1;
-+            if (has_r2) d_row[2] = out2;
-+            if (has_r3) d_row[3] = out3;
-+        }
-+    }
-+}
-+
-+// ============================================================================
-+// Token-Grouped Batched Weight-Reuse MoE (n_tok >= 8, BT = 8, 100% Bit-Exact & Graph Safe!)
-+//   Stage A: k_ts_moe_bucket_tiles (1 CTA x 256 threads, zero host sync)
-+//   Stage B: k_ts_moe_3gear_grouped (paired 2-block sx[8][512] + SMEM LUTs, NR=2 rows/warp,
-+//            branchless m==8 fast path -> 8 rows/CTA, 1 barrier per 512 K-elements!)
-+//   Stage C: k_ts_moe_3gear_reduce_slots (strict deterministic k=0..k_used-1 fmaf weighted sum)
-+// ============================================================================
-+
-+constexpr int TS_MOE_GROUP_MAX_EXP = 512;
-+constexpr int TS_MOE_GROUP_MAX_M   = 16384;
-+constexpr int TS_MOE_GROUP_BT      = 8;
-+
-+__launch_bounds__(256, 1)
-+static __global__ void k_ts_moe_bucket_tiles(
-+        const int32_t * __restrict__ sel_exps,
-+        const int64_t n_exp,
-+        const int64_t k_used,
-+        const int64_t n_tok,
-+        const size_t  si0,
-+        const size_t  si1,
-+        const int     emit_invalid_bucket,
-+        int32_t  * __restrict__ pair_tok,
-+        int32_t  * __restrict__ pair_slot,
-+        int32_t  * __restrict__ tile_exp,
-+        int32_t  * __restrict__ tile_start,
-+        int32_t  * __restrict__ tile_len,
-+        uint32_t * __restrict__ n_tiles_out) {
-+    __shared__ uint32_t s_cnt[TS_MOE_GROUP_MAX_EXP + 1];
-+    __shared__ uint32_t s_off[TS_MOE_GROUP_MAX_EXP + 1];
-+    __shared__ uint32_t s_cur[TS_MOE_GROUP_MAX_EXP + 1];
-+    __shared__ uint32_t s_toff[TS_MOE_GROUP_MAX_EXP + 1];
-+
-+    const int tid = (int)threadIdx.x;
-+    const int n_buckets = (int)n_exp + (emit_invalid_bucket ? 1 : 0);
-+    const int64_t M = k_used * n_tok;
-+
-+    for (int e = tid; e < n_buckets; e += 256) {
-+        s_cnt[e] = 0u;
-+    }
-+    __syncthreads();
-+
-+    for (int64_t p = tid; p < M; p += 256) {
-+        const int64_t tok  = p / k_used;
-+        const int64_t slot = p % k_used;
-+        const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
-+        if (exp_id >= 0 && exp_id < n_exp) {
-+            atomicAdd(&s_cnt[exp_id], 1u);
-+        } else if (emit_invalid_bucket) {
-+            atomicAdd(&s_cnt[n_exp], 1u);
-+        }
-+    }
-+    __syncthreads();
-+
-+    if (tid == 0) {
-+        uint32_t pos = 0u;
-+        uint32_t tpos = 0u;
-+        for (int e = 0; e < n_buckets; ++e) {
-+            const uint32_t c = s_cnt[e];
-+            s_off[e]  = pos;
-+            s_cur[e]  = pos;
-+            s_toff[e] = tpos;
-+            pos  += c;
-+            tpos += (c + (uint32_t)(TS_MOE_GROUP_BT - 1)) / (uint32_t)TS_MOE_GROUP_BT;
-+        }
-+        n_tiles_out[0] = tpos;
-+    }
-+    __syncthreads();
-+
-+    for (int64_t p = tid; p < M; p += 256) {
-+        const int64_t tok  = p / k_used;
-+        const int64_t slot = p % k_used;
-+        const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
-+        int bucket = -1;
-+        if (exp_id >= 0 && exp_id < n_exp) {
-+            bucket = (int)exp_id;
-+        } else if (emit_invalid_bucket) {
-+            bucket = (int)n_exp;
-+        }
-+        if (bucket >= 0) {
-+            const uint32_t dst_pos = atomicAdd(&s_cur[bucket], 1u);
-+            pair_tok[dst_pos]  = (int32_t)tok;
-+            pair_slot[dst_pos] = (int32_t)slot;
-+        }
-+    }
-+
-+    for (int e = tid; e < n_buckets; e += 256) {
-+        const uint32_t c = s_cnt[e];
-+        if (c == 0u) {
-+            continue;
-+        }
-+        const uint32_t base_pos  = s_off[e];
-+        const uint32_t base_tile = s_toff[e];
-+        const uint32_t nt = (c + (uint32_t)(TS_MOE_GROUP_BT - 1)) / (uint32_t)TS_MOE_GROUP_BT;
-+        const int32_t  out_exp = (e < (int)n_exp) ? (int32_t)e : -1;
-+        for (uint32_t j = 0; j < nt; ++j) {
-+            const uint32_t start = base_pos + j * (uint32_t)TS_MOE_GROUP_BT;
-+            const uint32_t rem   = c - j * (uint32_t)TS_MOE_GROUP_BT;
-+            tile_exp[base_tile + j]   = out_exp;
-+            tile_start[base_tile + j] = (int32_t)start;
-+            tile_len[base_tile + j]   = (int32_t)(rem < (uint32_t)TS_MOE_GROUP_BT ? rem : (uint32_t)TS_MOE_GROUP_BT);
-+        }
-+    }
-+}
-+
-+static __device__ __forceinline__ float ts_cuda_sx_dot5(
-+        const float * row, float w0, float w1, float w2, float w3, float w4,
-+        int base, int stride, int idx) {
-+    float r = w0 * row[base + 0 * stride + idx];
-+    r = fmaf(w1, row[base + 1 * stride + idx], r);
-+    r = fmaf(w2, row[base + 2 * stride + idx], r);
-+    r = fmaf(w3, row[base + 3 * stride + idx], r);
-+    r = fmaf(w4, row[base + 4 * stride + idx], r);
-+    return r;
-+}
-+
-+static __device__ __forceinline__ float ts_cuda_sx_dot4(
-+        const float * row, float w0, float w1, float w2, float w3,
-+        int base, int stride, int idx) {
-+    float r = w0 * row[base + 0 * stride + idx];
-+    r = fmaf(w1, row[base + 1 * stride + idx], r);
-+    r = fmaf(w2, row[base + 2 * stride + idx], r);
-+    r = fmaf(w3, row[base + 3 * stride + idx], r);
-+    return r;
-+}
-+
-+static __device__ __forceinline__ float ts_cuda_sx_lm16_dot4(
-+        const float * row, float wa0, float wa1, float wb0, float wb1,
-+        int base, int g, int j, float s) {
-+    s = fmaf(wa0, row[base + 32 * g + j],      s);
-+    s = fmaf(wa1, row[base + 32 * g + j + 1],  s);
-+    s = fmaf(wb0, row[base + 32 * g + 16 + j], s);
-+    s = fmaf(wb1, row[base + 32 * g + 17 + j], s);
-+    return s;
-+}
-+
-+template <bool FULL_M>
-+static __device__ __forceinline__ void ts_cuda_grouped_lm9_pair(
-+        const block_ts_lm9 * b0,
-+        const block_ts_lm9 * b1,
-+        const float sx[TS_MOE_GROUP_BT][512],
-+        const int m,
-+        const int lane,
-+        const ts_moe_3gear_luts_smem & luts,
-+        float & acc0, float & acc1, float & acc2, float & acc3,
-+        float & acc4, float & acc5, float & acc6, float & acc7) {
-+    float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
-+    float s0_4 = 0.0f, s0_5 = 0.0f, s0_6 = 0.0f, s0_7 = 0.0f;
-+    float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
-+    float s1_4 = 0.0f, s1_5 = 0.0f, s1_6 = 0.0f, s1_7 = 0.0f;
-+
-+    // Block 0 qs[0..31]
-+    {
-+        uint32_t w = (uint32_t)b0->qs[lane];
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0_0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 1) s0_1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 2) s0_2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 3) s0_3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 4) s0_4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 5) s0_5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 6) s0_6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 7) s0_7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 0, 32, lane);
-+    }
-+    // Block 1 qs[0..31]
-+    {
-+        uint32_t w = (uint32_t)b1->qs[lane];
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s1_0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 1) s1_1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 2) s1_2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 3) s1_3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 4) s1_4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 5) s1_5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 6) s1_6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 7) s1_7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 256, 32, lane);
-+    }
-+    // Paired qs[32..47]: lanes 0..15 -> b0, lanes 16..31 -> b1 (100% warp occupancy!)
-+    {
-+        const int is_b1_16 = lane >> 4;
-+        const int l16      = lane & 15;
-+        const int base_h   = is_b1_16 * 256 + 160;
-+        uint32_t w = (uint32_t)(is_b1_16 ? b1->qs[32 + l16] : b0->qs[32 + l16]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        { const float t = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_7 += t; else s0_7 += t; }
-+    }
-+    // Paired qh[0..7]: lanes 0..7 -> b0, lanes 8..15 -> b1
-+    if (lane < 16) {
-+        const int is_b1_8 = lane >> 3;
-+        const int l8      = lane & 7;
-+        const int base_q  = is_b1_8 * 256 + 240;
-+        const uint8_t qb  = is_b1_8 ? b1->qh[l8] : b0->qh[l8];
-+        const uint32_t lo = qb & 0x0Fu;
-+        const uint32_t hi = qb >> 4u;
-+        const float wlo   = luts.cb9[lo < 9u ? lo : 4u];
-+        const float whi   = luts.cb9[hi < 9u ? hi : 4u];
-+        { const float t = fmaf(wlo, sx[0][base_q + l8], whi * sx[0][base_q + 8 + l8]); if (is_b1_8) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = fmaf(wlo, sx[1][base_q + l8], whi * sx[1][base_q + 8 + l8]); if (is_b1_8) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = fmaf(wlo, sx[2][base_q + l8], whi * sx[2][base_q + 8 + l8]); if (is_b1_8) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = fmaf(wlo, sx[3][base_q + l8], whi * sx[3][base_q + 8 + l8]); if (is_b1_8) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = fmaf(wlo, sx[4][base_q + l8], whi * sx[4][base_q + 8 + l8]); if (is_b1_8) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = fmaf(wlo, sx[5][base_q + l8], whi * sx[5][base_q + 8 + l8]); if (is_b1_8) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = fmaf(wlo, sx[6][base_q + l8], whi * sx[6][base_q + 8 + l8]); if (is_b1_8) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = fmaf(wlo, sx[7][base_q + l8], whi * sx[7][base_q + 8 + l8]); if (is_b1_8) s1_7 += t; else s0_7 += t; }
-+    }
-+    const float d0 = __half2float(b0->d);
-+    const float d1 = __half2float(b1->d);
-+    acc0 = fmaf(s0_0, d0, acc0); acc0 = fmaf(s1_0, d1, acc0);
-+    if (FULL_M || m > 1) { acc1 = fmaf(s0_1, d0, acc1); acc1 = fmaf(s1_1, d1, acc1); }
-+    if (FULL_M || m > 2) { acc2 = fmaf(s0_2, d0, acc2); acc2 = fmaf(s1_2, d1, acc2); }
-+    if (FULL_M || m > 3) { acc3 = fmaf(s0_3, d0, acc3); acc3 = fmaf(s1_3, d1, acc3); }
-+    if (FULL_M || m > 4) { acc4 = fmaf(s0_4, d0, acc4); acc4 = fmaf(s1_4, d1, acc4); }
-+    if (FULL_M || m > 5) { acc5 = fmaf(s0_5, d0, acc5); acc5 = fmaf(s1_5, d1, acc5); }
-+    if (FULL_M || m > 6) { acc6 = fmaf(s0_6, d0, acc6); acc6 = fmaf(s1_6, d1, acc6); }
-+    if (FULL_M || m > 7) { acc7 = fmaf(s0_7, d0, acc7); acc7 = fmaf(s1_7, d1, acc7); }
-+}
-+
-+template <bool FULL_M>
-+static __device__ __forceinline__ void ts_cuda_grouped_lm9_single(
-+        const block_ts_lm9 * b,
-+        const float sx[TS_MOE_GROUP_BT][512],
-+        const int m,
-+        const int lane,
-+        const ts_moe_3gear_luts_smem & luts,
-+        float & acc0, float & acc1, float & acc2, float & acc3,
-+        float & acc4, float & acc5, float & acc6, float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+    {
-+        uint32_t w = (uint32_t)b->qs[lane];
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 1) s1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 2) s2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 3) s3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 4) s4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 5) s5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 6) s6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 7) s7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 0, 32, lane);
-+    }
-+    if (lane < 16) {
-+        uint32_t w = (uint32_t)b->qs[32 + lane];
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0 += ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 1) s1 += ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 2) s2 += ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 3) s3 += ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 4) s4 += ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 5) s5 += ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 6) s6 += ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 7) s7 += ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 160, 16, lane);
-+    }
-+    if (lane < 8) {
-+        const uint8_t qb  = b->qh[lane];
-+        const uint32_t lo = qb & 0x0Fu;
-+        const uint32_t hi = qb >> 4u;
-+        const float wlo   = luts.cb9[lo < 9u ? lo : 4u];
-+        const float whi   = luts.cb9[hi < 9u ? hi : 4u];
-+        s0 += fmaf(wlo, sx[0][240 + lane], whi * sx[0][248 + lane]);
-+        if (FULL_M || m > 1) s1 += fmaf(wlo, sx[1][240 + lane], whi * sx[1][248 + lane]);
-+        if (FULL_M || m > 2) s2 += fmaf(wlo, sx[2][240 + lane], whi * sx[2][248 + lane]);
-+        if (FULL_M || m > 3) s3 += fmaf(wlo, sx[3][240 + lane], whi * sx[3][248 + lane]);
-+        if (FULL_M || m > 4) s4 += fmaf(wlo, sx[4][240 + lane], whi * sx[4][248 + lane]);
-+        if (FULL_M || m > 5) s5 += fmaf(wlo, sx[5][240 + lane], whi * sx[5][248 + lane]);
-+        if (FULL_M || m > 6) s6 += fmaf(wlo, sx[6][240 + lane], whi * sx[6][248 + lane]);
-+        if (FULL_M || m > 7) s7 += fmaf(wlo, sx[7][240 + lane], whi * sx[7][248 + lane]);
-+    }
-+    const float d = __half2float(b->d);
-+    acc0 = fmaf(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fmaf(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fmaf(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fmaf(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fmaf(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fmaf(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fmaf(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fmaf(s7, d, acc7);
-+}
-+
-+template <bool FULL_M>
-+static __device__ __forceinline__ void ts_cuda_grouped_lm16_blk(
-+        const block_ts_lm16 * b,
-+        const float sx[TS_MOE_GROUP_BT][512],
-+        const int sx_off,
-+        const int m,
-+        const int g_base,
-+        const int j2,
-+        const int j,
-+        const ts_moe_3gear_luts_smem & luts,
-+        float & acc0, float & acc1, float & acc2, float & acc3,
-+        float & acc4, float & acc5, float & acc6, float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+#pragma unroll
-+    for (int p = 0; p < 2; ++p) {
-+        const int g = p * 4 + g_base;
-+        const uint16_t q16 = reinterpret_cast<const uint16_t *>(b->qs)[8 * g + j2];
-+        const uint32_t q0 = q16 & 0xFFu;
-+        const uint32_t q1 = q16 >> 8u;
-+        const float wa0 = luts.lut256_a[q0];
-+        const float wa1 = luts.lut256_a[q1];
-+        const float wb0 = luts.lut256_b[q0];
-+        const float wb1 = luts.lut256_b[q1];
-+        s0 = ts_cuda_sx_lm16_dot4(sx[0], wa0, wa1, wb0, wb1, sx_off, g, j, s0);
-+        if (FULL_M || m > 1) s1 = ts_cuda_sx_lm16_dot4(sx[1], wa0, wa1, wb0, wb1, sx_off, g, j, s1);
-+        if (FULL_M || m > 2) s2 = ts_cuda_sx_lm16_dot4(sx[2], wa0, wa1, wb0, wb1, sx_off, g, j, s2);
-+        if (FULL_M || m > 3) s3 = ts_cuda_sx_lm16_dot4(sx[3], wa0, wa1, wb0, wb1, sx_off, g, j, s3);
-+        if (FULL_M || m > 4) s4 = ts_cuda_sx_lm16_dot4(sx[4], wa0, wa1, wb0, wb1, sx_off, g, j, s4);
-+        if (FULL_M || m > 5) s5 = ts_cuda_sx_lm16_dot4(sx[5], wa0, wa1, wb0, wb1, sx_off, g, j, s5);
-+        if (FULL_M || m > 6) s6 = ts_cuda_sx_lm16_dot4(sx[6], wa0, wa1, wb0, wb1, sx_off, g, j, s6);
-+        if (FULL_M || m > 7) s7 = ts_cuda_sx_lm16_dot4(sx[7], wa0, wa1, wb0, wb1, sx_off, g, j, s7);
-+    }
-+    const float d = __half2float(b->d);
-+    acc0 = fmaf(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fmaf(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fmaf(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fmaf(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fmaf(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fmaf(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fmaf(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fmaf(s7, d, acc7);
-+}
-+
-+template <bool FULL_M>
-+static __device__ __forceinline__ void ts_cuda_grouped_tq1_pair(
-+        const block_tq1_0 * b0,
-+        const block_tq1_0 * b1,
-+        const float sx[TS_MOE_GROUP_BT][512],
-+        const int m,
-+        const int lane,
-+        const ts_moe_3gear_luts_smem & luts,
-+        float & acc0, float & acc1, float & acc2, float & acc3,
-+        float & acc4, float & acc5, float & acc6, float & acc7) {
-+    float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
-+    float s0_4 = 0.0f, s0_5 = 0.0f, s0_6 = 0.0f, s0_7 = 0.0f;
-+    float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
-+    float s1_4 = 0.0f, s1_5 = 0.0f, s1_6 = 0.0f, s1_7 = 0.0f;
-+
-+    // Block 0 qs[0..31]
-+    {
-+        const uint32_t qb = (uint32_t)b0->qs[lane];
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0_0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 1) s0_1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 2) s0_2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 3) s0_3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 4) s0_4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 5) s0_5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 6) s0_6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 7) s0_7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 0, 32, lane);
-+    }
-+    // Block 1 qs[0..31]
-+    {
-+        const uint32_t qb = (uint32_t)b1->qs[lane];
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s1_0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 1) s1_1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 2) s1_2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 3) s1_3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 4) s1_4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 5) s1_5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 6) s1_6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 256, 32, lane);
-+        if (FULL_M || m > 7) s1_7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 256, 32, lane);
-+    }
-+    // Paired qs[32..47]: lanes 0..15 -> b0, lanes 16..31 -> b1 (100% warp occupancy!)
-+    {
-+        const int is_b1_16 = lane >> 4;
-+        const int l16      = lane & 15;
-+        const int base_h   = is_b1_16 * 256 + 160;
-+        const uint32_t qb  = (uint32_t)(is_b1_16 ? b1->qs[32 + l16] : b0->qs[32 + l16]);
-+        const uint32_t p0  = qb * 27u;
-+        const uint32_t i3  = p0 >> 8u;
-+        const uint32_t i2  = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        { const float t = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_7 += t; else s0_7 += t; }
-+    }
-+    // Paired qh[0..3]: lanes 0..3 -> b0, lanes 4..7 -> b1
-+    if (lane < 8) {
-+        const int is_b1_4 = lane >> 2;
-+        const int l4      = lane & 3;
-+        const int base_q  = is_b1_4 * 256 + 240;
-+        const uint32_t qb = (uint32_t)(is_b1_4 ? b1->qh[l4] : b0->qh[l4]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        { const float t = ts_cuda_sx_dot4(sx[0], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_cuda_sx_dot4(sx[1], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_cuda_sx_dot4(sx[2], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_cuda_sx_dot4(sx[3], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_cuda_sx_dot4(sx[4], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_cuda_sx_dot4(sx[5], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_cuda_sx_dot4(sx[6], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_cuda_sx_dot4(sx[7], w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_7 += t; else s0_7 += t; }
-+    }
-+    const float d0 = __half2float(b0->d);
-+    const float d1 = __half2float(b1->d);
-+    acc0 = fmaf(s0_0, d0, acc0); acc0 = fmaf(s1_0, d1, acc0);
-+    if (FULL_M || m > 1) { acc1 = fmaf(s0_1, d0, acc1); acc1 = fmaf(s1_1, d1, acc1); }
-+    if (FULL_M || m > 2) { acc2 = fmaf(s0_2, d0, acc2); acc2 = fmaf(s1_2, d1, acc2); }
-+    if (FULL_M || m > 3) { acc3 = fmaf(s0_3, d0, acc3); acc3 = fmaf(s1_3, d1, acc3); }
-+    if (FULL_M || m > 4) { acc4 = fmaf(s0_4, d0, acc4); acc4 = fmaf(s1_4, d1, acc4); }
-+    if (FULL_M || m > 5) { acc5 = fmaf(s0_5, d0, acc5); acc5 = fmaf(s1_5, d1, acc5); }
-+    if (FULL_M || m > 6) { acc6 = fmaf(s0_6, d0, acc6); acc6 = fmaf(s1_6, d1, acc6); }
-+    if (FULL_M || m > 7) { acc7 = fmaf(s0_7, d0, acc7); acc7 = fmaf(s1_7, d1, acc7); }
-+}
-+
-+template <bool FULL_M>
-+static __device__ __forceinline__ void ts_cuda_grouped_tq1_single(
-+        const block_tq1_0 * b,
-+        const float sx[TS_MOE_GROUP_BT][512],
-+        const int m,
-+        const int lane,
-+        const ts_moe_3gear_luts_smem & luts,
-+        float & acc0, float & acc1, float & acc2, float & acc3,
-+        float & acc4, float & acc5, float & acc6, float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+    {
-+        const uint32_t qb = (uint32_t)b->qs[lane];
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0 = ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 1) s1 = ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 2) s2 = ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 3) s3 = ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 4) s4 = ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 5) s5 = ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 6) s6 = ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 0, 32, lane);
-+        if (FULL_M || m > 7) s7 = ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 0, 32, lane);
-+    }
-+    if (lane < 16) {
-+        const uint32_t qb = (uint32_t)b->qs[32 + lane];
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0 += ts_cuda_sx_dot5(sx[0], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 1) s1 += ts_cuda_sx_dot5(sx[1], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 2) s2 += ts_cuda_sx_dot5(sx[2], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 3) s3 += ts_cuda_sx_dot5(sx[3], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 4) s4 += ts_cuda_sx_dot5(sx[4], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 5) s5 += ts_cuda_sx_dot5(sx[5], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 6) s6 += ts_cuda_sx_dot5(sx[6], w0, w1, w2, w3, w4, 160, 16, lane);
-+        if (FULL_M || m > 7) s7 += ts_cuda_sx_dot5(sx[7], w0, w1, w2, w3, w4, 160, 16, lane);
-+    }
-+    if (lane < 4) {
-+        const uint32_t qb = (uint32_t)b->qh[lane];
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        s0 += ts_cuda_sx_dot4(sx[0], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 1) s1 += ts_cuda_sx_dot4(sx[1], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 2) s2 += ts_cuda_sx_dot4(sx[2], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 3) s3 += ts_cuda_sx_dot4(sx[3], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 4) s4 += ts_cuda_sx_dot4(sx[4], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 5) s5 += ts_cuda_sx_dot4(sx[5], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 6) s6 += ts_cuda_sx_dot4(sx[6], w0, w1, w2, w3, 240, 4, lane);
-+        if (FULL_M || m > 7) s7 += ts_cuda_sx_dot4(sx[7], w0, w1, w2, w3, 240, 4, lane);
-+    }
-+    const float d = __half2float(b->d);
-+    acc0 = fmaf(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fmaf(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fmaf(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fmaf(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fmaf(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fmaf(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fmaf(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fmaf(s7, d, acc7);
-+}
-+
-+static __device__ __forceinline__ void ts_cuda_grouped_reduce_store(
-+        float * dst_base,
-+        const int32_t * s_slot,
-+        const int32_t * s_tok,
-+        const size_t sd1,
-+        const size_t sd2,
-+        const int64_t row,
-+        const int m,
-+        const int lane,
-+        float acc0, float acc1, float acc2, float acc3,
-+        float acc4, float acc5, float acc6, float acc7) {
-+    acc0 = warp_reduce_sum<32, true>(acc0);
-+    if (m > 1) acc1 = warp_reduce_sum<32, true>(acc1);
-+    if (m > 2) acc2 = warp_reduce_sum<32, true>(acc2);
-+    if (m > 3) acc3 = warp_reduce_sum<32, true>(acc3);
-+    if (m > 4) acc4 = warp_reduce_sum<32, true>(acc4);
-+    if (m > 5) acc5 = warp_reduce_sum<32, true>(acc5);
-+    if (m > 6) acc6 = warp_reduce_sum<32, true>(acc6);
-+    if (m > 7) acc7 = warp_reduce_sum<32, true>(acc7);
-+
-+    if (lane == 0) {
-+        dst_base[(size_t)s_slot[0] * sd1 + (size_t)s_tok[0] * sd2 + row] = acc0;
-+        if (m > 1) dst_base[(size_t)s_slot[1] * sd1 + (size_t)s_tok[1] * sd2 + row] = acc1;
-+        if (m > 2) dst_base[(size_t)s_slot[2] * sd1 + (size_t)s_tok[2] * sd2 + row] = acc2;
-+        if (m > 3) dst_base[(size_t)s_slot[3] * sd1 + (size_t)s_tok[3] * sd2 + row] = acc3;
-+        if (m > 4) dst_base[(size_t)s_slot[4] * sd1 + (size_t)s_tok[4] * sd2 + row] = acc4;
-+        if (m > 5) dst_base[(size_t)s_slot[5] * sd1 + (size_t)s_tok[5] * sd2 + row] = acc5;
-+        if (m > 6) dst_base[(size_t)s_slot[6] * sd1 + (size_t)s_tok[6] * sd2 + row] = acc6;
-+        if (m > 7) dst_base[(size_t)s_slot[7] * sd1 + (size_t)s_tok[7] * sd2 + row] = acc7;
-+    }
-+}
-+
-+template <int NWARPS = 4>
-+__launch_bounds__(32 * NWARPS, 2)
-+static __global__ void k_ts_moe_3gear_grouped(
-+        const char * __restrict__ w_tq1,
-+        const char * __restrict__ w_lm9,
-+        const char * __restrict__ w_lm16,
-+        const int16_t * __restrict__ exp_map,
-+        const float * __restrict__ x_in,
-+        const int32_t * __restrict__ pair_tok,
-+        const int32_t * __restrict__ pair_slot,
-+        const int32_t * __restrict__ tile_exp,
-+        const int32_t * __restrict__ tile_start,
-+        const int32_t * __restrict__ tile_len,
-+        const uint32_t * __restrict__ n_tiles_ptr,
-+        float * __restrict__ dst_base,
-+        const int64_t k_in,
-+        const int64_t n_out,
-+        const int64_t exp_map_off,
-+        const int64_t ne_tq1,
-+        const int64_t ne_lm9,
-+        const int64_t ne_lm16,
-+        const size_t  nb_tq1_1, const size_t nb_tq1_2,
-+        const size_t  nb_lm9_1, const size_t nb_lm9_2,
-+        const size_t  nb_lm16_1, const size_t nb_lm16_2,
-+        const int64_t x_ne1,
-+        const int     x_is_3d,
-+        const size_t  sx1,
-+        const size_t  sx2,
-+        const size_t  sd1,
-+        const size_t  sd2,
-+        const int32_t gid_tq1,
-+        const int32_t gid_lm9,
-+        const int32_t gid_lm16,
-+        const int32_t present_mask) {
-+    const uint32_t tile_id = (uint32_t)blockIdx.y;
-+    if (tile_id >= n_tiles_ptr[0]) {
-+        return;
-+    }
-+
-+    __shared__ ts_moe_3gear_luts_smem luts;           // 3056 B (~3.0 KiB)
-+    __shared__ float   sx[TS_MOE_GROUP_BT][512];      // 16384 B (paired 2-block sx0 + sx1)
-+    __shared__ int32_t s_tok[TS_MOE_GROUP_BT];        // 32 B
-+    __shared__ int32_t s_slot[TS_MOE_GROUP_BT];       // 32 B
- 
+-
      const int lane = (int)threadIdx.x;
      const int wid  = (int)threadIdx.y;
      const int tid  = wid * 32 + lane;
 -    ts_moe_3gear_init_luts(luts, cb9, cb16, tid, 32 * NWARPS);
++    ts_moe_3gear_init_luts_smem(luts, tid, 32 * NWARPS);
++    __syncthreads();
  
 -    const int64_t row0     = ((int64_t)blockIdx.x * NWARPS + (int64_t)wid) * NR;
 -    const bool    active   = (row0 < d_out);
 -    const bool    has_r1   = (row0 + 1 < d_out);
 -    const int64_t nb       = k_in / 256;
 -    const bool    use_smem = (k_in <= 1024);
-+    const int32_t exp_id = tile_exp[tile_id];
-+    const int32_t start  = tile_start[tile_id];
-+    const int     m      = (int)tile_len[tile_id];
++    const int64_t row0 = ((int64_t)blockIdx.x * NWARPS + (int64_t)wid) * NR;
++    if (row0 >= d_out) {
++        return;
++    }
++    const bool    has_r1 = (row0 + 1 < d_out);
++    const int64_t nb     = k_in / 256;
  
--    for (int64_t tok = (int64_t)blockIdx.y; tok < n_tok; tok += (int64_t)gridDim.y) {
+     for (int64_t tok = (int64_t)blockIdx.y; tok < n_tok; tok += (int64_t)gridDim.y) {
 -        float out0 = 0.0f;
 -        float out1 = 0.0f;
-+    ts_moe_3gear_init_luts_smem(luts, tid, 32 * NWARPS);
-+    if (tid < m) {
-+        s_tok[tid]  = pair_tok[start + tid];
-+        s_slot[tid] = pair_slot[start + tid];
-+    }
-+    __syncthreads();
++        float out0 = 0.0f, out1 = 0.0f;
++        float out2 = 0.0f, out3 = 0.0f;
++        (void)out2; (void)out3;
  
 -        // Strict deterministic slot order k = 0..K_used-1 (0.000000 variance!)
--        for (int64_t slot = 0; slot < k_used; ++slot) {
--            const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
--            const float   rw     = weights[slot * sw_slot + tok * sw_tok];
++        // Strict deterministic slot order k = 0..K_used-1 with explicit fmaf (0-ULP bit-exact!)
+         for (int64_t slot = 0; slot < k_used; ++slot) {
+             const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
+             const float   rw     = weights[slot * sw_slot + tok * sw_tok];
 -            const bool    valid  = (exp_id >= 0 && exp_id < n_exp);
 -            const float * x_vec  = mid_rot + (size_t)slot * sx1 + (size_t)tok * sx2;
-+    // NR = 2 rows per warp (8 rows/CTA), reusing paired sx[8][512] across both rows!
-+    const int64_t row0   = ((int64_t)blockIdx.x * NWARPS + (int64_t)wid) * 2;
-+    const bool    has_r0 = (row0 < n_out);
-+    const bool    has_r1 = (row0 + 1 < n_out);
++            float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
  
 -            if (valid && use_smem) {
 -                for (int i = tid; i < (int)k_in; i += 32 * NWARPS) {
@@ -1562,20 +861,11 @@ index 32d790f03..eca9e1213 100644
 -                }
 -                __syncthreads();
 -            }
-+    int gear = 0; // 1=lm9, 2=lm16, 3=tq1
-+    int loc  = 0;
-+    if (exp_id >= 0) {
-+        const int16_t code = exp_map[exp_map_off + exp_id];
-+        const int gid = (code >> 12) & 0x7;
-+        loc = code & 0xFFF;
-+        if (gid == gid_lm9 && (present_mask & 2) && loc < ne_lm9) {
-+            gear = 1;
-+        } else if (gid == gid_lm16 && (present_mask & 4) && loc < ne_lm16) {
-+            gear = 2;
-+        } else if (gid == gid_tq1 && (present_mask & 1) && loc < ne_tq1) {
-+            gear = 3;
-+        }
-+    }
++            if (exp_id >= 0 && exp_id < n_exp) {
++                const float * x_vec = mid_rot + (size_t)slot * sx1 + (size_t)tok * sx2;
++                const int16_t code  = exp_map[n_exp + exp_id]; // row 1 = down
++                const int gid = (code >> 12) & 0x7;
++                const int loc = code & 0xFFF;
  
 -            if (active) {
 -                float y0 = 0.0f;
@@ -1618,242 +908,48 @@ index 32d790f03..eca9e1213 100644
 -                    const float p1 = y1 * rw;
 -                    out0 = (slot == 0) ? p0 : (out0 + p0);
 -                    out1 = (slot == 0) ? p1 : (out1 + p1);
--                }
--            }
--
++                if (gid == gid_lm9 && (present_mask & 2) && loc < ne_lm9) {
++                    ts_dot_lm9_nr<NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                } else if (gid == gid_lm16 && (present_mask & 4) && loc < ne_lm16) {
++                    ts_dot_lm16_nr<NR>(w_lm16 + (size_t)loc * nb_lm16_2, nb_lm16_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                } else if (gid == gid_tq1 && (present_mask & 1) && loc < ne_tq1) {
++                    ts_dot_tq1_nr<NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
+                 }
+             }
+ 
 -            if (valid && use_smem) {
 -                __syncthreads();
-+    if (gear == 0) {
-+        if (lane == 0) {
-+            for (int t = 0; t < m; ++t) {
-+                float * d_ptr = dst_base + (size_t)s_slot[t] * sd1 + (size_t)s_tok[t] * sd2;
-+                if (has_r0) d_ptr[row0]     = 0.0f;
-+                if (has_r1) d_ptr[row0 + 1] = 0.0f;
++            y0 = warp_reduce_sum<32, true>(y0);
++            if (has_r1) y1 = warp_reduce_sum<32, true>(y1);
++            if constexpr (NR == 4) {
++                if (row0 + 2 < d_out) y2 = warp_reduce_sum<32, true>(y2);
++                if (row0 + 3 < d_out) y3 = warp_reduce_sum<32, true>(y3);
++            }
++
++            if (lane == 0) {
++                out0 = (slot == 0) ? (y0 * rw) : fmaf(y0, rw, out0);
++                out1 = (slot == 0) ? (y1 * rw) : fmaf(y1, rw, out1);
++                if constexpr (NR == 4) {
++                    out2 = (slot == 0) ? (y2 * rw) : fmaf(y2, rw, out2);
++                    out3 = (slot == 0) ? (y3 * rw) : fmaf(y3, rw, out3);
++                }
              }
          }
-+        return;
-+    }
  
 -        if (active && lane == 0) {
--            float * d_row = dst_base + (size_t)tok * sd1 + row0;
--            d_row[0] = out0;
++        if (lane == 0) {
+             float * d_row = dst_base + (size_t)tok * sd1 + row0;
+             d_row[0] = out0;
 -            if (has_r1) {
 -                d_row[1] = out1;
-+    const int64_t nb = k_in / 256;
-+    const bool full_m = (m == TS_MOE_GROUP_BT);
-+
-+    float r0_acc0 = 0.0f, r0_acc1 = 0.0f, r0_acc2 = 0.0f, r0_acc3 = 0.0f;
-+    float r0_acc4 = 0.0f, r0_acc5 = 0.0f, r0_acc6 = 0.0f, r0_acc7 = 0.0f;
-+    float r1_acc0 = 0.0f, r1_acc1 = 0.0f, r1_acc2 = 0.0f, r1_acc3 = 0.0f;
-+    float r1_acc4 = 0.0f, r1_acc5 = 0.0f, r1_acc6 = 0.0f, r1_acc7 = 0.0f;
-+
-+    const char * w_exp = (gear == 1) ? (w_lm9  + (size_t)loc * nb_lm9_2)
-+                       : (gear == 2) ? (w_lm16 + (size_t)loc * nb_lm16_2)
-+                                     : (w_tq1  + (size_t)loc * nb_tq1_2);
-+    const size_t w_nb1 = (gear == 1) ? nb_lm9_1 : (gear == 2) ? nb_lm16_1 : nb_tq1_1;
-+    const char * r0_ptr = has_r0 ? (w_exp + (size_t)row0 * w_nb1) : nullptr;
-+    const char * r1_ptr = has_r1 ? (w_exp + (size_t)(row0 + 1) * w_nb1) : nullptr;
-+
-+    const int g_base = lane >> 3;
-+    const int j2     = lane & 7;
-+    const int j      = j2 * 2;
-+
-+    int64_t ib = 0;
-+    for (; ib + 1 < nb; ib += 2) {
-+        // Load 512 elements per token (ib & ib+1) with 1 single barrier per 512 K-elements!
-+        const int total_el = m * 512;
-+        for (int idx = tid; idx < total_el; idx += 32 * NWARPS) {
-+            const int t = idx >> 9;
-+            const int k = idx & 511;
-+            const int32_t tok_t  = s_tok[t];
-+            const int32_t slot_t = s_slot[t];
-+            const float * x_t = x_is_3d
-+                ? (x_in + (size_t)(slot_t % x_ne1) * sx1 + (size_t)tok_t * sx2)
-+                : (x_in + (size_t)tok_t * sx1);
-+            sx[t][k] = x_t[ib * 256 + k];
-+        }
-+        __syncthreads();
-+
-+        if (full_m) {
-+            if (gear == 1) {
-+                if (has_r0) {
-+                    const block_ts_lm9 * b = (const block_ts_lm9 *)r0_ptr + ib;
-+                    ts_cuda_grouped_lm9_pair<true>(b, b + 1, sx, m, lane, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_ts_lm9 * b = (const block_ts_lm9 *)r1_ptr + ib;
-+                    ts_cuda_grouped_lm9_pair<true>(b, b + 1, sx, m, lane, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else if (gear == 2) {
-+                if (has_r0) {
-+                    const block_ts_lm16 * b = (const block_ts_lm16 *)r0_ptr + ib;
-+                    ts_cuda_grouped_lm16_blk<true>(b,     sx, 0,   m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                    ts_cuda_grouped_lm16_blk<true>(b + 1, sx, 256, m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_ts_lm16 * b = (const block_ts_lm16 *)r1_ptr + ib;
-+                    ts_cuda_grouped_lm16_blk<true>(b,     sx, 0,   m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                    ts_cuda_grouped_lm16_blk<true>(b + 1, sx, 256, m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else {
-+                if (has_r0) {
-+                    const block_tq1_0 * b = (const block_tq1_0 *)r0_ptr + ib;
-+                    ts_cuda_grouped_tq1_pair<true>(b, b + 1, sx, m, lane, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_tq1_0 * b = (const block_tq1_0 *)r1_ptr + ib;
-+                    ts_cuda_grouped_tq1_pair<true>(b, b + 1, sx, m, lane, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            }
-+        } else {
-+            if (gear == 1) {
-+                if (has_r0) {
-+                    const block_ts_lm9 * b = (const block_ts_lm9 *)r0_ptr + ib;
-+                    ts_cuda_grouped_lm9_pair<false>(b, b + 1, sx, m, lane, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_ts_lm9 * b = (const block_ts_lm9 *)r1_ptr + ib;
-+                    ts_cuda_grouped_lm9_pair<false>(b, b + 1, sx, m, lane, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else if (gear == 2) {
-+                if (has_r0) {
-+                    const block_ts_lm16 * b = (const block_ts_lm16 *)r0_ptr + ib;
-+                    ts_cuda_grouped_lm16_blk<false>(b,     sx, 0,   m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                    ts_cuda_grouped_lm16_blk<false>(b + 1, sx, 256, m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_ts_lm16 * b = (const block_ts_lm16 *)r1_ptr + ib;
-+                    ts_cuda_grouped_lm16_blk<false>(b,     sx, 0,   m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                    ts_cuda_grouped_lm16_blk<false>(b + 1, sx, 256, m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else {
-+                if (has_r0) {
-+                    const block_tq1_0 * b = (const block_tq1_0 *)r0_ptr + ib;
-+                    ts_cuda_grouped_tq1_pair<false>(b, b + 1, sx, m, lane, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    const block_tq1_0 * b = (const block_tq1_0 *)r1_ptr + ib;
-+                    ts_cuda_grouped_tq1_pair<false>(b, b + 1, sx, m, lane, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            }
-+        }
-+        __syncthreads();
-+    }
-+
-+    // Odd trailing 256-block fallback (exact match to B=1 odd tail)
-+    if (ib < nb) {
-+        const int total_el = m * 256;
-+        for (int idx = tid; idx < total_el; idx += 32 * NWARPS) {
-+            const int t = idx >> 8;
-+            const int k = idx & 255;
-+            const int32_t tok_t  = s_tok[t];
-+            const int32_t slot_t = s_slot[t];
-+            const float * x_t = x_is_3d
-+                ? (x_in + (size_t)(slot_t % x_ne1) * sx1 + (size_t)tok_t * sx2)
-+                : (x_in + (size_t)tok_t * sx1);
-+            sx[t][k] = x_t[ib * 256 + k];
-+        }
-+        __syncthreads();
-+
-+        if (full_m) {
-+            if (gear == 1) {
-+                if (has_r0) ts_cuda_grouped_lm9_single<true>((const block_ts_lm9 *)r0_ptr + ib, sx, m, lane, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_lm9_single<true>((const block_ts_lm9 *)r1_ptr + ib, sx, m, lane, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else if (gear == 2) {
-+                if (has_r0) ts_cuda_grouped_lm16_blk<true>((const block_ts_lm16 *)r0_ptr + ib, sx, 0, m, g_base, j2, j, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_lm16_blk<true>((const block_ts_lm16 *)r1_ptr + ib, sx, 0, m, g_base, j2, j, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else {
-+                if (has_r0) ts_cuda_grouped_tq1_single<true>((const block_tq1_0 *)r0_ptr + ib, sx, m, lane, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_tq1_single<true>((const block_tq1_0 *)r1_ptr + ib, sx, m, lane, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            }
-+        } else {
-+            if (gear == 1) {
-+                if (has_r0) ts_cuda_grouped_lm9_single<false>((const block_ts_lm9 *)r0_ptr + ib, sx, m, lane, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_lm9_single<false>((const block_ts_lm9 *)r1_ptr + ib, sx, m, lane, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else if (gear == 2) {
-+                if (has_r0) ts_cuda_grouped_lm16_blk<false>((const block_ts_lm16 *)r0_ptr + ib, sx, 0, m, g_base, j2, j, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_lm16_blk<false>((const block_ts_lm16 *)r1_ptr + ib, sx, 0, m, g_base, j2, j, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else {
-+                if (has_r0) ts_cuda_grouped_tq1_single<false>((const block_tq1_0 *)r0_ptr + ib, sx, m, lane, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_cuda_grouped_tq1_single<false>((const block_tq1_0 *)r1_ptr + ib, sx, m, lane, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
++            if (has_r1) d_row[1] = out1;
++            if constexpr (NR == 4) {
++                if (row0 + 2 < d_out) d_row[2] = out2;
++                if (row0 + 3 < d_out) d_row[3] = out3;
              }
          }
      }
-+
-+    if (has_r0) {
-+        ts_cuda_grouped_reduce_store(dst_base, s_slot, s_tok, sd1, sd2, row0, m, lane,
-+            r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+    }
-+    if (has_r1) {
-+        ts_cuda_grouped_reduce_store(dst_base, s_slot, s_tok, sd1, sd2, row0 + 1, m, lane,
-+            r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+    }
-+}
-+
-+__launch_bounds__(128, 4)
-+static __global__ void k_ts_moe_3gear_reduce_slots(
-+        const float   * __restrict__ tmp,
-+        const int32_t * __restrict__ sel_exps,
-+        const float   * __restrict__ weights,
-+        float         * __restrict__ dst_base,
-+        const int64_t d_out,
-+        const int64_t n_exp,
-+        const int64_t k_used,
-+        const int64_t n_tok,
-+        const size_t  si0,
-+        const size_t  si1,
-+        const size_t  sw_slot,
-+        const size_t  sw_tok,
-+        const size_t  sd1) {
-+    const int64_t row = (int64_t)blockIdx.x * 128 + (int64_t)threadIdx.x;
-+    const int64_t tok = (int64_t)blockIdx.y;
-+    if (row >= d_out || tok >= n_tok) {
-+        return;
-+    }
-+
-+    const size_t tmp_tok_off = (size_t)tok * (size_t)k_used * (size_t)d_out;
-+    float out = 0.0f;
-+    for (int64_t slot = 0; slot < k_used; ++slot) {
-+        const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
-+        const float   rw     = weights[slot * sw_slot + tok * sw_tok];
-+        const float   y      = (exp_id >= 0 && exp_id < n_exp)
-+                               ? tmp[tmp_tok_off + (size_t)slot * (size_t)d_out + (size_t)row]
-+                               : 0.0f;
-+        out = (slot == 0) ? (y * rw) : fmaf(y, rw, out);
-+    }
-+    dst_base[(size_t)tok * sd1 + row] = out;
- }
- 
- __launch_bounds__(128, 2)
-@@ -2317,6 +3617,8 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2317,6 +2742,8 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
          return;
      }
  
@@ -1862,15 +958,13 @@ index 32d790f03..eca9e1213 100644
      const ggml_tensor * w_tq1    = dst->src[0];
      const ggml_tensor * w_lm9    = dst->src[1];
      const ggml_tensor * w_lm16   = dst->src[2];
-@@ -2340,15 +3642,58 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2340,15 +2767,13 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
      const size_t si0 = sel_exps->nb[0] / sizeof(int32_t);
      const size_t si1 = sel_exps->nb[1] / sizeof(int32_t);
  
 -    const ts_lm9_cb_arg  cb9  = ts_make_lm9_cb_arg();
 -    const ts_lm16_cb_arg cb16 = ts_make_lm16_cb_arg();
-+    const int64_t M = k_used * n_tok;
-+    const bool use_grouped = (n_tok >= 8 && n_exp > 0 && n_exp <= TS_MOE_GROUP_MAX_EXP && M > 0 && M <= TS_MOE_GROUP_MAX_M);
- 
+-
      if (mode == GGML_TS_MOE_3GEAR_GATE_UP) {
 -        constexpr int NWARPS = 4;
 -        constexpr int NR     = 2;
@@ -1878,54 +972,12 @@ index 32d790f03..eca9e1213 100644
          const size_t sd1 = dst->nb[1] / sizeof(float);
          const size_t sd2 = dst->nb[2] / sizeof(float);
 +
-+        if (use_grouped) {
-+            const int64_t max_tiles = std::min<int64_t>(M, (n_exp + 1) + (M + TS_MOE_GROUP_BT - 1) / TS_MOE_GROUP_BT);
-+            const size_t off_ptok  = 0;
-+            const size_t off_pslot = GGML_PAD(off_ptok  + (size_t)M * sizeof(int32_t), 256);
-+            const size_t off_texp  = GGML_PAD(off_pslot + (size_t)M * sizeof(int32_t), 256);
-+            const size_t off_tstr  = GGML_PAD(off_texp  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t off_tlen  = GGML_PAD(off_tstr  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t off_ntil  = GGML_PAD(off_tlen  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t total_scr = GGML_PAD(off_ntil  + 16 * sizeof(uint32_t), 256);
-+
-+            ggml_cuda_pool_alloc<uint8_t> scr(ctx.pool(), total_scr);
-+            uint8_t  * base       = scr.get();
-+            int32_t  * pair_tok   = (int32_t  *)(base + off_ptok);
-+            int32_t  * pair_slot  = (int32_t  *)(base + off_pslot);
-+            int32_t  * tile_exp   = (int32_t  *)(base + off_texp);
-+            int32_t  * tile_start = (int32_t  *)(base + off_tstr);
-+            int32_t  * tile_len   = (int32_t  *)(base + off_tlen);
-+            uint32_t * n_tiles    = (uint32_t *)(base + off_ntil);
-+
-+            k_ts_moe_bucket_tiles<<<1, 256, 0, stream>>>(
-+                (const int32_t *)sel_exps->data, n_exp, k_used, n_tok, si0, si1, 1,
-+                pair_tok, pair_slot, tile_exp, tile_start, tile_len, n_tiles);
-+
-+            constexpr int NWARPS = 4;
-+            constexpr int NR_G   = 2;
-+            const dim3 grid_dims((unsigned int)((n_out + NWARPS * NR_G - 1) / (NWARPS * NR_G)), (unsigned int)max_tiles, 1);
-+            const dim3 block_dims(32, NWARPS, 1);
-+            k_ts_moe_3gear_grouped<NWARPS><<<grid_dims, block_dims, 0, stream>>>(
-+                (const char *)w_tq1->data, (const char *)w_lm9->data, (const char *)w_lm16->data,
-+                (const int16_t *)exp_map->data, (const float *)x_in->data,
-+                pair_tok, pair_slot, tile_exp, tile_start, tile_len, n_tiles,
-+                (float *)dst->data,
-+                k_in, n_out, 0,
-+                w_tq1->ne[2], w_lm9->ne[2], w_lm16->ne[2],
-+                w_tq1->nb[1], w_tq1->nb[2],
-+                w_lm9->nb[1], w_lm9->nb[2],
-+                w_lm16->nb[1], w_lm16->nb[2],
-+                x_in->ne[1], x_is_3d, sx1, sx2, sd1, sd2,
-+                gid_tq1, gid_lm9, gid_lm16, present_mask);
-+            return;
-+        }
-+
 +        constexpr int NWARPS = 4;
-+        constexpr int NR     = 4;
++        constexpr int NR     = 2;
          const dim3 grid_dims(
              (unsigned int)((n_out + NWARPS * NR - 1) / (NWARPS * NR)),
              (unsigned int)MIN(k_used, (int64_t)UINT16_MAX),
-@@ -2364,7 +3709,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2364,7 +2789,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
              w_lm9->nb[1], w_lm9->nb[2],
              w_lm16->nb[1], w_lm16->nb[2],
              x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
@@ -1934,68 +986,7 @@ index 32d790f03..eca9e1213 100644
          return;
      }
  
-@@ -2375,8 +3720,59 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
-         const size_t sw_tok  = (w_is_3d ? weights->nb[2] : weights->nb[1]) / sizeof(float);
-         const size_t sd1     = dst->nb[1] / sizeof(float);
- 
-+        if (use_grouped) {
-+            const int64_t max_tiles = std::min<int64_t>(M, n_exp + (M + TS_MOE_GROUP_BT - 1) / TS_MOE_GROUP_BT);
-+            const size_t off_ptok  = 0;
-+            const size_t off_pslot = GGML_PAD(off_ptok  + (size_t)M * sizeof(int32_t), 256);
-+            const size_t off_texp  = GGML_PAD(off_pslot + (size_t)M * sizeof(int32_t), 256);
-+            const size_t off_tstr  = GGML_PAD(off_texp  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t off_tlen  = GGML_PAD(off_tstr  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t off_ntil  = GGML_PAD(off_tlen  + (size_t)max_tiles * sizeof(int32_t), 256);
-+            const size_t off_tmp   = GGML_PAD(off_ntil  + 16 * sizeof(uint32_t), 256);
-+            const size_t tmp_bytes = (size_t)n_out * (size_t)k_used * (size_t)n_tok * sizeof(float);
-+            const size_t total_scr = GGML_PAD(off_tmp   + tmp_bytes, 256);
-+
-+            ggml_cuda_pool_alloc<uint8_t> scr(ctx.pool(), total_scr);
-+            uint8_t  * base       = scr.get();
-+            int32_t  * pair_tok   = (int32_t  *)(base + off_ptok);
-+            int32_t  * pair_slot  = (int32_t  *)(base + off_pslot);
-+            int32_t  * tile_exp   = (int32_t  *)(base + off_texp);
-+            int32_t  * tile_start = (int32_t  *)(base + off_tstr);
-+            int32_t  * tile_len   = (int32_t  *)(base + off_tlen);
-+            uint32_t * n_tiles    = (uint32_t *)(base + off_ntil);
-+            float    * tmp_buf    = (float    *)(base + off_tmp);
-+
-+            k_ts_moe_bucket_tiles<<<1, 256, 0, stream>>>(
-+                (const int32_t *)sel_exps->data, n_exp, k_used, n_tok, si0, si1, 0,
-+                pair_tok, pair_slot, tile_exp, tile_start, tile_len, n_tiles);
-+
-+            constexpr int NWARPS = 4;
-+            constexpr int NR_G   = 2;
-+            const dim3 grid_dims((unsigned int)((n_out + NWARPS * NR_G - 1) / (NWARPS * NR_G)), (unsigned int)max_tiles, 1);
-+            const dim3 block_dims(32, NWARPS, 1);
-+            k_ts_moe_3gear_grouped<NWARPS><<<grid_dims, block_dims, 0, stream>>>(
-+                (const char *)w_tq1->data, (const char *)w_lm9->data, (const char *)w_lm16->data,
-+                (const int16_t *)exp_map->data, (const float *)x_in->data,
-+                pair_tok, pair_slot, tile_exp, tile_start, tile_len, n_tiles,
-+                tmp_buf,
-+                k_in, n_out, n_exp,
-+                w_tq1->ne[2], w_lm9->ne[2], w_lm16->ne[2],
-+                w_tq1->nb[1], w_tq1->nb[2],
-+                w_lm9->nb[1], w_lm9->nb[2],
-+                w_lm16->nb[1], w_lm16->nb[2],
-+                k_used, 1, sx1, sx2, (size_t)n_out, (size_t)k_used * (size_t)n_out,
-+                gid_tq1, gid_lm9, gid_lm16, present_mask);
-+
-+            const dim3 r_grid((unsigned int)((n_out + 127) / 128), (unsigned int)n_tok, 1);
-+            const dim3 r_block(128, 1, 1);
-+            k_ts_moe_3gear_reduce_slots<<<r_grid, r_block, 0, stream>>>(
-+                tmp_buf, (const int32_t *)sel_exps->data, (const float *)weights->data,
-+                (float *)dst->data, n_out, n_exp, k_used, n_tok, si0, si1, sw_slot, sw_tok, sd1);
-+            return;
-+        }
-+
-         constexpr int NWARPS = 4;
--        constexpr int NR     = 2;
-+        constexpr int NR     = 4;
-         const dim3 grid_dims(
-             (unsigned int)((n_out + NWARPS * NR - 1) / (NWARPS * NR)),
-             (unsigned int)MIN(n_tok, (int64_t)UINT16_MAX),
-@@ -2392,7 +3788,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2392,7 +2817,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
              w_lm9->nb[1], w_lm9->nb[2],
              w_lm16->nb[1], w_lm16->nb[2],
              sx1, sx2, si0, si1, sw_slot, sw_tok, sd1,
@@ -2004,7 +995,7 @@ index 32d790f03..eca9e1213 100644
          return;
      }
  
-@@ -2402,23 +3798,15 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2402,23 +2827,15 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
  // ============================================================================
  // Native GPU Provably Exact Cauchy-Schwarz SVD lm_head (GGML_OP_TS_SVD_LMHEAD)
  //   - 100% GPU, ZERO host sync, fixed grids -> 100% CUDA Graph native!
@@ -2033,7 +1024,7 @@ index 32d790f03..eca9e1213 100644
  static __device__ __forceinline__ void ts_get_scale_min_k4_dev(
          int j, const uint8_t * q, uint8_t & d_out, uint8_t & m_out) {
      if (j < 4) {
-@@ -2551,98 +3939,123 @@ static __device__ __forceinline__ float ts_svd_exact_row_dot(
+@@ -2551,98 +2968,123 @@ static __device__ __forceinline__ float ts_svd_exact_row_dot(
      return warp_reduce_sum<32, true>(acc);
  }
  
@@ -2214,7 +1205,7 @@ index 32d790f03..eca9e1213 100644
  __launch_bounds__(128, 4)
  static __global__ void k_ts_svd_scan_u(
          const char * __restrict__ u_base,
-@@ -2654,7 +4067,7 @@ static __global__ void k_ts_svd_scan_u(
+@@ -2654,7 +3096,7 @@ static __global__ void k_ts_svd_scan_u(
          const int64_t V,
          const int64_t r,
          const float eps_extra,
@@ -2223,7 +1214,7 @@ index 32d790f03..eca9e1213 100644
          int32_t * __restrict__ seed_ids) {
      __shared__ float   sz[1024]; // 4 KiB
      __shared__ float   sw_best_s[4];
-@@ -2673,9 +4086,12 @@ static __global__ void k_ts_svd_scan_u(
+@@ -2673,9 +3115,12 @@ static __global__ void k_ts_svd_scan_u(
      __syncthreads();
  
      const float * z_ptr = cache_z ? sz : z_buf;
@@ -2239,7 +1230,7 @@ index 32d790f03..eca9e1213 100644
  
      const int64_t cta = (int64_t)blockIdx.x;
      const int64_t n_cta = (int64_t)gridDim.x;
-@@ -2739,34 +4155,40 @@ static __global__ void k_ts_svd_scan_u(
+@@ -2739,34 +3184,40 @@ static __global__ void k_ts_svd_scan_u(
  
          const float sh_val = warp_reduce_sum<32, true>(acc);
          if (lane == 0) {
@@ -2301,7 +1292,7 @@ index 32d790f03..eca9e1213 100644
      }
  }
  
-@@ -3078,6 +4500,7 @@ void ggml_cuda_op_ts_svd_lmhead(ggml_backend_cuda_context & ctx, ggml_tensor * d
+@@ -3078,6 +3529,7 @@ void ggml_cuda_op_ts_svd_lmhead(ggml_backend_cuda_context & ctx, ggml_tensor * d
      const float   temp         = ggml_get_op_params_f32(dst, 2);
      const int32_t dense_thresh = std::max<int32_t>(1, ggml_get_op_params_i32(dst, 3));
      const float   eps_extra    = std::max<float>(0.0f, ggml_get_op_params_f32(dst, 4));
@@ -2309,7 +1300,7 @@ index 32d790f03..eca9e1213 100644
      const int32_t k0_eff       = (int32_t)std::min<int64_t>(c0->ne[0], 64);
  
      // Single reusable stream-pool scratch allocation (zero per-token cudaMalloc, CUDA Graph safe!)
-@@ -3089,52 +4512,89 @@ void ggml_cuda_op_ts_svd_lmhead(ggml_backend_cuda_context & ctx, ggml_tensor * d
+@@ -3089,52 +3541,89 @@ void ggml_cuda_op_ts_svd_lmhead(ggml_backend_cuda_context & ctx, ggml_tensor * d
      const size_t off_ub     = GGML_PAD(off_ssc + 512 * sizeof(float), 256);
      const size_t off_surv   = GGML_PAD(off_ub + (size_t)V * sizeof(float), 256);
      const size_t surv_cap   = (size_t)std::max<int32_t>(dense_thresh, 64);
@@ -2415,26 +1406,10 @@ index 32d790f03..eca9e1213 100644
                      (const half *)rho_par->data, (const half *)rho_perp->data,
                      z_buf, norms, V, r, eps_extra, ub_buf, seed_ids);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 9e727144c..5cf8c3ae1 100644
+index 9e727144c..f027325b0 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1808,9 +1808,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_fwht(ggml_met
- ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_3gear(ggml_metal_library_t lib, int mode) {
-     const char * name = nullptr;
-     switch (mode) {
--        case GGML_TS_MOE_3GEAR_GATE_UP:     name = "kernel_ts_moe_3gear_gate_up_f32";     break;
--        case GGML_TS_MOE_3GEAR_DOWN_REDUCE: name = "kernel_ts_moe_3gear_down_reduce_f32"; break;
--        case GGML_TS_MOE_3GEAR_SWIGLU_R256: name = "kernel_ts_swiglu_r256_f32";           break;
-+        case GGML_TS_MOE_3GEAR_GATE_UP:     name = "kernel_ts_moe_3gear_gate_up_f32";      break;
-+        case GGML_TS_MOE_3GEAR_DOWN_REDUCE: name = "kernel_ts_moe_3gear_down_reduce_f32";  break;
-+        case GGML_TS_MOE_3GEAR_SWIGLU_R256: name = "kernel_ts_swiglu_r256_f32";            break;
-+        case 3:                             name = "kernel_ts_moe_bucket_tiles_f32";       break;
-+        case 4:                             name = "kernel_ts_moe_3gear_grouped_f32";      break;
-+        case 5:                             name = "kernel_ts_moe_3gear_reduce_slots_f32"; break;
-         default: GGML_ABORT("fatal error: unknown GGML_OP_TS_MOE_3GEAR mode %d", mode);
-     }
-     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-@@ -1823,7 +1826,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_3gear(ggm
+@@ -1823,7 +1823,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_3gear(ggm
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_svd_lmhead(ggml_metal_library_t lib, int stage, enum ggml_type u_type) {
      const char * name = nullptr;
      switch (stage) {
@@ -2443,7 +1418,7 @@ index 9e727144c..5cf8c3ae1 100644
          case 1:
              switch (u_type) {
                  case GGML_TYPE_Q4_0: name = "kernel_ts_svd_scan_u_q4_0"; break;
-@@ -1837,6 +1840,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_svd_lmhead(gg
+@@ -1837,6 +1837,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_svd_lmhead(gg
          case 3: name = "kernel_ts_svd_compute_tau_f32";       break;
          case 4: name = "kernel_ts_svd_compact_survivors_f32"; break;
          case 5: name = "kernel_ts_svd_eval_survivors_f32";    break;
@@ -2452,59 +1427,10 @@ index 9e727144c..5cf8c3ae1 100644
      }
      ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index f00c3f05a..439e501f0 100644
+index f00c3f05a..7146cedb4 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
-@@ -1410,6 +1410,48 @@ typedef struct {
-     float    cb16[16];
- } ggml_metal_kargs_ts_moe_3gear;
- 
-+typedef struct {
-+    int32_t  k_in;
-+    int32_t  n_out;
-+    int32_t  n_exp;
-+    int32_t  k_used;
-+    int32_t  n_tok;
-+    int32_t  ne_tq1;
-+    int32_t  ne_lm9;
-+    int32_t  ne_lm16;
-+    int32_t  x_ne1;
-+    int32_t  x_is_3d;
-+    int32_t  gid_tq1;
-+    int32_t  gid_lm9;
-+    int32_t  gid_lm16;
-+    int32_t  present_mask;
-+    int32_t  exp_map_off;
-+    int32_t  emit_invalid;
-+    uint64_t nb_tq1_1;
-+    uint64_t nb_tq1_2;
-+    uint64_t nb_lm9_1;
-+    uint64_t nb_lm9_2;
-+    uint64_t nb_lm16_1;
-+    uint64_t nb_lm16_2;
-+    uint64_t nb_x1;
-+    uint64_t nb_x2;
-+    uint64_t nb_i0;
-+    uint64_t nb_i1;
-+    uint64_t nb_w_slot;
-+    uint64_t nb_w_tok;
-+    uint64_t nb_d1;
-+    uint64_t nb_d2;
-+    uint64_t off_ptok;
-+    uint64_t off_pslot;
-+    uint64_t off_texp;
-+    uint64_t off_tstr;
-+    uint64_t off_tlen;
-+    uint64_t off_ntil;
-+    uint64_t off_tmp;
-+    float    cb9[12];
-+    float    cb16[16];
-+} ggml_metal_kargs_ts_moe_3gear_grouped;
-+
- typedef struct {
-     int32_t n_ff_e;
-     int32_t blocks_per_exp;
-@@ -1425,7 +1467,7 @@ typedef struct {
+@@ -1425,7 +1425,7 @@ typedef struct {
      int32_t  top_k;
      int32_t  dense_thresh;
      int32_t  k0_eff;
@@ -2514,244 +1440,30 @@ index f00c3f05a..439e501f0 100644
      float    temp;
      float    eps_extra;
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 646b15485..49a4e49d2 100644
+index 646b15485..fa16c5c12 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-@@ -12,8 +12,10 @@
- 
- #include <cassert>
- #include <algorithm>
-+#include <cstring>
- #include <limits>
- #include <cmath>
-+#include <mutex>
- 
- // threadgroups needed to fill the GPU
- // TODO: dedup
-@@ -1257,6 +1259,10 @@ static_assert(sizeof(ggml_metal_kargs_ts_get_rows) == 152,        "ggml_metal_ka
- static_assert(offsetof(ggml_metal_kargs_ts_moe_3gear, nb_tq1_1) == 56, "ggml_metal_kargs_ts_moe_3gear nb_tq1_1 alignment");
- static_assert(offsetof(ggml_metal_kargs_ts_moe_3gear, cb9)      == 168, "ggml_metal_kargs_ts_moe_3gear cb9 alignment");
- static_assert(sizeof(ggml_metal_kargs_ts_moe_3gear)             == 280, "ggml_metal_kargs_ts_moe_3gear exact packed size");
-+static_assert(offsetof(ggml_metal_kargs_ts_moe_3gear_grouped, nb_tq1_1) == 64,  "ggml_metal_kargs_ts_moe_3gear_grouped nb_tq1_1 alignment");
-+static_assert(offsetof(ggml_metal_kargs_ts_moe_3gear_grouped, off_ptok) == 176, "ggml_metal_kargs_ts_moe_3gear_grouped off_ptok alignment");
-+static_assert(offsetof(ggml_metal_kargs_ts_moe_3gear_grouped, cb9)      == 232, "ggml_metal_kargs_ts_moe_3gear_grouped cb9 alignment");
-+static_assert(sizeof(ggml_metal_kargs_ts_moe_3gear_grouped)             == 344, "ggml_metal_kargs_ts_moe_3gear_grouped exact packed size");
- static_assert(sizeof(ggml_metal_kargs_ts_swiglu_r256)           == 16,  "ggml_metal_kargs_ts_swiglu_r256 exact packed size");
- static_assert(offsetof(ggml_metal_kargs_ts_svd_lmhead, min_p)   == 32,  "ggml_metal_kargs_ts_svd_lmhead min_p alignment");
- static_assert(offsetof(ggml_metal_kargs_ts_svd_lmhead, w_nb1)   == 48,  "ggml_metal_kargs_ts_svd_lmhead w_nb1 alignment");
-@@ -2631,6 +2637,70 @@ int ggml_metal_op_ts_signed_fwht(ggml_metal_op_t ctx, int idx) {
-     return 2;
- }
- 
-+static constexpr int64_t TS_METAL_MOE_GROUP_MAX_EXP = 512;
-+static constexpr int64_t TS_METAL_MOE_GROUP_MAX_M   = 16384;
-+static constexpr int64_t TS_METAL_MOE_GROUP_BT      = 8;
-+
-+static bool ts_metal_moe_use_grouped(const ggml_tensor * op) {
-+    const int32_t mode = ggml_get_op_params_i32(op, 0);
-+    if (mode != GGML_TS_MOE_3GEAR_GATE_UP && mode != GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
-+        return false;
-+    }
-+    const ggml_tensor * exp_map  = op->src[3];
-+    const ggml_tensor * sel_exps = op->src[5];
-+    if (!exp_map || !sel_exps) {
-+        return false;
-+    }
-+    const int64_t n_exp  = exp_map->ne[0];
-+    const int64_t k_used = sel_exps->ne[0];
-+    const int64_t n_tok  = sel_exps->ne[1];
-+    const int64_t M      = k_used * n_tok;
-+    return (n_tok >= 16 && n_exp > 0 && n_exp <= TS_METAL_MOE_GROUP_MAX_EXP && M > 0 && M <= TS_METAL_MOE_GROUP_MAX_M);
-+}
-+
-+static size_t ts_metal_moe_grouped_scratch_layout(
-+        const ggml_tensor * op,
-+        int64_t  & max_tiles,
-+        uint64_t & off_ptok,
-+        uint64_t & off_pslot,
-+        uint64_t & off_texp,
-+        uint64_t & off_tstr,
-+        uint64_t & off_tlen,
-+        uint64_t & off_ntil,
-+        uint64_t & off_tmp) {
-+    const int32_t mode   = ggml_get_op_params_i32(op, 0);
-+    const int64_t n_out  = op->ne[0];
-+    const int64_t n_exp  = op->src[3]->ne[0];
-+    const int64_t k_used = op->src[5]->ne[0];
-+    const int64_t n_tok  = op->src[5]->ne[1];
-+    const int64_t M      = k_used * n_tok;
-+    const int64_t extra_b = (mode == GGML_TS_MOE_3GEAR_GATE_UP) ? 1 : 0;
-+    max_tiles = std::min<int64_t>(M, (n_exp + extra_b) + (M + TS_METAL_MOE_GROUP_BT - 1) / TS_METAL_MOE_GROUP_BT);
-+
-+    off_ptok  = 0;
-+    off_pslot = GGML_PAD(off_ptok  + (size_t)M * sizeof(int32_t), 256);
-+    off_texp  = GGML_PAD(off_pslot + (size_t)M * sizeof(int32_t), 256);
-+    off_tstr  = GGML_PAD(off_texp  + (size_t)max_tiles * sizeof(int32_t), 256);
-+    off_tlen  = GGML_PAD(off_tstr  + (size_t)max_tiles * sizeof(int32_t), 256);
-+    off_ntil  = GGML_PAD(off_tlen  + (size_t)max_tiles * sizeof(int32_t), 256);
-+    off_tmp   = GGML_PAD(off_ntil  + 16 * sizeof(uint32_t), 256);
-+    size_t total = off_tmp;
-+    if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
-+        total = GGML_PAD(off_tmp + (size_t)n_out * (size_t)k_used * (size_t)n_tok * sizeof(float), 256);
-+    }
-+    return total;
-+}
-+
-+size_t ggml_metal_op_ts_moe_3gear_extra(const ggml_tensor * op) {
-+    assert(op->op == GGML_OP_TS_MOE_3GEAR);
-+    if (!ts_metal_moe_use_grouped(op)) {
-+        return 0;
-+    }
-+    int64_t max_tiles = 0;
-+    uint64_t a, b, c, d, e, f, g;
-+    return 256 + ts_metal_moe_grouped_scratch_layout(op, max_tiles, a, b, c, d, e, f, g);
-+}
-+
- int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
-     ggml_tensor * op = ctx->node(idx);
-     ggml_metal_library_t lib = ctx->lib;
-@@ -2677,6 +2747,110 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
- 
-     const int64_t k_used = sel_exps->ne[0];
-     const int64_t n_tok  = sel_exps->ne[1];
-+    const float * cb9    = ggml_ts_get_codebook_lm9();
-+    const float * cb16   = ggml_ts_get_codebook_lm16();
-+
-+    // Token-grouped batched weight-reuse path for n_tok >= 16 (BT = 8 tiles, paired 2-block NR=2, 100% bit-exact!)
-+    if (ts_metal_moe_use_grouped(op)) {
-+        int64_t max_tiles = 0;
-+        uint64_t off_ptok = 0, off_pslot = 0, off_texp = 0, off_tstr = 0, off_tlen = 0, off_ntil = 0, off_tmp = 0;
-+        ts_metal_moe_grouped_scratch_layout(op, max_tiles, off_ptok, off_pslot, off_texp, off_tstr, off_tlen, off_ntil, off_tmp);
-+
-+        const bool is_down = (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE);
-+        ggml_metal_kargs_ts_moe_3gear_grouped gargs = {};
-+        gargs.k_in         = (int32_t) x_in->ne[0];
-+        gargs.n_out        = (int32_t) op->ne[0];
-+        gargs.n_exp        = (int32_t) exp_map->ne[0];
-+        gargs.k_used       = (int32_t) k_used;
-+        gargs.n_tok        = (int32_t) n_tok;
-+        gargs.ne_tq1       = (int32_t) w_tq1->ne[2];
-+        gargs.ne_lm9       = (int32_t) w_lm9->ne[2];
-+        gargs.ne_lm16      = (int32_t) w_lm16->ne[2];
-+        gargs.x_ne1        = is_down ? (int32_t) k_used : (int32_t) x_in->ne[1];
-+        gargs.x_is_3d      = is_down ? 1 : ((x_in->ne[2] == n_tok) ? 1 : 0);
-+        gargs.gid_tq1      = ggml_get_op_params_i32(op, 1);
-+        gargs.gid_lm9      = ggml_get_op_params_i32(op, 2);
-+        gargs.gid_lm16     = ggml_get_op_params_i32(op, 3);
-+        gargs.present_mask = ggml_get_op_params_i32(op, 4);
-+        gargs.exp_map_off  = is_down ? (int32_t) exp_map->ne[0] : 0;
-+        gargs.emit_invalid = is_down ? 0 : 1;
-+        gargs.nb_tq1_1     = w_tq1->nb[1];
-+        gargs.nb_tq1_2     = w_tq1->nb[2];
-+        gargs.nb_lm9_1     = w_lm9->nb[1];
-+        gargs.nb_lm9_2     = w_lm9->nb[2];
-+        gargs.nb_lm16_1    = w_lm16->nb[1];
-+        gargs.nb_lm16_2    = w_lm16->nb[2];
-+        gargs.nb_x1        = x_in->nb[1];
-+        gargs.nb_x2        = x_in->nb[2];
-+        gargs.nb_i0        = sel_exps->nb[0];
-+        gargs.nb_i1        = sel_exps->nb[1];
-+        if (is_down) {
-+            ggml_tensor * weights = op->src[6];
-+            const bool w_is_3d = (weights->ne[0] == 1 && weights->ne[1] == k_used);
-+            gargs.nb_w_slot = w_is_3d ? weights->nb[1] : weights->nb[0];
-+            gargs.nb_w_tok  = w_is_3d ? weights->nb[2] : weights->nb[1];
-+            gargs.nb_d1     = (uint64_t) op->ne[0] * sizeof(float);
-+            gargs.nb_d2     = (uint64_t) k_used * (uint64_t) op->ne[0] * sizeof(float);
-+        } else {
-+            gargs.nb_d1     = op->nb[1];
-+            gargs.nb_d2     = op->nb[2];
-+        }
-+        gargs.off_ptok     = off_ptok;
-+        gargs.off_pslot    = off_pslot;
-+        gargs.off_texp     = off_texp;
-+        gargs.off_tstr     = off_tstr;
-+        gargs.off_tlen     = off_tlen;
-+        gargs.off_ntil     = off_ntil;
-+        gargs.off_tmp      = off_tmp;
-+        for (int i = 0; i < 9;  ++i) gargs.cb9[i]  = cb9[i];
-+        for (int i = 0; i < 16; ++i) gargs.cb16[i] = cb16[i];
-+
-+        const ggml_metal_buffer_id bid_d0 = ggml_metal_get_buffer_id(op);
-+        ggml_metal_buffer_id bid_scr = bid_d0;
-+        bid_scr.offs += GGML_PAD(ggml_nbytes(op), 256);
-+
-+        // Stage A: On-GPU expert bucketing (1 TG x 256 threads)
-+        auto p_bucket = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, 3);
-+        ggml_metal_encoder_set_pipeline(enc, p_bucket);
-+        ggml_metal_encoder_set_bytes (enc, &gargs, sizeof(gargs), 0);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 1);
-+        ggml_metal_encoder_set_buffer(enc, bid_scr,                            2);
-+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
-+        ggml_metal_op_concurrency_reset(ctx);
-+
-+        // Stage B: Token-grouped paired 2-block weight-reuse matmul (BT = 8, NR = 2 -> 8 rows/TG)
-+        ggml_metal_buffer_id bid_out = bid_d0;
-+        if (is_down) {
-+            bid_out = bid_scr;
-+            bid_out.offs += off_tmp;
-+        }
-+        auto p_grouped = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, 4);
-+        ggml_metal_encoder_set_pipeline(enc, p_grouped);
-+        ggml_metal_encoder_set_bytes (enc, &gargs, sizeof(gargs), 0);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w_tq1),   1);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w_lm9),   2);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w_lm16),  3);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(exp_map), 4);
-+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x_in),    5);
-+        ggml_metal_encoder_set_buffer(enc, bid_scr,                           6);
-+        ggml_metal_encoder_set_buffer(enc, bid_out,                           7);
-+        ggml_metal_encoder_dispatch_threadgroups(enc, (gargs.n_out + 7) / 8, max_tiles, 1, 32, 4, 1);
-+
-+        if (is_down) {
-+            ggml_metal_op_concurrency_reset(ctx);
-+            // Stage C: Strict deterministic k = 0..k_used-1 fma weighted reduce
-+            gargs.nb_d1 = op->nb[1]; // output token stride for reduce_slots
-+            auto p_red = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, 5);
-+            ggml_metal_encoder_set_pipeline(enc, p_red);
-+            ggml_metal_encoder_set_bytes (enc, &gargs, sizeof(gargs), 0);
-+            ggml_metal_encoder_set_buffer(enc, bid_scr,                            1);
-+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 2);
-+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[6]), 3);
-+            ggml_metal_encoder_set_buffer(enc, bid_d0,                             4);
-+            ggml_metal_encoder_dispatch_threadgroups(enc, (gargs.n_out + 127) / 128, n_tok, 1, 128, 1, 1);
-+        }
-+        return 1;
-+    }
- 
-     ggml_metal_kargs_ts_moe_3gear args = {};
-     args.k_in         = (int32_t) x_in->ne[0];
-@@ -2705,9 +2879,6 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
-     args.nb_i1        = sel_exps->nb[1];
-     args.nb_d1        = op->nb[1];
-     args.nb_d2        = op->nb[2];
--
--    const float * cb9  = ggml_ts_get_codebook_lm9();
--    const float * cb16 = ggml_ts_get_codebook_lm16();
-     for (int i = 0; i < 9;  ++i) args.cb9[i]  = cb9[i];
-     for (int i = 0; i < 16; ++i) args.cb16[i] = cb16[i];
- 
-@@ -2723,7 +2894,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+@@ -2723,7 +2723,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x_in),     5);
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 6);
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       7);
 -        // NWARPS=4, NR=2 -> 8 output rows per threadgroup
-+        // NWARPS=4, NR=2 -> 8 output rows per threadgroup, TG LUTs (3.05 KiB), zero sx TG mem, zero per-slot barriers!
++        // NWARPS=4, NR=2 -> 8 output rows per threadgroup, AoS TG LUTs (~3.1 KiB), zero sx TG mem, zero per-slot barriers!
          ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_out + 7) / 8, k_used, n_tok, 32, 4, 1);
          return 1;
      }
-@@ -2743,8 +2914,8 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+@@ -2743,8 +2743,8 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 6);
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(weights),  7);
          ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       8);
 -        // NWARPS=4, NR=2 -> 8 output rows per threadgroup
 -        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_out + 7) / 8, n_tok, 1, 32, 4, 1);
-+        // NWARPS=4, NR=4 -> 16 output rows per threadgroup, TG LUTs (3.05 KiB), zero sx TG mem, zero per-slot barriers!
++        // NWARPS=4, NR=4 -> 16 output rows per threadgroup, AoS TG LUTs (~3.1 KiB), zero sx TG mem, zero per-slot barriers!
 +        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_out + 15) / 16, n_tok, 1, 32, 4, 1);
          return 1;
      }
  
-@@ -2776,6 +2947,10 @@ static size_t ggml_metal_ts_svd_scratch_layout(
+@@ -2776,6 +2776,10 @@ static size_t ggml_metal_ts_svd_scratch_layout(
  
  size_t ggml_metal_op_ts_svd_lmhead_extra(const ggml_tensor * op) {
      assert(op->op == GGML_OP_TS_SVD_LMHEAD);
@@ -2762,7 +1474,7 @@ index 646b15485..49a4e49d2 100644
      uint64_t a, b, c, d, e, f;
      // Include 256-byte alignment padding after dst tensor bytes
      return 256 + ggml_metal_ts_svd_scratch_layout(op, a, b, c, d, e, f);
-@@ -2806,6 +2981,8 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
+@@ -2806,6 +2810,8 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
          default: GGML_ABORT("%s: unsupported w_exact type %s", __func__, ggml_type_name(w_exact->type));
      }
  
@@ -2771,7 +1483,7 @@ index 646b15485..49a4e49d2 100644
      uint64_t off_norms = 0, off_scnt = 0, off_sids = 0, off_ssc = 0, off_ub = 0, off_surv = 0;
      ggml_metal_ts_svd_scratch_layout(op, off_norms, off_scnt, off_sids, off_ssc, off_ub, off_surv);
  
-@@ -2817,7 +2994,7 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
+@@ -2817,7 +2823,7 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
      args.top_k        = std::max<int32_t>(1, ggml_get_op_params_i32(op, 0));
      args.dense_thresh = std::max<int32_t>(1, ggml_get_op_params_i32(op, 3));
      args.k0_eff       = (int32_t) std::min<int64_t>(c0->ne[0], 64);
@@ -2780,7 +1492,7 @@ index 646b15485..49a4e49d2 100644
      args.min_p        = ggml_get_op_params_f32(op, 1);
      args.temp         = ggml_get_op_params_f32(op, 2);
      args.eps_extra    = std::max<float>(0.0f, ggml_get_op_params_f32(op, 4));
-@@ -2834,10 +3011,6 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
+@@ -2834,10 +2840,6 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
  
      auto p_proj  = ggml_metal_library_get_pipeline_ts_svd_lmhead(lib, 0, u_packed->type);
      auto p_scan  = ggml_metal_library_get_pipeline_ts_svd_lmhead(lib, 1, u_packed->type);
@@ -2791,7 +1503,7 @@ index 646b15485..49a4e49d2 100644
  
      const ggml_metal_buffer_id bid_w   = ggml_metal_get_buffer_id(w_exact);
      const ggml_metal_buffer_id bid_h0  = ggml_metal_get_buffer_id(h_in);
-@@ -2862,12 +3035,40 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
+@@ -2862,12 +2864,40 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
              ggml_metal_op_concurrency_reset(ctx);
          }
  
@@ -2833,7 +1545,7 @@ index 646b15485..49a4e49d2 100644
          ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
          ggml_metal_op_concurrency_reset(ctx);
  
-@@ -2878,6 +3079,7 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
+@@ -2878,6 +2908,7 @@ int ggml_metal_op_ts_svd_lmhead(ggml_metal_op_t ctx, int idx) {
          ggml_metal_encoder_set_buffer(enc, bid_rp,  2);
          ggml_metal_encoder_set_buffer(enc, bid_ro,  3);
          ggml_metal_encoder_set_buffer(enc, bid_scr, 4);
@@ -2841,35 +1553,8 @@ index 646b15485..49a4e49d2 100644
          ggml_metal_encoder_dispatch_threadgroups(enc, 256, 1, 1, 32, 4, 1);
          ggml_metal_op_concurrency_reset(ctx);
  
-diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
-index f1948c016..4e9a63671 100644
---- a/ggml/src/ggml-metal/ggml-metal-ops.h
-+++ b/ggml/src/ggml-metal/ggml-metal-ops.h
-@@ -48,6 +48,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
- size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
- 
- size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
-+size_t ggml_metal_op_ts_moe_3gear_extra(const struct ggml_tensor * op);
- size_t ggml_metal_op_ts_svd_lmhead_extra(const struct ggml_tensor * op);
- 
- // return true if the top-k op uses the radix path
-diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index 0b776a4c1..c0d115c50 100644
---- a/ggml/src/ggml-metal/ggml-metal.cpp
-+++ b/ggml/src/ggml-metal/ggml-metal.cpp
-@@ -319,6 +319,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
-             {
-                 res += ggml_metal_op_argmax_extra(tensor);
-             } break;
-+        case GGML_OP_TS_MOE_3GEAR:
-+            {
-+                res += ggml_metal_op_ts_moe_3gear_extra(tensor);
-+            } break;
-         case GGML_OP_TS_SVD_LMHEAD:
-             {
-                 res += ggml_metal_op_ts_svd_lmhead_extra(tensor);
 diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
-index 396b83e7c..14bd8bf63 100644
+index 396b83e7c..f1573b58c 100644
 --- a/ggml/src/ggml-metal/kernels/tritspeed.metal
 +++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
 @@ -151,17 +151,6 @@ static inline void ts_metal_dequant_lm16_block(
@@ -2890,36 +1575,29 @@ index 396b83e7c..14bd8bf63 100644
  template <typename XPtr>
  static inline float ts_metal_dot_lm9_1row(
          device const block_ts_lm9 * blk_row,
-@@ -658,34 +647,460 @@ kernel void kernel_ts_mul_mv_id_tq1_0_f32(
- }
+@@ -659,33 +648,446 @@ kernel void kernel_ts_mul_mv_id_tq1_0_f32(
  
  // ============================================================================
--// Native Single-Launch GGML_OP_TS_MOE_3GEAR Kernels (Metal 3 & Metal 4)
+ // Native Single-Launch GGML_OP_TS_MOE_3GEAR Kernels (Metal 3 & Metal 4)
 -//   - Zero-array scalar NR=2 for BOTH gate_up & down_reduce
 -//   - Cooperative threadgroup float sx[2048] / sx[1024] + SoA 32-bit LUTs (<= 11 KiB)
-+// Native GGML_OP_TS_MOE_3GEAR Kernels (Metal 3 & Metal 4)
-+//   - Cooperative threadgroup SoA LUTs (3056 B) initialized from tiny 100-byte cb9/cb16 in kargs:
-+//     ZERO 3056 B setBytes constant-cache contention, 1-cycle parallel TG lookups!
-+//   - B=1..15 fast path: L1-cached x, ZERO sx TG memory, ZERO per-slot barriers,
-+//     true simultaneous multi-row NR=2 (gate_up) & NR=4 (down_reduce)!
-+//   - B>=16 grouped path: on-GPU expert bucketing (BT=8 tiles, static grid),
-+//     paired 2-block sx[8][512] (16 KiB + 3.05 KiB TG LUTs = ~19.1 KiB < 32 KiB),
-+//     NR=2 rows/simdgroup reusing sx, branchless m==8 fast path, plus strict k=0..K-1 fma reduce!
++//   - Cooperative AoS float2/float3 threadgroup LUTs (~3.1 KiB) initialized from
++//     args.cb9/args.cb16 (native 64-bit/128-bit TG vector loads on Apple Silicon!)
++//   - Single-launch zero-barrier path for ALL n_tok >= 1 (B=1, MTP verify, prefill):
++//     L1-cached x, ZERO sx TG memory, ZERO per-slot barriers:
++//     - kernel_ts_moe_3gear_gate_up_f32:     NR=2 (8 rows/TG)
++//     - kernel_ts_moe_3gear_down_reduce_f32: NR=4 (16 rows/TG), strict k=0..K-1 fma reduce (0-ULP bit-exact!)
  // ============================================================================
  
 -static inline void ts_metal_init_3gear_luts(
 -        threadgroup ts_metal_luts_smem_t & luts,
 -        constant ggml_metal_kargs_ts_moe_3gear & args,
 +struct ts_moe_luts_tg {
-+    float lut81_a[81];
-+    float lut81_b[81];
-+    float lut256_a[256];
-+    float lut256_b[256];
-+    float lut27_x[27];
-+    float lut27_y[27];
-+    float lut27_z[27];
-+    float cb9[9];
-+}; // 3056 B (~3.0 KiB)
++    float3 lut27[27];    // 432 B (16B aligned)
++    float2 lut256[256];  // 2048 B
++    float2 lut81[81];    // 648 B
++    float  cb9[9];       // 36 B
++}; // ~3.1 KiB AoS threadgroup LUTs
 +
 +static inline void ts_metal_moe_init_luts_tg(
 +        threadgroup ts_moe_luts_tg & luts,
@@ -2929,21 +1607,19 @@ index 396b83e7c..14bd8bf63 100644
      if (tid < 81) {
 -        luts.lut81_a[tid] = args.cb9[tid / 9];
 -        luts.lut81_b[tid] = args.cb9[tid % 9];
-+        luts.lut81_a[tid] = cb9[tid / 9];
-+        luts.lut81_b[tid] = cb9[tid % 9];
-+    }
-+    for (ushort k = tid; k < 256; k += 128) {
-+        luts.lut256_a[k] = cb16[k & 15];
-+        luts.lut256_b[k] = cb16[k >> 4];
++        luts.lut81[tid] = float2(cb9[tid / 9], cb9[tid % 9]);
      }
 -    luts.lut256_a[tid]       = args.cb16[tid & 15];
 -    luts.lut256_b[tid]       = args.cb16[tid >> 4];
 -    luts.lut256_a[tid + 128] = args.cb16[(tid + 128) & 15];
 -    luts.lut256_b[tid + 128] = args.cb16[(tid + 128) >> 4];
++    luts.lut256[tid]       = float2(cb16[tid & 15],         cb16[tid >> 4]);
++    luts.lut256[tid + 128] = float2(cb16[(tid + 128) & 15], cb16[(tid + 128) >> 4]);
      if (tid < 27) {
-         luts.lut27_x[tid] = float(int(tid / 9) - 1);
-         luts.lut27_y[tid] = float(int((tid / 3) % 3) - 1);
-         luts.lut27_z[tid] = float(int(tid % 3) - 1);
+-        luts.lut27_x[tid] = float(int(tid / 9) - 1);
+-        luts.lut27_y[tid] = float(int((tid / 3) % 3) - 1);
+-        luts.lut27_z[tid] = float(int(tid % 3) - 1);
++        luts.lut27[tid] = float3(float(int(tid / 9) - 1), float(int((tid / 3) % 3) - 1), float(int(tid % 3) - 1));
      }
      if (tid < 9) {
 -        luts.cb9[tid] = args.cb9[tid];
@@ -2955,12 +1631,12 @@ index 396b83e7c..14bd8bf63 100644
 +static inline float ts_metal_lm9_word_tg(
 +        uint32_t w, float x0, float x1, float x2, float x3, float x4,
 +        threadgroup const ts_moe_luts_tg & luts) {
-+    const uint32_t p0  = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+    const uint32_t p1  = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+    float s = luts.lut81_a[i01] * x0;
-+    s = fma(luts.lut81_b[i01], x1, s);
-+    s = fma(luts.lut81_a[i23], x2, s);
-+    s = fma(luts.lut81_b[i23], x3, s);
++    const uint32_t p0  = w * 81u; const float2 c01 = luts.lut81[p0 >> 16]; w = p0 & 0xFFFFu;
++    const uint32_t p1  = w * 81u; const float2 c23 = luts.lut81[p1 >> 16]; w = p1 & 0xFFFFu;
++    float s = c01.x * x0;
++    s = fma(c01.y, x1, s);
++    s = fma(c23.x, x2, s);
++    s = fma(c23.y, x3, s);
 +    s = fma(luts.cb9[(w * 9u) >> 16], x4, s);
 +    return s;
 +}
@@ -2977,13 +1653,13 @@ index 396b83e7c..14bd8bf63 100644
 +        uint32_t qb, float x0, float x1, float x2, float x3, float x4,
 +        threadgroup const ts_moe_luts_tg & luts) {
 +    const uint32_t p0 = qb * 27u;
-+    const uint32_t i3 = p0 >> 8u;
-+    const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+    float s = luts.lut27_x[i3] * x0;
-+    s = fma(luts.lut27_y[i3], x1, s);
-+    s = fma(luts.lut27_z[i3], x2, s);
-+    s = fma(luts.lut27_y[i2], x3, s);
-+    s = fma(luts.lut27_z[i2], x4, s);
++    const float3 c3 = luts.lut27[p0 >> 8u];
++    const float3 c2 = luts.lut27[((p0 & 0xFFu) * 9u) >> 8u];
++    float s = c3.x * x0;
++    s = fma(c3.y, x1, s);
++    s = fma(c3.z, x2, s);
++    s = fma(c2.y, x3, s);
++    s = fma(c2.z, x4, s);
 +    return s;
 +}
 +
@@ -2991,26 +1667,26 @@ index 396b83e7c..14bd8bf63 100644
 +        uint32_t qb, float x0, float x1, float x2, float x3,
 +        threadgroup const ts_moe_luts_tg & luts) {
 +    const uint32_t p0 = qb * 27u;
-+    const uint32_t i3 = p0 >> 8u;
-+    const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+    float s = luts.lut27_x[i3] * x0;
-+    s = fma(luts.lut27_y[i3], x1, s);
-+    s = fma(luts.lut27_z[i3], x2, s);
-+    s = fma(luts.lut27_y[i2], x3, s);
++    const float3 c3 = luts.lut27[p0 >> 8u];
++    const float3 c2 = luts.lut27[((p0 & 0xFFu) * 9u) >> 8u];
++    float s = c3.x * x0;
++    s = fma(c3.y, x1, s);
++    s = fma(c3.z, x2, s);
++    s = fma(c2.y, x3, s);
 +    return s;
 +}
 +
 +static inline float ts_metal_lm16_q16_tg(
 +        device const block_ts_lm16 * b, ushort g, ushort j2,
-+        float xa0, float xa1, float xb0, float xb1, float s,
++        float2 xl, float2 xh, float s,
 +        threadgroup const ts_moe_luts_tg & luts) {
 +    const uint16_t q16 = ((device const uint16_t *)(b->qs))[8 * g + j2];
-+    const uint32_t q0 = uint32_t(q16 & 0xFFu);
-+    const uint32_t q1 = uint32_t(q16 >> 8u);
-+    s = fma(luts.lut256_a[q0], xa0, s);
-+    s = fma(luts.lut256_a[q1], xa1, s);
-+    s = fma(luts.lut256_b[q0], xb0, s);
-+    s = fma(luts.lut256_b[q1], xb1, s);
++    const float2 c0 = luts.lut256[q16 & 0xFFu];
++    const float2 c1 = luts.lut256[q16 >> 8u];
++    s = fma(c0.x, xl.x, s);
++    s = fma(c1.x, xl.y, s);
++    s = fma(c0.y, xh.x, s);
++    s = fma(c1.y, xh.y, s);
 +    return s;
 +}
 +
@@ -3180,7 +1856,6 @@ index 396b83e7c..14bd8bf63 100644
 +
 +    const ushort g_base = lane >> 3;
 +    const ushort j2     = lane & 7;
-+    const ushort j      = j2 * 2;
 +
 +    acc0 = 0.0f; acc1 = 0.0f; acc2 = 0.0f; acc3 = 0.0f;
 +    for (int64_t ib = 0; ib < nb; ++ib) {
@@ -3188,16 +1863,14 @@ index 396b83e7c..14bd8bf63 100644
 +        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 +        FOR_UNROLL (ushort p = 0; p < 2; ++p) {
 +            const ushort g = p * 4 + g_base;
-+            const float xa0 = xb[32 * g + j];
-+            const float xa1 = xb[32 * g + j + 1];
-+            const float xb0 = xb[32 * g + 16 + j];
-+            const float xb1 = xb[32 * g + 17 + j];
++            const float2 xl = ((device const float2 *)(xb + 32 * g))[j2];
++            const float2 xh = ((device const float2 *)(xb + 32 * g + 16))[j2];
 +
-+            s0 = ts_metal_lm16_q16_tg(r0 + ib, g, j2, xa0, xa1, xb0, xb1, s0, luts);
-+            s1 = ts_metal_lm16_q16_tg(r1 + ib, g, j2, xa0, xa1, xb0, xb1, s1, luts);
++            s0 = ts_metal_lm16_q16_tg(r0 + ib, g, j2, xl, xh, s0, luts);
++            s1 = ts_metal_lm16_q16_tg(r1 + ib, g, j2, xl, xh, s1, luts);
 +            if (NR == 4) {
-+                s2 = ts_metal_lm16_q16_tg(r2 + ib, g, j2, xa0, xa1, xb0, xb1, s2, luts);
-+                s3 = ts_metal_lm16_q16_tg(r3 + ib, g, j2, xa0, xa1, xb0, xb1, s3, luts);
++                s2 = ts_metal_lm16_q16_tg(r2 + ib, g, j2, xl, xh, s2, luts);
++                s3 = ts_metal_lm16_q16_tg(r3 + ib, g, j2, xl, xh, s3, luts);
 +            }
 +        }
 +        acc0 = fma(s0, float(r0[ib].d), acc0);
@@ -3361,11 +2034,11 @@ index 396b83e7c..14bd8bf63 100644
 +    }
 +}
 +
-+// B=1..15 TG-LUT, Zero-sx-TG, Zero-Per-Slot-Barrier Simultaneous NR=2 Gate+Up Kernel
++// Single-launch AoS TG-LUT, Zero-sx-TG, Zero-Per-Slot-Barrier Simultaneous NR=2 Gate+Up Kernel
  kernel void kernel_ts_moe_3gear_gate_up_f32(
          constant ggml_metal_kargs_ts_moe_3gear & args,
          device const char * w_tq1,
-@@ -698,43 +1113,30 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
+@@ -698,43 +1100,30 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
          uint3  tgpig[[threadgroup_position_in_grid]],
          ushort tiisg[[thread_index_in_simdgroup]],
          ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -3423,7 +2096,7 @@ index 396b83e7c..14bd8bf63 100644
          device const int16_t * exp_map = (device const int16_t *)exp_map_raw;
          const int16_t code = exp_map[exp_id]; // row 0 = gate_up
          const int32_t gid  = (code >> 12) & 0x7;
-@@ -742,38 +1144,11 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
+@@ -742,38 +1131,11 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
          const int64_t nb   = args.k_in / 256;
  
          if (gid == args.gid_lm9 && (args.present_mask & 2) && loc < args.ne_lm9) {
@@ -3465,15 +2138,15 @@ index 396b83e7c..14bd8bf63 100644
          }
      }
  
-@@ -790,6 +1165,7 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
+@@ -790,6 +1152,7 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
      }
  }
  
-+// B=1..15 TG-LUT, Zero-sx-TG, Zero-Per-Slot-Barrier Simultaneous NR=4 Down+Reduce Kernel (strict k=0..K-1)
++// Single-launch AoS TG-LUT, Zero-sx-TG, Zero-Per-Slot-Barrier Simultaneous NR=4 Down+Reduce Kernel (strict k=0..K-1)
  kernel void kernel_ts_moe_3gear_down_reduce_f32(
          constant ggml_metal_kargs_ts_moe_3gear & args,
          device const char * w_tq1,
-@@ -803,110 +1179,921 @@ kernel void kernel_ts_moe_3gear_down_reduce_f32(
+@@ -803,109 +1166,70 @@ kernel void kernel_ts_moe_3gear_down_reduce_f32(
          uint3  tgpig[[threadgroup_position_in_grid]],
          ushort tiisg[[thread_index_in_simdgroup]],
          ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -3617,864 +2290,14 @@ index 396b83e7c..14bd8bf63 100644
          d_out[0] = out0;
 -        if (has_r1) {
 -            d_out[1] = out1;
+-        }
 +        if (has_r1) d_out[1] = out1;
 +        if (has_r2) d_out[2] = out2;
 +        if (has_r3) d_out[3] = out3;
-+    }
-+}
-+
-+// ============================================================================
-+// Token-Grouped Batched Weight-Reuse MoE on Metal (n_tok >= 16, BT = 8, 100% Bit-Exact!)
-+// ============================================================================
-+
-+static inline float ts_metal_sx_dot5(
-+        threadgroup const float * row, float w0, float w1, float w2, float w3, float w4,
-+        int base, int stride, int idx) {
-+    float r = w0 * row[base + 0 * stride + idx];
-+    r = fma(w1, row[base + 1 * stride + idx], r);
-+    r = fma(w2, row[base + 2 * stride + idx], r);
-+    r = fma(w3, row[base + 3 * stride + idx], r);
-+    r = fma(w4, row[base + 4 * stride + idx], r);
-+    return r;
-+}
-+
-+static inline float ts_metal_sx_dot4(
-+        threadgroup const float * row, float w0, float w1, float w2, float w3,
-+        int base, int stride, int idx) {
-+    float r = w0 * row[base + 0 * stride + idx];
-+    r = fma(w1, row[base + 1 * stride + idx], r);
-+    r = fma(w2, row[base + 2 * stride + idx], r);
-+    r = fma(w3, row[base + 3 * stride + idx], r);
-+    return r;
-+}
-+
-+static inline float ts_metal_sx_lm16_dot4(
-+        threadgroup const float * row, float wa0, float wa1, float wb0, float wb1,
-+        int base, ushort g, ushort j, float s) {
-+    s = fma(wa0, row[base + 32 * g + j],      s);
-+    s = fma(wa1, row[base + 32 * g + j + 1],  s);
-+    s = fma(wb0, row[base + 32 * g + 16 + j], s);
-+    s = fma(wb1, row[base + 32 * g + 17 + j], s);
-+    return s;
-+}
-+
-+template <bool FULL_M>
-+static inline void ts_metal_grouped_lm9_pair(
-+        device const block_ts_lm9 * b0,
-+        device const block_ts_lm9 * b1,
-+        threadgroup const float * sx_flat,
-+        int m,
-+        ushort lane,
-+        threadgroup const ts_moe_luts_tg & luts,
-+        thread float & acc0, thread float & acc1, thread float & acc2, thread float & acc3,
-+        thread float & acc4, thread float & acc5, thread float & acc6, thread float & acc7) {
-+    float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
-+    float s0_4 = 0.0f, s0_5 = 0.0f, s0_6 = 0.0f, s0_7 = 0.0f;
-+    float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
-+    float s1_4 = 0.0f, s1_5 = 0.0f, s1_6 = 0.0f, s1_7 = 0.0f;
-+
-+    // Block 0 qs[0..31]
-+    {
-+        uint32_t w = uint32_t(b0->qs[lane]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0_0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 1) s0_1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 2) s0_2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 3) s0_3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 4) s0_4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 5) s0_5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 6) s0_6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 7) s0_7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+    }
-+    // Block 1 qs[0..31]
-+    {
-+        uint32_t w = uint32_t(b1->qs[lane]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s1_0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 1) s1_1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 2) s1_2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 3) s1_3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 4) s1_4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 5) s1_5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 6) s1_6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 7) s1_7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+    }
-+    // Paired qs[32..47]: lanes 0..15 -> b0, lanes 16..31 -> b1 (100% SIMDgroup occupancy!)
-+    {
-+        const int is_b1_16 = int(lane >> 4);
-+        const int l16      = int(lane & 15);
-+        const int base_h   = is_b1_16 * 256 + 160;
-+        uint32_t w = uint32_t(is_b1_16 ? b1->qs[32 + l16] : b0->qs[32 + l16]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        { const float t = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_7 += t; else s0_7 += t; }
-+    }
-+    // Paired qh[0..7]: lanes 0..7 -> b0, lanes 8..15 -> b1
-+    if (lane < 16) {
-+        const int is_b1_8 = int(lane >> 3);
-+        const int l8      = int(lane & 7);
-+        const int base_q  = is_b1_8 * 256 + 240;
-+        const uint8_t qb  = is_b1_8 ? b1->qh[l8] : b0->qh[l8];
-+        const uint32_t lo = uint32_t(qb & 0x0Fu);
-+        const uint32_t hi = uint32_t(qb >> 4u);
-+        const float wlo   = luts.cb9[lo < 9u ? lo : 4u];
-+        const float whi   = luts.cb9[hi < 9u ? hi : 4u];
-+        { const float t = fma(wlo, (sx_flat + 0 * 512)[base_q + l8], whi * (sx_flat + 0 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = fma(wlo, (sx_flat + 1 * 512)[base_q + l8], whi * (sx_flat + 1 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = fma(wlo, (sx_flat + 2 * 512)[base_q + l8], whi * (sx_flat + 2 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = fma(wlo, (sx_flat + 3 * 512)[base_q + l8], whi * (sx_flat + 3 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = fma(wlo, (sx_flat + 4 * 512)[base_q + l8], whi * (sx_flat + 4 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = fma(wlo, (sx_flat + 5 * 512)[base_q + l8], whi * (sx_flat + 5 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = fma(wlo, (sx_flat + 6 * 512)[base_q + l8], whi * (sx_flat + 6 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = fma(wlo, (sx_flat + 7 * 512)[base_q + l8], whi * (sx_flat + 7 * 512)[base_q + 8 + l8]); if (is_b1_8) s1_7 += t; else s0_7 += t; }
-+    }
-+    const float d0 = float(b0->d);
-+    const float d1 = float(b1->d);
-+    acc0 = fma(s0_0, d0, acc0); acc0 = fma(s1_0, d1, acc0);
-+    if (FULL_M || m > 1) { acc1 = fma(s0_1, d0, acc1); acc1 = fma(s1_1, d1, acc1); }
-+    if (FULL_M || m > 2) { acc2 = fma(s0_2, d0, acc2); acc2 = fma(s1_2, d1, acc2); }
-+    if (FULL_M || m > 3) { acc3 = fma(s0_3, d0, acc3); acc3 = fma(s1_3, d1, acc3); }
-+    if (FULL_M || m > 4) { acc4 = fma(s0_4, d0, acc4); acc4 = fma(s1_4, d1, acc4); }
-+    if (FULL_M || m > 5) { acc5 = fma(s0_5, d0, acc5); acc5 = fma(s1_5, d1, acc5); }
-+    if (FULL_M || m > 6) { acc6 = fma(s0_6, d0, acc6); acc6 = fma(s1_6, d1, acc6); }
-+    if (FULL_M || m > 7) { acc7 = fma(s0_7, d0, acc7); acc7 = fma(s1_7, d1, acc7); }
-+}
-+
-+template <bool FULL_M>
-+static inline void ts_metal_grouped_lm9_single(
-+        device const block_ts_lm9 * b,
-+        threadgroup const float * sx_flat,
-+        int m,
-+        ushort lane,
-+        threadgroup const ts_moe_luts_tg & luts,
-+        thread float & acc0, thread float & acc1, thread float & acc2, thread float & acc3,
-+        thread float & acc4, thread float & acc5, thread float & acc6, thread float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+    {
-+        uint32_t w = uint32_t(b->qs[lane]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 1) s1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 2) s2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 3) s3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 4) s4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 5) s5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 6) s6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 7) s7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+    }
-+    if (lane < 16) {
-+        uint32_t w = uint32_t(b->qs[32 + lane]);
-+        const uint32_t p0 = w * 81u; const uint32_t i01 = p0 >> 16; w = p0 & 0xFFFFu;
-+        const uint32_t p1 = w * 81u; const uint32_t i23 = p1 >> 16; w = p1 & 0xFFFFu;
-+        const float w0 = luts.lut81_a[i01];
-+        const float w1 = luts.lut81_b[i01];
-+        const float w2 = luts.lut81_a[i23];
-+        const float w3 = luts.lut81_b[i23];
-+        const float w4 = luts.cb9[(w * 9u) >> 16];
-+        s0 += ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 1) s1 += ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 2) s2 += ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 3) s3 += ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 4) s4 += ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 5) s5 += ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 6) s6 += ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 7) s7 += ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+    }
-+    if (lane < 8) {
-+        const uint8_t qb  = b->qh[lane];
-+        const uint32_t lo = uint32_t(qb & 0x0Fu);
-+        const uint32_t hi = uint32_t(qb >> 4u);
-+        const float wlo   = luts.cb9[lo < 9u ? lo : 4u];
-+        const float whi   = luts.cb9[hi < 9u ? hi : 4u];
-+        s0 += fma(wlo, (sx_flat + 0 * 512)[240 + lane], whi * (sx_flat + 0 * 512)[248 + lane]);
-+        if (FULL_M || m > 1) s1 += fma(wlo, (sx_flat + 1 * 512)[240 + lane], whi * (sx_flat + 1 * 512)[248 + lane]);
-+        if (FULL_M || m > 2) s2 += fma(wlo, (sx_flat + 2 * 512)[240 + lane], whi * (sx_flat + 2 * 512)[248 + lane]);
-+        if (FULL_M || m > 3) s3 += fma(wlo, (sx_flat + 3 * 512)[240 + lane], whi * (sx_flat + 3 * 512)[248 + lane]);
-+        if (FULL_M || m > 4) s4 += fma(wlo, (sx_flat + 4 * 512)[240 + lane], whi * (sx_flat + 4 * 512)[248 + lane]);
-+        if (FULL_M || m > 5) s5 += fma(wlo, (sx_flat + 5 * 512)[240 + lane], whi * (sx_flat + 5 * 512)[248 + lane]);
-+        if (FULL_M || m > 6) s6 += fma(wlo, (sx_flat + 6 * 512)[240 + lane], whi * (sx_flat + 6 * 512)[248 + lane]);
-+        if (FULL_M || m > 7) s7 += fma(wlo, (sx_flat + 7 * 512)[240 + lane], whi * (sx_flat + 7 * 512)[248 + lane]);
-+    }
-+    const float d = float(b->d);
-+    acc0 = fma(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fma(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fma(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fma(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fma(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fma(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fma(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fma(s7, d, acc7);
-+}
-+
-+template <bool FULL_M>
-+static inline void ts_metal_grouped_lm16_blk(
-+        device const block_ts_lm16 * b,
-+        threadgroup const float * sx_flat,
-+        int sx_off,
-+        int m,
-+        ushort g_base,
-+        ushort j2,
-+        ushort j,
-+        threadgroup const ts_moe_luts_tg & luts,
-+        thread float & acc0, thread float & acc1, thread float & acc2, thread float & acc3,
-+        thread float & acc4, thread float & acc5, thread float & acc6, thread float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+    FOR_UNROLL (ushort p = 0; p < 2; ++p) {
-+        const ushort g = p * 4 + g_base;
-+        const uint16_t q16 = ((device const uint16_t *)(b->qs))[8 * g + j2];
-+        const uint32_t q0 = uint32_t(q16 & 0xFFu);
-+        const uint32_t q1 = uint32_t(q16 >> 8u);
-+        const float wa0 = luts.lut256_a[q0];
-+        const float wa1 = luts.lut256_a[q1];
-+        const float wb0 = luts.lut256_b[q0];
-+        const float wb1 = luts.lut256_b[q1];
-+        s0 = ts_metal_sx_lm16_dot4(sx_flat + 0 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s0);
-+        if (FULL_M || m > 1) s1 = ts_metal_sx_lm16_dot4(sx_flat + 1 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s1);
-+        if (FULL_M || m > 2) s2 = ts_metal_sx_lm16_dot4(sx_flat + 2 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s2);
-+        if (FULL_M || m > 3) s3 = ts_metal_sx_lm16_dot4(sx_flat + 3 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s3);
-+        if (FULL_M || m > 4) s4 = ts_metal_sx_lm16_dot4(sx_flat + 4 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s4);
-+        if (FULL_M || m > 5) s5 = ts_metal_sx_lm16_dot4(sx_flat + 5 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s5);
-+        if (FULL_M || m > 6) s6 = ts_metal_sx_lm16_dot4(sx_flat + 6 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s6);
-+        if (FULL_M || m > 7) s7 = ts_metal_sx_lm16_dot4(sx_flat + 7 * 512, wa0, wa1, wb0, wb1, sx_off, g, j, s7);
-+    }
-+    const float d = float(b->d);
-+    acc0 = fma(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fma(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fma(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fma(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fma(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fma(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fma(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fma(s7, d, acc7);
-+}
-+
-+template <bool FULL_M>
-+static inline void ts_metal_grouped_tq1_pair(
-+        device const block_tq1_0 * b0,
-+        device const block_tq1_0 * b1,
-+        threadgroup const float * sx_flat,
-+        int m,
-+        ushort lane,
-+        threadgroup const ts_moe_luts_tg & luts,
-+        thread float & acc0, thread float & acc1, thread float & acc2, thread float & acc3,
-+        thread float & acc4, thread float & acc5, thread float & acc6, thread float & acc7) {
-+    float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
-+    float s0_4 = 0.0f, s0_5 = 0.0f, s0_6 = 0.0f, s0_7 = 0.0f;
-+    float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
-+    float s1_4 = 0.0f, s1_5 = 0.0f, s1_6 = 0.0f, s1_7 = 0.0f;
-+
-+    // Block 0 qs[0..31]
-+    {
-+        const uint32_t qb = uint32_t(b0->qs[lane]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0_0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 1) s0_1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 2) s0_2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 3) s0_3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 4) s0_4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 5) s0_5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 6) s0_6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 7) s0_7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+    }
-+    // Block 1 qs[0..31]
-+    {
-+        const uint32_t qb = uint32_t(b1->qs[lane]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s1_0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 1) s1_1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 2) s1_2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 3) s1_3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 4) s1_4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 5) s1_5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 6) s1_6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+        if (FULL_M || m > 7) s1_7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 256, 32, int(lane));
-+    }
-+    // Paired qs[32..47]: lanes 0..15 -> b0, lanes 16..31 -> b1 (100% SIMDgroup occupancy!)
-+    {
-+        const int is_b1_16 = int(lane >> 4);
-+        const int l16      = int(lane & 15);
-+        const int base_h   = is_b1_16 * 256 + 160;
-+        const uint32_t qb  = uint32_t(is_b1_16 ? b1->qs[32 + l16] : b0->qs[32 + l16]);
-+        const uint32_t p0  = qb * 27u;
-+        const uint32_t i3  = p0 >> 8u;
-+        const uint32_t i2  = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        { const float t = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, base_h, 16, l16); if (is_b1_16) s1_7 += t; else s0_7 += t; }
-+    }
-+    // Paired qh[0..3]: lanes 0..3 -> b0, lanes 4..7 -> b1
-+    if (lane < 8) {
-+        const int is_b1_4 = int(lane >> 2);
-+        const int l4      = int(lane & 3);
-+        const int base_q  = is_b1_4 * 256 + 240;
-+        const uint32_t qb = uint32_t(is_b1_4 ? b1->qh[l4] : b0->qh[l4]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        { const float t = ts_metal_sx_dot4(sx_flat + 0 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_0 += t; else s0_0 += t; }
-+        if (FULL_M || m > 1) { const float t = ts_metal_sx_dot4(sx_flat + 1 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_1 += t; else s0_1 += t; }
-+        if (FULL_M || m > 2) { const float t = ts_metal_sx_dot4(sx_flat + 2 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_2 += t; else s0_2 += t; }
-+        if (FULL_M || m > 3) { const float t = ts_metal_sx_dot4(sx_flat + 3 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_3 += t; else s0_3 += t; }
-+        if (FULL_M || m > 4) { const float t = ts_metal_sx_dot4(sx_flat + 4 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_4 += t; else s0_4 += t; }
-+        if (FULL_M || m > 5) { const float t = ts_metal_sx_dot4(sx_flat + 5 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_5 += t; else s0_5 += t; }
-+        if (FULL_M || m > 6) { const float t = ts_metal_sx_dot4(sx_flat + 6 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_6 += t; else s0_6 += t; }
-+        if (FULL_M || m > 7) { const float t = ts_metal_sx_dot4(sx_flat + 7 * 512, w0, w1, w2, w3, base_q, 4, l4); if (is_b1_4) s1_7 += t; else s0_7 += t; }
-+    }
-+    const float d0 = float(b0->d);
-+    const float d1 = float(b1->d);
-+    acc0 = fma(s0_0, d0, acc0); acc0 = fma(s1_0, d1, acc0);
-+    if (FULL_M || m > 1) { acc1 = fma(s0_1, d0, acc1); acc1 = fma(s1_1, d1, acc1); }
-+    if (FULL_M || m > 2) { acc2 = fma(s0_2, d0, acc2); acc2 = fma(s1_2, d1, acc2); }
-+    if (FULL_M || m > 3) { acc3 = fma(s0_3, d0, acc3); acc3 = fma(s1_3, d1, acc3); }
-+    if (FULL_M || m > 4) { acc4 = fma(s0_4, d0, acc4); acc4 = fma(s1_4, d1, acc4); }
-+    if (FULL_M || m > 5) { acc5 = fma(s0_5, d0, acc5); acc5 = fma(s1_5, d1, acc5); }
-+    if (FULL_M || m > 6) { acc6 = fma(s0_6, d0, acc6); acc6 = fma(s1_6, d1, acc6); }
-+    if (FULL_M || m > 7) { acc7 = fma(s0_7, d0, acc7); acc7 = fma(s1_7, d1, acc7); }
-+}
-+
-+template <bool FULL_M>
-+static inline void ts_metal_grouped_tq1_single(
-+        device const block_tq1_0 * b,
-+        threadgroup const float * sx_flat,
-+        int m,
-+        ushort lane,
-+        threadgroup const ts_moe_luts_tg & luts,
-+        thread float & acc0, thread float & acc1, thread float & acc2, thread float & acc3,
-+        thread float & acc4, thread float & acc5, thread float & acc6, thread float & acc7) {
-+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-+    {
-+        const uint32_t qb = uint32_t(b->qs[lane]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0 = ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 1) s1 = ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 2) s2 = ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 3) s3 = ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 4) s4 = ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 5) s5 = ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 6) s6 = ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+        if (FULL_M || m > 7) s7 = ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 0, 32, int(lane));
-+    }
-+    if (lane < 16) {
-+        const uint32_t qb = uint32_t(b->qs[32 + lane]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        const float w4 = luts.lut27_z[i2];
-+        s0 += ts_metal_sx_dot5(sx_flat + 0 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 1) s1 += ts_metal_sx_dot5(sx_flat + 1 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 2) s2 += ts_metal_sx_dot5(sx_flat + 2 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 3) s3 += ts_metal_sx_dot5(sx_flat + 3 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 4) s4 += ts_metal_sx_dot5(sx_flat + 4 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 5) s5 += ts_metal_sx_dot5(sx_flat + 5 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 6) s6 += ts_metal_sx_dot5(sx_flat + 6 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+        if (FULL_M || m > 7) s7 += ts_metal_sx_dot5(sx_flat + 7 * 512, w0, w1, w2, w3, w4, 160, 16, int(lane));
-+    }
-+    if (lane < 4) {
-+        const uint32_t qb = uint32_t(b->qh[lane]);
-+        const uint32_t p0 = qb * 27u;
-+        const uint32_t i3 = p0 >> 8u;
-+        const uint32_t i2 = ((p0 & 0xFFu) * 9u) >> 8u;
-+        const float w0 = luts.lut27_x[i3];
-+        const float w1 = luts.lut27_y[i3];
-+        const float w2 = luts.lut27_z[i3];
-+        const float w3 = luts.lut27_y[i2];
-+        s0 += ts_metal_sx_dot4(sx_flat + 0 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 1) s1 += ts_metal_sx_dot4(sx_flat + 1 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 2) s2 += ts_metal_sx_dot4(sx_flat + 2 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 3) s3 += ts_metal_sx_dot4(sx_flat + 3 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 4) s4 += ts_metal_sx_dot4(sx_flat + 4 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 5) s5 += ts_metal_sx_dot4(sx_flat + 5 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 6) s6 += ts_metal_sx_dot4(sx_flat + 6 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+        if (FULL_M || m > 7) s7 += ts_metal_sx_dot4(sx_flat + 7 * 512, w0, w1, w2, w3, 240, 4, int(lane));
-+    }
-+    const float d = float(b->d);
-+    acc0 = fma(s0, d, acc0);
-+    if (FULL_M || m > 1) acc1 = fma(s1, d, acc1);
-+    if (FULL_M || m > 2) acc2 = fma(s2, d, acc2);
-+    if (FULL_M || m > 3) acc3 = fma(s3, d, acc3);
-+    if (FULL_M || m > 4) acc4 = fma(s4, d, acc4);
-+    if (FULL_M || m > 5) acc5 = fma(s5, d, acc5);
-+    if (FULL_M || m > 6) acc6 = fma(s6, d, acc6);
-+    if (FULL_M || m > 7) acc7 = fma(s7, d, acc7);
-+}
-+
-+static inline void ts_metal_grouped_reduce_store(
-+        device char * dst_raw,
-+        threadgroup const int32_t * s_slot,
-+        threadgroup const int32_t * s_tok,
-+        uint64_t nb_d1,
-+        uint64_t nb_d2,
-+        int64_t row,
-+        int m,
-+        ushort tiisg,
-+        float acc0, float acc1, float acc2, float acc3,
-+        float acc4, float acc5, float acc6, float acc7) {
-+    acc0 = simd_sum(acc0);
-+    if (m > 1) acc1 = simd_sum(acc1);
-+    if (m > 2) acc2 = simd_sum(acc2);
-+    if (m > 3) acc3 = simd_sum(acc3);
-+    if (m > 4) acc4 = simd_sum(acc4);
-+    if (m > 5) acc5 = simd_sum(acc5);
-+    if (m > 6) acc6 = simd_sum(acc6);
-+    if (m > 7) acc7 = simd_sum(acc7);
-+
-+    if (tiisg == 0) {
-+        ((device float *)(dst_raw + uint64_t(s_slot[0]) * nb_d1 + uint64_t(s_tok[0]) * nb_d2))[row] = acc0;
-+        if (m > 1) ((device float *)(dst_raw + uint64_t(s_slot[1]) * nb_d1 + uint64_t(s_tok[1]) * nb_d2))[row] = acc1;
-+        if (m > 2) ((device float *)(dst_raw + uint64_t(s_slot[2]) * nb_d1 + uint64_t(s_tok[2]) * nb_d2))[row] = acc2;
-+        if (m > 3) ((device float *)(dst_raw + uint64_t(s_slot[3]) * nb_d1 + uint64_t(s_tok[3]) * nb_d2))[row] = acc3;
-+        if (m > 4) ((device float *)(dst_raw + uint64_t(s_slot[4]) * nb_d1 + uint64_t(s_tok[4]) * nb_d2))[row] = acc4;
-+        if (m > 5) ((device float *)(dst_raw + uint64_t(s_slot[5]) * nb_d1 + uint64_t(s_tok[5]) * nb_d2))[row] = acc5;
-+        if (m > 6) ((device float *)(dst_raw + uint64_t(s_slot[6]) * nb_d1 + uint64_t(s_tok[6]) * nb_d2))[row] = acc6;
-+        if (m > 7) ((device float *)(dst_raw + uint64_t(s_slot[7]) * nb_d1 + uint64_t(s_tok[7]) * nb_d2))[row] = acc7;
-+    }
-+}
-+
-+kernel void kernel_ts_moe_bucket_tiles_f32(
-+        constant ggml_metal_kargs_ts_moe_3gear_grouped & args,
-+        device const char * sel_exps_raw,
-+        device       char * scratch,
-+        ushort tiisg[[thread_index_in_simdgroup]],
-+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-+    threadgroup atomic_uint s_cnt[513];
-+    threadgroup uint32_t    s_off[513];
-+    threadgroup atomic_uint s_cur[513];
-+    threadgroup uint32_t    s_toff[513];
-+
-+    const int tid = int(sgitg) * 32 + int(tiisg);
-+    const int n_buckets = args.n_exp + (args.emit_invalid ? 1 : 0);
-+    const int M = args.k_used * args.n_tok;
-+
-+    device int32_t  * pair_tok   = (device int32_t  *)(scratch + args.off_ptok);
-+    device int32_t  * pair_slot  = (device int32_t  *)(scratch + args.off_pslot);
-+    device int32_t  * tile_exp   = (device int32_t  *)(scratch + args.off_texp);
-+    device int32_t  * tile_start = (device int32_t  *)(scratch + args.off_tstr);
-+    device int32_t  * tile_len   = (device int32_t  *)(scratch + args.off_tlen);
-+    device uint32_t * n_tiles    = (device uint32_t *)(scratch + args.off_ntil);
-+
-+    for (int e = tid; e < n_buckets; e += 256) {
-+        atomic_store_explicit(&s_cnt[e], 0u, memory_order_relaxed);
-+    }
-+    threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+    for (int p = tid; p < M; p += 256) {
-+        const int tok  = p / args.k_used;
-+        const int slot = p % args.k_used;
-+        const int32_t exp_id = *(device const int32_t *)(sel_exps_raw + uint64_t(slot) * args.nb_i0 + uint64_t(tok) * args.nb_i1);
-+        if (exp_id >= 0 && exp_id < args.n_exp) {
-+            atomic_fetch_add_explicit(&s_cnt[exp_id], 1u, memory_order_relaxed);
-+        } else if (args.emit_invalid) {
-+            atomic_fetch_add_explicit(&s_cnt[args.n_exp], 1u, memory_order_relaxed);
-         }
      }
-+    threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+    if (tid == 0) {
-+        uint32_t pos = 0u;
-+        uint32_t tpos = 0u;
-+        for (int e = 0; e < n_buckets; ++e) {
-+            const uint32_t c = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
-+            s_off[e] = pos;
-+            atomic_store_explicit(&s_cur[e], pos, memory_order_relaxed);
-+            s_toff[e] = tpos;
-+            pos  += c;
-+            tpos += (c + 7u) >> 3u;
-+        }
-+        n_tiles[0] = tpos;
-+    }
-+    threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+    for (int p = tid; p < M; p += 256) {
-+        const int tok  = p / args.k_used;
-+        const int slot = p % args.k_used;
-+        const int32_t exp_id = *(device const int32_t *)(sel_exps_raw + uint64_t(slot) * args.nb_i0 + uint64_t(tok) * args.nb_i1);
-+        int bucket = -1;
-+        if (exp_id >= 0 && exp_id < args.n_exp) {
-+            bucket = int(exp_id);
-+        } else if (args.emit_invalid) {
-+            bucket = args.n_exp;
-+        }
-+        if (bucket >= 0) {
-+            const uint32_t dst_pos = atomic_fetch_add_explicit(&s_cur[bucket], 1u, memory_order_relaxed);
-+            pair_tok[dst_pos]  = int32_t(tok);
-+            pair_slot[dst_pos] = int32_t(slot);
-+        }
-+    }
-+
-+    for (int e = tid; e < n_buckets; e += 256) {
-+        const uint32_t c = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
-+        if (c == 0u) {
-+            continue;
-+        }
-+        const uint32_t base_pos  = s_off[e];
-+        const uint32_t base_tile = s_toff[e];
-+        const uint32_t nt = (c + 7u) >> 3u;
-+        const int32_t  out_exp = (e < args.n_exp) ? int32_t(e) : -1;
-+        for (uint32_t j = 0; j < nt; ++j) {
-+            const uint32_t start = base_pos + j * 8u;
-+            const uint32_t rem   = c - j * 8u;
-+            tile_exp[base_tile + j]   = out_exp;
-+            tile_start[base_tile + j] = int32_t(start);
-+            tile_len[base_tile + j]   = int32_t(rem < 8u ? rem : 8u);
-+        }
-+    }
-+}
-+
-+kernel void kernel_ts_moe_3gear_grouped_f32(
-+        constant ggml_metal_kargs_ts_moe_3gear_grouped & args,
-+        device const char * w_tq1,
-+        device const char * w_lm9,
-+        device const char * w_lm16,
-+        device const char * exp_map_raw,
-+        device const char * x_in_raw,
-+        device const char * scratch,
-+        device       char * dst_raw,
-+        uint3  tgpig[[threadgroup_position_in_grid]],
-+        ushort tiisg[[thread_index_in_simdgroup]],
-+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-+    device const uint32_t * n_tiles_ptr = (device const uint32_t *)(scratch + args.off_ntil);
-+    const uint32_t tile_id = tgpig.y;
-+    if (tile_id >= n_tiles_ptr[0]) {
-+        return;
-+    }
-+
-+    threadgroup ts_moe_luts_tg luts;    // 3056 B (~3.0 KiB)
-+    threadgroup float   sx[8][512];     // 16384 B (paired 2-block sx0 + sx1)
-+    threadgroup int32_t s_tok[8];       // 32 B
-+    threadgroup int32_t s_slot[8];      // 32 B
-+
-+    const ushort tid = sgitg * 32 + tiisg;
-+    device const int32_t * pair_tok   = (device const int32_t *)(scratch + args.off_ptok);
-+    device const int32_t * pair_slot  = (device const int32_t *)(scratch + args.off_pslot);
-+    device const int32_t * tile_exp   = (device const int32_t *)(scratch + args.off_texp);
-+    device const int32_t * tile_start = (device const int32_t *)(scratch + args.off_tstr);
-+    device const int32_t * tile_len   = (device const int32_t *)(scratch + args.off_tlen);
-+
-+    const int32_t exp_id = tile_exp[tile_id];
-+    const int32_t start  = tile_start[tile_id];
-+    const int     m      = int(tile_len[tile_id]);
-+
-+    ts_metal_moe_init_luts_tg(luts, args.cb9, args.cb16, tid);
-+    if (int(tid) < m) {
-+        s_tok[tid]  = pair_tok[start + int(tid)];
-+        s_slot[tid] = pair_slot[start + int(tid)];
-+    }
-+    threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+    // NR = 2 rows per simdgroup (8 rows/TG), reusing paired sx[8][512] across both rows!
-+    const int64_t row0   = (int64_t(tgpig.x) * 4 + int64_t(sgitg)) * 2;
-+    const bool    has_r0 = (row0 < args.n_out);
-+    const bool    has_r1 = (row0 + 1 < args.n_out);
-+
-+    int gear = 0; // 1=lm9, 2=lm16, 3=tq1
-+    int loc  = 0;
-+    if (exp_id >= 0) {
-+        device const int16_t * exp_map = (device const int16_t *)exp_map_raw;
-+        const int16_t code = exp_map[args.exp_map_off + exp_id];
-+        const int gid = (code >> 12) & 0x7;
-+        loc = code & 0xFFF;
-+        if (gid == args.gid_lm9 && (args.present_mask & 2) && loc < args.ne_lm9) {
-+            gear = 1;
-+        } else if (gid == args.gid_lm16 && (args.present_mask & 4) && loc < args.ne_lm16) {
-+            gear = 2;
-+        } else if (gid == args.gid_tq1 && (args.present_mask & 1) && loc < args.ne_tq1) {
-+            gear = 3;
-+        }
-+    }
-+
-+    if (gear == 0) {
-+        if (tiisg == 0) {
-+            for (int t = 0; t < m; ++t) {
-+                device float * d_ptr = (device float *)(dst_raw + uint64_t(s_slot[t]) * args.nb_d1 + uint64_t(s_tok[t]) * args.nb_d2);
-+                if (has_r0) d_ptr[row0]     = 0.0f;
-+                if (has_r1) d_ptr[row0 + 1] = 0.0f;
-+            }
-+        }
-+        return;
-+    }
-+
-+    const int64_t nb = args.k_in / 256;
-+    const bool full_m = (m == 8);
-+
-+    float r0_acc0 = 0.0f, r0_acc1 = 0.0f, r0_acc2 = 0.0f, r0_acc3 = 0.0f;
-+    float r0_acc4 = 0.0f, r0_acc5 = 0.0f, r0_acc6 = 0.0f, r0_acc7 = 0.0f;
-+    float r1_acc0 = 0.0f, r1_acc1 = 0.0f, r1_acc2 = 0.0f, r1_acc3 = 0.0f;
-+    float r1_acc4 = 0.0f, r1_acc5 = 0.0f, r1_acc6 = 0.0f, r1_acc7 = 0.0f;
-+
-+    device const char * w_exp = (gear == 1) ? (w_lm9  + uint64_t(loc) * args.nb_lm9_2)
-+                              : (gear == 2) ? (w_lm16 + uint64_t(loc) * args.nb_lm16_2)
-+                                            : (w_tq1  + uint64_t(loc) * args.nb_tq1_2);
-+    const uint64_t w_nb1 = (gear == 1) ? args.nb_lm9_1 : (gear == 2) ? args.nb_lm16_1 : args.nb_tq1_1;
-+    device const char * r0_ptr = has_r0 ? (w_exp + uint64_t(row0) * w_nb1) : nullptr;
-+    device const char * r1_ptr = has_r1 ? (w_exp + uint64_t(row0 + 1) * w_nb1) : nullptr;
-+
-+    const ushort g_base = tiisg >> 3;
-+    const ushort j2     = tiisg & 7;
-+    const ushort j      = j2 * 2;
-+    threadgroup const float * sx_flat = &sx[0][0];
-+
-+    int64_t ib = 0;
-+    for (; ib + 1 < nb; ib += 2) {
-+        const int total_el = m * 512;
-+        for (int idx = int(tid); idx < total_el; idx += 128) {
-+            const int t = idx >> 9;
-+            const int k = idx & 511;
-+            const int32_t tok_t  = s_tok[t];
-+            const int32_t slot_t = s_slot[t];
-+            device const float * x_t = args.x_is_3d
-+                ? (device const float *)(x_in_raw + uint64_t(slot_t % args.x_ne1) * args.nb_x1 + uint64_t(tok_t) * args.nb_x2)
-+                : (device const float *)(x_in_raw + uint64_t(tok_t) * args.nb_x1);
-+            sx[t][k] = x_t[ib * 256 + k];
-+        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+        if (full_m) {
-+            if (gear == 1) {
-+                if (has_r0) {
-+                    device const block_ts_lm9 * b = (device const block_ts_lm9 *)r0_ptr + ib;
-+                    ts_metal_grouped_lm9_pair<true>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_ts_lm9 * b = (device const block_ts_lm9 *)r1_ptr + ib;
-+                    ts_metal_grouped_lm9_pair<true>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else if (gear == 2) {
-+                if (has_r0) {
-+                    device const block_ts_lm16 * b = (device const block_ts_lm16 *)r0_ptr + ib;
-+                    ts_metal_grouped_lm16_blk<true>(b,     sx_flat, 0,   m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                    ts_metal_grouped_lm16_blk<true>(b + 1, sx_flat, 256, m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_ts_lm16 * b = (device const block_ts_lm16 *)r1_ptr + ib;
-+                    ts_metal_grouped_lm16_blk<true>(b,     sx_flat, 0,   m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                    ts_metal_grouped_lm16_blk<true>(b + 1, sx_flat, 256, m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else {
-+                if (has_r0) {
-+                    device const block_tq1_0 * b = (device const block_tq1_0 *)r0_ptr + ib;
-+                    ts_metal_grouped_tq1_pair<true>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_tq1_0 * b = (device const block_tq1_0 *)r1_ptr + ib;
-+                    ts_metal_grouped_tq1_pair<true>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            }
-+        } else {
-+            if (gear == 1) {
-+                if (has_r0) {
-+                    device const block_ts_lm9 * b = (device const block_ts_lm9 *)r0_ptr + ib;
-+                    ts_metal_grouped_lm9_pair<false>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_ts_lm9 * b = (device const block_ts_lm9 *)r1_ptr + ib;
-+                    ts_metal_grouped_lm9_pair<false>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else if (gear == 2) {
-+                if (has_r0) {
-+                    device const block_ts_lm16 * b = (device const block_ts_lm16 *)r0_ptr + ib;
-+                    ts_metal_grouped_lm16_blk<false>(b,     sx_flat, 0,   m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                    ts_metal_grouped_lm16_blk<false>(b + 1, sx_flat, 256, m, g_base, j2, j, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_ts_lm16 * b = (device const block_ts_lm16 *)r1_ptr + ib;
-+                    ts_metal_grouped_lm16_blk<false>(b,     sx_flat, 0,   m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                    ts_metal_grouped_lm16_blk<false>(b + 1, sx_flat, 256, m, g_base, j2, j, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            } else {
-+                if (has_r0) {
-+                    device const block_tq1_0 * b = (device const block_tq1_0 *)r0_ptr + ib;
-+                    ts_metal_grouped_tq1_pair<false>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                }
-+                if (has_r1) {
-+                    device const block_tq1_0 * b = (device const block_tq1_0 *)r1_ptr + ib;
-+                    ts_metal_grouped_tq1_pair<false>(b, b + 1, sx_flat, m, tiisg, luts,
-+                        r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+                }
-+            }
-+        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+    }
-+
-+    // Odd trailing 256-block fallback (exact match to B=1 odd tail)
-+    if (ib < nb) {
-+        const int total_el = m * 256;
-+        for (int idx = int(tid); idx < total_el; idx += 128) {
-+            const int t = idx >> 8;
-+            const int k = idx & 255;
-+            const int32_t tok_t  = s_tok[t];
-+            const int32_t slot_t = s_slot[t];
-+            device const float * x_t = args.x_is_3d
-+                ? (device const float *)(x_in_raw + uint64_t(slot_t % args.x_ne1) * args.nb_x1 + uint64_t(tok_t) * args.nb_x2)
-+                : (device const float *)(x_in_raw + uint64_t(tok_t) * args.nb_x1);
-+            sx[t][k] = x_t[ib * 256 + k];
-+        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+        if (full_m) {
-+            if (gear == 1) {
-+                if (has_r0) ts_metal_grouped_lm9_single<true>((device const block_ts_lm9 *)r0_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_lm9_single<true>((device const block_ts_lm9 *)r1_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else if (gear == 2) {
-+                if (has_r0) ts_metal_grouped_lm16_blk<true>((device const block_ts_lm16 *)r0_ptr + ib, sx_flat, 0, m, g_base, j2, j, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_lm16_blk<true>((device const block_ts_lm16 *)r1_ptr + ib, sx_flat, 0, m, g_base, j2, j, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else {
-+                if (has_r0) ts_metal_grouped_tq1_single<true>((device const block_tq1_0 *)r0_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_tq1_single<true>((device const block_tq1_0 *)r1_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            }
-+        } else {
-+            if (gear == 1) {
-+                if (has_r0) ts_metal_grouped_lm9_single<false>((device const block_ts_lm9 *)r0_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_lm9_single<false>((device const block_ts_lm9 *)r1_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else if (gear == 2) {
-+                if (has_r0) ts_metal_grouped_lm16_blk<false>((device const block_ts_lm16 *)r0_ptr + ib, sx_flat, 0, m, g_base, j2, j, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_lm16_blk<false>((device const block_ts_lm16 *)r1_ptr + ib, sx_flat, 0, m, g_base, j2, j, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            } else {
-+                if (has_r0) ts_metal_grouped_tq1_single<false>((device const block_tq1_0 *)r0_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+                if (has_r1) ts_metal_grouped_tq1_single<false>((device const block_tq1_0 *)r1_ptr + ib, sx_flat, m, tiisg, luts,
-+                    r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+            }
-+        }
-+    }
-+
-+    if (has_r0) {
-+        ts_metal_grouped_reduce_store(dst_raw, s_slot, s_tok, args.nb_d1, args.nb_d2, row0, m, tiisg,
-+            r0_acc0, r0_acc1, r0_acc2, r0_acc3, r0_acc4, r0_acc5, r0_acc6, r0_acc7);
-+    }
-+    if (has_r1) {
-+        ts_metal_grouped_reduce_store(dst_raw, s_slot, s_tok, args.nb_d1, args.nb_d2, row0 + 1, m, tiisg,
-+            r1_acc0, r1_acc1, r1_acc2, r1_acc3, r1_acc4, r1_acc5, r1_acc6, r1_acc7);
-+    }
-+}
-+
-+kernel void kernel_ts_moe_3gear_reduce_slots_f32(
-+        constant ggml_metal_kargs_ts_moe_3gear_grouped & args,
-+        device const char * scratch,
-+        device const char * sel_exps_raw,
-+        device const char * weights_raw,
-+        device       char * dst_raw,
-+        uint3 tgpig[[threadgroup_position_in_grid]],
-+        ushort tid[[thread_index_in_threadgroup]]) {
-+    const int64_t row = int64_t(tgpig.x) * 128 + int64_t(tid);
-+    const int64_t tok = int64_t(tgpig.y);
-+    if (row >= args.n_out || tok >= args.n_tok) {
-+        return;
-+    }
-+
-+    device const float * tmp = (device const float *)(scratch + args.off_tmp);
-+    const uint64_t tmp_tok_off = uint64_t(tok) * uint64_t(args.k_used) * uint64_t(args.n_out);
-+
-+    float out = 0.0f;
-+    for (int64_t slot = 0; slot < args.k_used; ++slot) {
-+        const int32_t exp_id = *(device const int32_t *)(sel_exps_raw + uint64_t(slot) * args.nb_i0 + uint64_t(tok) * args.nb_i1);
-+        const float   rw     = *(device const float   *)(weights_raw  + uint64_t(slot) * args.nb_w_slot + uint64_t(tok) * args.nb_w_tok);
-+        const float   y      = (exp_id >= 0 && exp_id < args.n_exp)
-+                               ? tmp[tmp_tok_off + uint64_t(slot) * uint64_t(args.n_out) + uint64_t(row)]
-+                               : 0.0f;
-+        out = (slot == 0) ? (y * rw) : fma(y, rw, out);
-+    }
-+    ((device float *)(dst_raw + uint64_t(tok) * args.nb_d1))[row] = out;
  }
  
- // ============================================================================
-@@ -1480,45 +2667,15 @@ kernel void kernel_ts_swiglu_r256_f32(
+@@ -1480,45 +1804,15 @@ kernel void kernel_ts_swiglu_r256_f32(
  // ============================================================================
  // Native GPU Provably Exact Cauchy-Schwarz SVD lm_head (GGML_OP_TS_SVD_LMHEAD)
  //   - 100% GPU, single-encoder native, ZERO host sync!
@@ -4525,7 +2348,7 @@ index 396b83e7c..14bd8bf63 100644
  static inline void ts_metal_get_scale_min_k4(int j, device const uint8_t * q, thread uint8_t & d_out, thread uint8_t & m_out) {
      if (j < 4) {
          d_out = q[j] & 63u;
-@@ -1652,116 +2809,115 @@ static inline float ts_metal_svd_exact_row_dot(
+@@ -1652,116 +1946,115 @@ static inline float ts_metal_svd_exact_row_dot(
      return simd_sum(acc);
  }
  
@@ -4720,7 +2543,7 @@ index 396b83e7c..14bd8bf63 100644
  template <int U_KIND>
  static inline void ts_metal_svd_scan_u_impl(
          constant ggml_metal_kargs_ts_svd_lmhead & args,
-@@ -1769,6 +2925,7 @@ static inline void ts_metal_svd_scan_u_impl(
+@@ -1769,6 +2062,7 @@ static inline void ts_metal_svd_scan_u_impl(
          device const half * rho_par,
          device const half * rho_perp,
          device       char * scratch,
@@ -4728,7 +2551,7 @@ index 396b83e7c..14bd8bf63 100644
          threadgroup float   * sz,
          threadgroup float   * sw_best_s,
          threadgroup int32_t * sw_best_v,
-@@ -1789,9 +2946,10 @@ static inline void ts_metal_svd_scan_u_impl(
+@@ -1789,9 +2083,10 @@ static inline void ts_metal_svd_scan_u_impl(
      }
      threadgroup_barrier(mem_flags::mem_threadgroup);
  
@@ -4742,7 +2565,7 @@ index 396b83e7c..14bd8bf63 100644
  
      const int64_t cta     = int64_t(tgpig.x);
      const int64_t v_start = (cta * int64_t(args.V)) / 256;
-@@ -1859,18 +3017,26 @@ static inline void ts_metal_svd_scan_u_impl(
+@@ -1859,18 +2154,26 @@ static inline void ts_metal_svd_scan_u_impl(
  
          const float sh_val = simd_sum(acc);
          if (tiisg == 0) {
@@ -4777,7 +2600,7 @@ index 396b83e7c..14bd8bf63 100644
      if (tiisg == 0) {
          sw_best_s[sgitg] = best_s;
          sw_best_v[sgitg] = best_v;
-@@ -1892,34 +3058,34 @@ static inline void ts_metal_svd_scan_u_impl(
+@@ -1892,34 +2195,34 @@ static inline void ts_metal_svd_scan_u_impl(
  
  kernel void kernel_ts_svd_scan_u_q4_0(
          constant ggml_metal_kargs_ts_svd_lmhead & args,
@@ -5077,7 +2900,7 @@ index 36624ba86..db1638c20 100644
  
      printf("test-arg-parser: test download functions\n\n");
 diff --git a/tests/test-tritspeed-v2-gpu.cpp b/tests/test-tritspeed-v2-gpu.cpp
-index 3316244b6..5af65baf6 100644
+index 3316244b6..5d542f7de 100644
 --- a/tests/test-tritspeed-v2-gpu.cpp
 +++ b/tests/test-tritspeed-v2-gpu.cpp
 @@ -916,7 +916,7 @@ static int run_backend_moe_3gear_case(
@@ -5101,8 +2924,8 @@ index 3316244b6..5af65baf6 100644
 -        if (run_backend_moe_3gear_case(backend, name, 2048, 512, 3, 8, 2, true,  true,  0, 1, 2, 1005u) != 0) return 1;
 +        // V2-14/V2-16: Native GGML_OP_TS_MOE_3GEAR parity:
 +        //   - B=1 fast path
-+        //   - T=3 MTP verify path (B=2..7 single-launch on CUDA & Metal, bit-exact vs B=1 + sentinels)
-+        //   - T=16 & T=24 grouped path (n_tok >= 8 CUDA / >= 16 Metal, paired 2-block NR=2 + odd-nb D=768/I=768 tail, bit-exact vs B=1!)
++        //   - T=3 MTP verify path (bit-exact vs B=1 + sentinels)
++        //   - T=16 & T=24 prefill batch sizes (+ odd-nb D=768/I=768 tail, bit-exact vs B=1!)
 +        //   - Qwen4 D=2048/I=512 (B=1, T=3, T=16), custom CB, subset gears
 +        if (run_backend_moe_3gear_case(backend, name, 512,  512, 3, 4,  1, true,  true,  0, 1, 2, 1001u) != 0) return 1;
 +        if (run_backend_moe_3gear_case(backend, name, 512,  512, 3, 4,  3, true,  true,  0, 1, 2, 1007u, true, true) != 0) return 1;
@@ -5182,7 +3005,7 @@ index 3316244b6..5af65baf6 100644
            dev_name, (long long)D, (long long)I, (long long)K_used, (long long)T,
            (int)include_tq1, (int)with_signs, diff_gu, diff_mid, diff_out);
 +
-+    // V2-16: Verify bit-exact parity between B>=2 grouped path and B=1 fast path on slices t=0, t=1, t=T-1!
++    // V2-16: Verify bit-exact parity between B>=2 multi-token batch and B=1 single-token on slices t=0, t=1, t=T-1!
 +    if (verify_b1_bit_exact && T >= 2) {
 +        const int64_t check_toks[3] = { 0, 1, T - 1 };
 +        const int n_check = (T >= 3) ? 3 : 2;
