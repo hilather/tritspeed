@@ -1,4 +1,4 @@
-From 0f8df983a59740f119b3c0cdc7e6c0185cb7cb26 Mon Sep 17 00:00:00 2001
+From 317cb4e04499b222571a6c6f562924ddd0405cd4 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 02:09:15 -0500
 Subject: [PATCH] V2-15: GB10 CUDA + Apple M6 Metal zero-spill SMEM MoE &
@@ -6,11 +6,12 @@ Subject: [PATCH] V2-15: GB10 CUDA + Apple M6 Metal zero-spill SMEM MoE &
 
 ---
  ggml/include/ggml.h                         |   26 +
+ ggml/src/ggml-backend.cpp                   |    1 +
  ggml/src/ggml-cpu/ggml-cpu.c                |    5 +
  ggml/src/ggml-cpu/ops.cpp                   |  204 +++
  ggml/src/ggml-cpu/ops.h                     |    1 +
  ggml/src/ggml-cuda/ggml-cuda.cu             |    6 +
- ggml/src/ggml-cuda/ts-cuda.cu               | 1744 +++++++++++++------
+ ggml/src/ggml-cuda/ts-cuda.cu               | 1748 +++++++++++++------
  ggml/src/ggml-cuda/ts-cuda.cuh              |    7 +
  ggml/src/ggml-metal/ggml-metal-device.cpp   |   26 +
  ggml/src/ggml-metal/ggml-metal-device.h     |    1 +
@@ -25,13 +26,13 @@ Subject: [PATCH] V2-15: GB10 CUDA + Apple M6 Metal zero-spill SMEM MoE &
  src/llama-ts-svd-lmhead.cpp                 |   99 +-
  src/llama-ts-svd-lmhead.h                   |   20 +-
  src/models/qwen4exp.cpp                     |   78 +-
- tests/test-tritspeed-v2-gpu.cpp             |  267 ++-
+ tests/test-tritspeed-v2-gpu.cpp             |  273 ++-
  tests/test-tritspeed-v2-runtime.cpp         |   12 +-
  tests/test-tritspeed-v2.cpp                 |    6 +-
- 23 files changed, 3450 insertions(+), 1051 deletions(-)
+ 24 files changed, 3460 insertions(+), 1052 deletions(-)
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 4830cf4..5aa8615 100644
+index 4830cf4a5..5aa86153e 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -444,6 +444,8 @@ extern "C" {
@@ -74,8 +75,20 @@ index 4830cf4..5aa8615 100644
      // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
      //
      // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 91b63bc95..d49ce802a 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2680,6 +2680,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
+         case GGML_OP_TOP_K:
+         case GGML_OP_ARGMAX:
+         case GGML_OP_CONV_2D:
++        case GGML_OP_TS_SVD_LMHEAD:
+             return true;
+         default:
+             return false;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 4b270ea..d5a7d82 100644
+index 4b270eaa2..d5a7d8258 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2317,6 +2317,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -98,7 +111,7 @@ index 4b270ea..d5a7d82 100644
                  n_tasks = 1;
              } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index dc6815d..69b8e83 100644
+index dc6815d8f..69b8e83d5 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -12310,6 +12310,210 @@ void ggml_compute_forward_ts_moe_3gear(
@@ -313,7 +326,7 @@ index dc6815d..69b8e83 100644
  
  void ggml_compute_forward_top_k_mask(
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index fa5edc2..4c1688e 100644
+index fa5edc20b..4c1688ea3 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
 @@ -109,6 +109,7 @@ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params
@@ -325,7 +338,7 @@ index fa5edc2..4c1688e 100644
  void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5b23493..c3cf489 100644
+index 5b23493d7..c3cf489af 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2963,6 +2963,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
@@ -349,7 +362,7 @@ index 5b23493..c3cf489 100644
              // Q is read as F32 (a BF16 Q is not supported yet)
              return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
-index cc21e58..6c34ee6 100644
+index cc21e5815..32d790f03 100644
 --- a/ggml/src/ggml-cuda/ts-cuda.cu
 +++ b/ggml/src/ggml-cuda/ts-cuda.cu
 @@ -3,6 +3,7 @@
@@ -1198,6 +1211,15 @@ index cc21e58..6c34ee6 100644
  }
  
  // ============================================================================
+@@ -1455,7 +1317,7 @@ static __device__ __forceinline__ void ts_mma_m16n8k16_bf16(
+ 
+ #if defined(BLACKWELL_MMA_AVAILABLE) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210) && (defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL))
+ // Guarded sm_120a/sm_121a Blackwell FP4 block-scaled MMA helper for TQ1_0 (exact e2m1 subset {-1, 0, +1})
+-static __device__ __forceinline__ void ts_mma_m16n8k64_mxf4_sm12x(
++[[maybe_unused]] static __device__ __forceinline__ void ts_mma_m16n8k64_mxf4_sm12x(
+         float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
+         uint32_t sfa, uint32_t sfb) {
+     asm volatile(
 @@ -2041,41 +1903,51 @@ bool ggml_cuda_ts_op_fwht_signed(
  
  // ============================================================================
@@ -1583,7 +1605,7 @@ index cc21e58..6c34ee6 100644
          const dim3 grid_dims(
              (unsigned int)((n_out + NWARPS * NR - 1) / (NWARPS * NR)),
              (unsigned int)MIN(n_tok, (int64_t)UINT16_MAX),
-@@ -2522,3 +2398,765 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+@@ -2522,3 +2398,767 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
  
      GGML_ABORT("%s: invalid GGML_OP_TS_MOE_3GEAR mode %d\n", __func__, mode);
  }
@@ -1673,8 +1695,9 @@ index cc21e58..6c34ee6 100644
 +        const int64_t nb = D / QK_K;
 +        for (int64_t ib = 0; ib < nb; ++ib) {
 +            const block_q4_K * b = blks + ib;
-+            const float d    = __half2float(b->d);
-+            const float dmin = __half2float(b->dmin);
++            const float2 dm  = __half22float2(b->dm);
++            const float d    = dm.x;
++            const float dmin = dm.y;
 +#pragma unroll
 +            for (int j = 0; j < 4; ++j) {
 +                uint8_t sc0, m0, sc1, m1;
@@ -1695,8 +1718,9 @@ index cc21e58..6c34ee6 100644
 +        const int64_t nb = D / QK_K;
 +        for (int64_t ib = 0; ib < nb; ++ib) {
 +            const block_q5_K * b = blks + ib;
-+            const float d    = __half2float(b->d);
-+            const float dmin = __half2float(b->dmin);
++            const float2 dm  = __half22float2(b->dm);
++            const float d    = dm.x;
++            const float dmin = dm.y;
 +            const uint8_t qhl = b->qh[lane];
 +#pragma unroll
 +            for (int j = 0; j < 4; ++j) {
@@ -2350,7 +2374,7 @@ index cc21e58..6c34ee6 100644
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cuh b/ggml/src/ggml-cuda/ts-cuda.cuh
-index bd9cd6a..9335a8f 100644
+index bd9cd6aa3..9335a8fc6 100644
 --- a/ggml/src/ggml-cuda/ts-cuda.cuh
 +++ b/ggml/src/ggml-cuda/ts-cuda.cuh
 @@ -117,3 +117,10 @@ void ggml_cuda_op_ts_moe_3gear(
@@ -2365,7 +2389,7 @@ index bd9cd6a..9335a8f 100644
 +
 +bool ggml_cuda_supports_ts_svd_lmhead(const ggml_tensor * op);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index 59f08e8..9e72714 100644
+index 59f08e8b0..9e727144c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -1820,6 +1820,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_3gear(ggm
@@ -2402,7 +2426,7 @@ index 59f08e8..9e72714 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k(ggml_metal_library_t lib, const ggml_tensor * op) {
      assert(op->op == GGML_OP_TOP_K);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index 7530e76..5ea8285 100644
+index 7530e76bd..5ea828583 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -156,6 +156,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_mul_mm
@@ -2414,7 +2438,7 @@ index 7530e76..5ea8285 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index d9793b0..c7b4c89 100644
+index d9793b0f5..c7b4c8968 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -2090,6 +2090,63 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
@@ -2482,7 +2506,7 @@ index d9793b0..c7b4c89 100644
              return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                  op->src[0]->type == op->type &&
 diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
-index de807e5..f00c3f0 100644
+index de807e509..f00c3f05a 100644
 --- a/ggml/src/ggml-metal/ggml-metal-impl.h
 +++ b/ggml/src/ggml-metal/ggml-metal-impl.h
 @@ -1417,6 +1417,30 @@ typedef struct {
@@ -2517,7 +2541,7 @@ index de807e5..f00c3f0 100644
      int64_t  ne0;
      float    start;
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index f7a6cce..646b154 100644
+index f7a6cce52..646b15485 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -364,6 +364,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
@@ -2727,7 +2751,7 @@ index f7a6cce..646b154 100644
      ggml_tensor * op = ctx->node(idx);
  
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
-index 6edfadd..f1948c0 100644
+index 6edfaddf3..f1948c016 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.h
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.h
 @@ -48,6 +48,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
@@ -2747,7 +2771,7 @@ index 6edfadd..f1948c0 100644
  int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index bcd70c7..0b776a4 100644
+index bcd70c797..0b776a4c1 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -319,6 +319,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
@@ -2762,7 +2786,7 @@ index bcd70c7..0b776a4 100644
              break;
      }
 diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
-index d033945..396b83e 100644
+index d033945c2..396b83e7c 100644
 --- a/ggml/src/ggml-metal/kernels/tritspeed.metal
 +++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
 @@ -146,406 +146,293 @@ static inline void ts_metal_dequant_lm16_block(
@@ -4657,7 +4681,7 @@ index d033945..396b83e 100644
 +    }
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 4b8484a..66b125b 100644
+index 4b8484a4e..66b125bed 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1170,9 +1170,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -4744,7 +4768,7 @@ index 4b8484a..66b125b 100644
  
  struct ggml_tensor * ggml_top_k_mask(
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 7a1ac9d..ae4fc19 100644
+index 7a1ac9d28..ae4fc1987 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1582,9 +1582,13 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
@@ -4822,7 +4846,7 @@ index 7a1ac9d..ae4fc19 100644
                  LLAMA_LOG_INFO("%s: loaded %s '%s' (V=%u, D=%u, r=%u, U=%s, topk=%d, minp=%.4f, temp=%.2f, dense_thresh=%d)\n",
                      __func__, label, spath.c_str(), svd->vocab_size, svd->hidden_dim, svd->rank,
 diff --git a/src/llama-ts-svd-lmhead.cpp b/src/llama-ts-svd-lmhead.cpp
-index 14040ed..feccf10 100644
+index 14040ed3f..feccf1040 100644
 --- a/src/llama-ts-svd-lmhead.cpp
 +++ b/src/llama-ts-svd-lmhead.cpp
 @@ -460,16 +460,27 @@ struct llama_ts_svd_workspace::impl {
@@ -4954,7 +4978,7 @@ index 14040ed..feccf10 100644
          const float * h,
          const struct ggml_tensor * w_exact,
 diff --git a/src/llama-ts-svd-lmhead.h b/src/llama-ts-svd-lmhead.h
-index 90b8d1b..c5d8564 100644
+index 90b8d1b9e..c5d85648c 100644
 --- a/src/llama-ts-svd-lmhead.h
 +++ b/src/llama-ts-svd-lmhead.h
 @@ -1,6 +1,7 @@
@@ -5004,7 +5028,7 @@ index 90b8d1b..c5d8564 100644
      LLAMA_API static std::shared_ptr<llama_ts_svd_workspace> create_workspace();
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 7b83f6a..129cdd8 100644
+index 7b83f6aa8..129cdd8ea 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1496,16 +1496,49 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -5114,7 +5138,7 @@ index 7b83f6a..129cdd8 100644
              res->ts_svd_ws = llama_ts_svd_lm_head::create_workspace();
          }
 diff --git a/tests/test-tritspeed-v2-gpu.cpp b/tests/test-tritspeed-v2-gpu.cpp
-index 8a43818..2595901 100644
+index 8a4381865..3316244b6 100644
 --- a/tests/test-tritspeed-v2-gpu.cpp
 +++ b/tests/test-tritspeed-v2-gpu.cpp
 @@ -918,6 +918,10 @@ static int run_backend_moe_3gear_case(
@@ -5141,7 +5165,20 @@ index 8a43818..2595901 100644
          ggml_backend_free(backend);
      }
  
-@@ -1557,13 +1567,268 @@ static int run_backend_moe_3gear_case(
+@@ -1347,6 +1357,12 @@ static int run_backend_fwht_reshape_signed_test(
+     ggml_tensor * t_dst = ggml_mul_mat(ctx, t_h, t_rsh);
+     ggml_mul_mat_set_hint(t_dst, GGML_HINT_SRC0_IS_HADAMARD);
+ 
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (!ggml_backend_dev_supports_op(dev, t_mul) || !ggml_backend_dev_supports_op(dev, t_dst)) {
++        ggml_free(ctx);
++        return 0;
++    }
++
+     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+     CHECK(buf != nullptr, "[%s] alloc failed for MUL->RESHAPE->FWHT", dev_name);
+     ggml_backend_tensor_set(t_h, H.data(), 0, H.size() * sizeof(float));
+@@ -1557,13 +1573,268 @@ static int run_backend_moe_3gear_case(
      ggml_backend_buffer_free(buf);
      ggml_free(ctx);
  
@@ -5412,7 +5449,7 @@ index 8a43818..2595901 100644
      printf("=== TritSpeed v2 PR 4 GPU Kernel & Cross-Backend Parity Suite ===\n");
      if (test_tq1_0_lut27_exhaustive() != 0)           return 1;
 diff --git a/tests/test-tritspeed-v2-runtime.cpp b/tests/test-tritspeed-v2-runtime.cpp
-index 71543f6..81a39eb 100644
+index 71543f6de..81a39eb7a 100644
 --- a/tests/test-tritspeed-v2-runtime.cpp
 +++ b/tests/test-tritspeed-v2-runtime.cpp
 @@ -1128,8 +1128,8 @@ static int test_6_adversarial_regressions(const fs::path & tmp_dir) {
@@ -5450,7 +5487,7 @@ index 71543f6..81a39eb 100644
                  for (uint32_t e = 2; e + 3 < n_experts; e += 6u) {
                      const int32_t sel[2] = { (int32_t) e, (int32_t) (e + 3u) };
 diff --git a/tests/test-tritspeed-v2.cpp b/tests/test-tritspeed-v2.cpp
-index 5dd2cd4..ea09bfa 100644
+index 5dd2cd4c2..ea09bfab6 100644
 --- a/tests/test-tritspeed-v2.cpp
 +++ b/tests/test-tritspeed-v2.cpp
 @@ -1,5 +1,3 @@

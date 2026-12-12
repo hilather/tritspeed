@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <atomic>
@@ -135,23 +136,43 @@ bool try_init_mtlio(ts_io_ctx_t* ctx, const char* path) {
             if (!ns_path) {
                 return false;
             }
-            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-            if (!dev) {
-                return false;
-            }
-            MTLIOCommandQueueDescriptor* qdesc = [[MTLIOCommandQueueDescriptor alloc] init];
-            qdesc.type = MTLIOCommandQueueTypeConcurrent;
-            qdesc.priority = MTLIOPriorityHigh;
-            NSError* err = nil;
-            id<MTLIOCommandQueue> queue = [dev newIOCommandQueueWithDescriptor:qdesc error:&err];
-            if (!queue || err) {
+            /* Share a single process-wide MTLDevice + MTLIOCommandQueue so repeated
+             * open/close cycles never exhaust macOS's 64-thread com.Metal.IOThreads GCD soft limit. */
+            static dispatch_once_t once_token;
+            static id<MTLDevice> shared_dev = nil;
+            static id<MTLIOCommandQueue> shared_queue = nil;
+            dispatch_once(&once_token, ^{
+                shared_dev = MTLCreateSystemDefaultDevice();
+                if (shared_dev) {
+                    MTLIOCommandQueueDescriptor* qdesc = [[MTLIOCommandQueueDescriptor alloc] init];
+                    qdesc.type = MTLIOCommandQueueTypeConcurrent;
+                    qdesc.priority = MTLIOPriorityHigh;
+                    NSError* qerr = nil;
+                    shared_queue = [shared_dev newIOCommandQueueWithDescriptor:qdesc error:&qerr];
+                    if (qerr) {
+                        shared_queue = nil;
+                    }
+                }
+            });
+            id<MTLDevice> dev = shared_dev;
+            id<MTLIOCommandQueue> queue = shared_queue;
+            if (!dev || !queue) {
                 return false;
             }
             NSURL* url = [NSURL fileURLWithPath:ns_path];
             if (!url) {
                 return false;
             }
-            id<MTLIOFileHandle> fh = [dev newIOHandleWithURL:url error:&err];
+            NSError* err = nil;
+            id<MTLIOFileHandle> fh = nil;
+            if (@available(macOS 14.0, *)) {
+                fh = [dev newIOFileHandleWithURL:url error:&err];
+            } else {
+                #pragma clang diagnostic push
+                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                fh = [dev newIOHandleWithURL:url error:&err];
+                #pragma clang diagnostic pop
+            }
             if (!fh || err) {
                 return false;
             }
