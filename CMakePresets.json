@@ -22,6 +22,7 @@
       "inherits": "tritspeed-base",
       "cacheVariables": {
         "GGML_NATIVE": "OFF",
+        "GGML_OPENMP": "OFF",
         "GGML_CUDA": "OFF",
         "GGML_METAL": "OFF",
         "GGML_VULKAN": "OFF",
