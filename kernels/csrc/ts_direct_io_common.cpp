@@ -1296,6 +1296,10 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
 
     const uint32_t io_a = ts_io_align_bytes(io_);
     const size_t hdr_read_len = std::max<size_t>(io_a, TS_SSD_ALIGN_V1);
+    if (hdr_read_len > UINT32_MAX) {
+        close();
+        return TS_IO_ERR_BAD_FORMAT;
+    }
     void* hdr_buf = ts_io_alloc_aligned(hdr_read_len, std::max<size_t>(io_a, TS_SSD_ALIGN));
     if (!hdr_buf) {
         close();
@@ -1398,7 +1402,15 @@ int TsesV2Reader::open(const char* tses_path, const ts_io_open_opts_t* io_opts) 
                     return TS_IO_ERR_BAD_FORMAT;
                 }
             }
-            if (e.expert_id + 1 > max_e) max_e = e.expert_id + 1;
+            if (e.expert_id == UINT32_MAX) {
+                close();
+                return TS_IO_ERR_BAD_FORMAT;
+            }
+            if (e.expert_id + 1u > max_e) max_e = e.expert_id + 1u;
+        }
+        if (entries_.size() > static_cast<size_t>(INT32_MAX)) {
+            close();
+            return TS_IO_ERR_BAD_FORMAT;
         }
         experts_per_layer_ = max_e;
         size_t flat_sz = 0;
