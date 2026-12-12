@@ -405,7 +405,7 @@ typedef struct {
     uint32_t len_plan;          /* offset  56..59:  byte length of rate plan */
     uint32_t reserved;          /* offset  60..63:  must be 0 in v2 */
     uint64_t off_q;             /* offset  64..71:  file offset to 128x128 FP32 eigenbasis Q (0 if absent) */
-    uint64_t off_tm;            /* offset  72..79:  file offset to uint8[n_rows] tier map */
+    uint64_t off_tm;            /* offset  72..79:  file offset to uint8[(n_rows+1)/2] 4-bit packed tier map */
     uint64_t off_ckpt;          /* offset  80..87:  file offset to uint64[] checkpoint offsets */
     uint64_t off_pay;           /* offset  88..95:  file offset to Layer 1 packed ternary payload */
     uint64_t len_pay;           /* offset  96..103: byte length of Layer 1 payload (>4 GiB safe) */
