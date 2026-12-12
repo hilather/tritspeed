@@ -1,8 +1,8 @@
-From 8f20921150d0b83c57468ce6f41f006a7e695584 Mon Sep 17 00:00:00 2001
+From 4359e21d77a36af90b87cb4e79e3bf0843746027 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 19:18:02 -0500
-Subject: [PATCH] tests: add test-tritspeed-v2 comprehensive C++ verification
- and E2E GGUF test suite
+Subject: [PATCH 12/12] tests: add test-tritspeed-v2 comprehensive C++
+ verification and E2E GGUF test suite
 
 ---
  tests/CMakeLists.txt        |    2 +
