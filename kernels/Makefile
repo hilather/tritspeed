@@ -2,6 +2,7 @@ CXX ?= g++
 NVCC ?= nvcc
 BUILD_DIR ?= build
 ARCH := $(shell uname -m)
+UNAME_S := $(shell uname -s)
 
 # On Ubuntu 24.04 (GCC 13) running on Cortex-X925/A725 (GB10), -march=native fails
 # to enable dotprod/i8mm/sve2/fp16/crc32. Probe /proc/cpuinfo and set explicit -march.
@@ -23,13 +24,37 @@ else
 endif
 
 CXXFLAGS ?= -O3 $(MARCH_FLAGS) -fPIC -shared -Wall -Wextra -Werror -Iinclude
+EXE_CXXFLAGS ?= -O3 $(MARCH_FLAGS) -Wall -Wextra -Werror -Iinclude
 OPENMP_FLAGS ?= -fopenmp
 PTHREAD_FLAGS ?= -pthread
 NVCCFLAGS ?= -O3 -std=c++17 -shared -Xcompiler -fPIC -Iinclude
 
+# Detect liburing on Linux for interrupt-driven IORING_OP_READ_FIXED direct I/O
+ifeq ($(UNAME_S),Linux)
+  HAS_LIBURING := $(shell test -f /usr/include/liburing.h && echo 1 || echo 0)
+  ifeq ($(HAS_LIBURING),1)
+    DIRECT_IO_DEFS := -DTS_HAVE_LIBURING=1
+    DIRECT_IO_LIBS := -luring -lpthread -lm
+  else
+    DIRECT_IO_DEFS := -DTS_HAVE_LIBURING=0
+    DIRECT_IO_LIBS := -lpthread -lm
+  endif
+  DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/ts_direct_io_linux_uring.cpp csrc/tsv5_ple2_reader.cpp
+else ifeq ($(UNAME_S),Darwin)
+  DIRECT_IO_DEFS :=
+  DIRECT_IO_LIBS := -framework Foundation -framework Metal -lpthread -lm
+  DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/ts_direct_io_apple_mtlio.mm csrc/tsv5_ple2_reader.cpp
+else
+  DIRECT_IO_DEFS :=
+  DIRECT_IO_LIBS := -lpthread -lm
+  DIRECT_IO_SRCS := csrc/ts_direct_io_common.cpp csrc/tsv5_ple2_reader.cpp
+endif
+
+DIRECT_IO_HDRS := include/tritspeed_common.h include/tritspeed_direct_io.h include/tritspeed_tsv5_ple2.h
+
 CPU_LIBS := $(BUILD_DIR)/libts_decode_cpu.so $(BUILD_DIR)/libts_matmul_cpu.so $(BUILD_DIR)/libts_ssd_store.so
 
-.PHONY: all cpu cuda clean
+.PHONY: all cpu cuda direct_io test_direct_io clean
 
 all: cpu
 
@@ -46,6 +71,17 @@ $(BUILD_DIR)/libts_matmul_cpu.so: csrc/matmul_cpu.cpp include/tritspeed_common.h
 
 $(BUILD_DIR)/libts_ssd_store.so: csrc/ssd_expert_store.cpp include/tritspeed_common.h include/tritspeed_ssd_store.h | $(BUILD_DIR)
 	$(CXX) -std=c++20 $(CXXFLAGS) $(PTHREAD_FLAGS) csrc/ssd_expert_store.cpp -o $@
+
+direct_io: $(BUILD_DIR)/libts_direct_io.so
+
+$(BUILD_DIR)/libts_direct_io.so: $(DIRECT_IO_SRCS) $(DIRECT_IO_HDRS) | $(BUILD_DIR)
+	$(CXX) -std=c++17 $(CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) $(DIRECT_IO_SRCS) -o $@ $(DIRECT_IO_LIBS)
+
+$(BUILD_DIR)/test_direct_io_s3fifo_ple: tests/test_direct_io_s3fifo_ple.cpp $(BUILD_DIR)/libts_direct_io.so $(DIRECT_IO_HDRS) | $(BUILD_DIR)
+	$(CXX) -std=c++17 $(EXE_CXXFLAGS) $(DIRECT_IO_DEFS) $(PTHREAD_FLAGS) tests/test_direct_io_s3fifo_ple.cpp -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lts_direct_io $(DIRECT_IO_LIBS) -o $@
+
+test_direct_io: $(BUILD_DIR)/test_direct_io_s3fifo_ple
+	./$(BUILD_DIR)/test_direct_io_s3fifo_ple
 
 cuda: $(BUILD_DIR)/libts_decode_cuda.so
 
