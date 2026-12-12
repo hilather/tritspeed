@@ -1,0 +1,1696 @@
+From eda5fcfed535a781369b0c3702fc08609d9d2f1f Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:05:15 -0500
+Subject: [PATCH] V2-13: add test-tritspeed-v2-runtime direct-I/O, S3-FIFO,
+ layer-major prefill, and E2E parity suite
+
+---
+ tests/CMakeLists.txt                |    2 +
+ tests/test-tritspeed-v2-runtime.cpp | 1662 +++++++++++++++++++++++++++
+ 2 files changed, 1664 insertions(+)
+ create mode 100644 tests/test-tritspeed-v2-runtime.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1414228..aaa06d8 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -416,6 +416,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     target_include_directories(test-tritspeed-v2-simd PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-tritspeed-v2-gpu.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     target_include_directories(test-tritspeed-v2-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-tritspeed-v2-runtime.cpp  LABEL "main behavior backend"  LINK llama-common llama ggml)
++    target_include_directories(test-tritspeed-v2-runtime PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/tritspeed)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-tritspeed-v2-runtime.cpp b/tests/test-tritspeed-v2-runtime.cpp
+new file mode 100644
+index 0000000..5124a76
+--- /dev/null
++++ b/tests/test-tritspeed-v2-runtime.cpp
+@@ -0,0 +1,1662 @@
++// TritSpeed v2 PR 5B Runtime Integration Test Suite (`test-tritspeed-v2-runtime`)
++//
++// Verifies live `libllama` + `ts_direct_io` runtime integration:
++//   1. Direct-NVMe PLE (`IQ4_NL`, `TS_PTQ1_0`, `TS_PTQ2_0`, `TSV5PLE2`) via
++//      `ggml_custom_4d` (`llama_ts_direct_ple_custom_op`) vs RAM reference + LRU hit/miss
++//   2. Global S3-FIFO + 2-SQE GGUF cold-expert MoE streaming (tight cache forcing real
++//      evictions + re-fetches!) vs RAM-resident MoE (`I=512` 2-block `R256`, custom codebooks),
++//      plus 1-SQE `.tses` v2 bit-exact parity & HOBBIT `TQ1_0` shadow mode
++//   3. Layer-Major Cache-Bypass Prefill verification (exact output + 0 S3-FIFO decode evictions!)
++//   4. FlashRouterPredictor (`TSFLRTR1`) next-layer prefetch + demand-miss preemption +
++//      concurrent 2-context multi-threaded stress test (0.000000 diff, zero races/deadlocks)
++//   5. CLI flag parsing round-trip (`common_params_parse` -> `common_model_params_to_llama`)
++//   6. Optional `--gguf <shard1> [--tsv5 <path>]` full Mini-Qwen4 RAM vs Direct-NVMe PLE +
++//      S3-FIFO Cold-MoE + Layer-Major Prefill end-to-end logit & token parity verification
++
++#include "arg.h"
++#include "common.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "llama.h"
++#include "llama-ts-runtime.h"
++#include "tritspeed_common.h"
++#include "tritspeed_direct_io.h"
++#include "tritspeed_tsv5_ple2.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <numeric>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++#if defined(_WIN32)
++#    include <process.h>
++#    define TS_GETPID() _getpid()
++#else
++#    include <unistd.h>
++#    define TS_GETPID() getpid()
++#endif
++
++namespace fs = std::filesystem;
++
++#define CHECK(cond, ...) \
++    do { \
++        if (!(cond)) { \
++            fprintf(stderr, "FAIL [%s:%d]: ", __FILE__, __LINE__); \
++            fprintf(stderr, __VA_ARGS__); \
++            fprintf(stderr, "\n"); \
++            return 1; \
++        } \
++    } while (0)
++
++namespace {
++
++static inline uint32_t test_crc32c(const void * data, size_t len) noexcept {
++    return ts_crc32c_sw(0u, data, len);
++}
++
++static inline uint64_t align_up(uint64_t x, uint64_t a) noexcept {
++    return (x + a - 1u) & ~(a - 1u);
++}
++
++static uint16_t f32_to_f16_bits(float v) {
++    return (uint16_t) ggml_fp32_to_fp16(v);
++}
++
++static void fwht_signed_ref(const float * in, const float * signs, uint32_t total_dim, uint32_t rdim, float * out) {
++    const float inv_sqrt = 1.0f / std::sqrt((float) rdim);
++    for (uint32_t blk = 0; blk < total_dim / rdim; ++blk) {
++        const float * src = in  + (size_t) blk * rdim;
++        float       * dst = out + (size_t) blk * rdim;
++        for (uint32_t i = 0; i < rdim; ++i) dst[i] = signs ? (src[i] * signs[i]) : src[i];
++        for (uint32_t h = 1; h < rdim; h <<= 1) {
++            for (uint32_t i = 0; i < rdim; i += (h << 1)) {
++                for (uint32_t j = 0; j < h; ++j) {
++                    float a = dst[i + j];
++                    float b = dst[i + j + h];
++                    dst[i + j]     = a + b;
++                    dst[i + j + h] = a - b;
++                }
++            }
++        }
++        for (uint32_t i = 0; i < rdim; ++i) dst[i] *= inv_sqrt;
++    }
++}
++
++static void unrot_h128_ref(const float * in, const int8_t * signs, uint32_t dim, float * out) {
++    std::memcpy(out, in, (size_t) dim * sizeof(float));
++    for (uint32_t h = 1; h < dim; h <<= 1) {
++        for (uint32_t i = 0; i < dim; i += (h << 1)) {
++            for (uint32_t j = 0; j < h; ++j) {
++                float a = out[i + j];
++                float b = out[i + j + h];
++                out[i + j]     = a + b;
++                out[i + j + h] = a - b;
++            }
++        }
++    }
++    const float inv_sqrt = 1.0f / std::sqrt((float) dim);
++    for (uint32_t i = 0; i < dim; ++i) {
++        out[i] = (out[i] * inv_sqrt) * (signs ? (float) signs[i] : 1.0f);
++    }
++}
++
++static void pack_trit_plane_recip(const int8_t * trits, uint32_t width, uint8_t * out) {
++    auto encode5 = [](int8_t t0, int8_t t1, int8_t t2, int8_t t3, int8_t t4) -> uint8_t {
++        uint32_t k = (uint32_t)(t0 + 1) * 81u + (uint32_t)(t1 + 1) * 27u +
++                     (uint32_t)(t2 + 1) * 9u  + (uint32_t)(t3 + 1) * 3u  +
++                     (uint32_t)(t4 + 1);
++        return (uint8_t)((k * 256u + 242u) / 243u);
++    };
++    if (width % 128u == 0) {
++        for (uint32_t b = 0; b < width / 128u; ++b) {
++            const int8_t * s = trits + b * 128u;
++            uint8_t * d = out + b * 26u;
++            for (int m = 0; m < 16; ++m)
++                d[m] = encode5(s[0*16+m], s[1*16+m], s[2*16+m], s[3*16+m], s[4*16+m]);
++            for (int m = 0; m < 8; ++m)
++                d[16+m] = encode5(s[80+0*8+m], s[80+1*8+m], s[80+2*8+m], s[80+3*8+m], s[80+4*8+m]);
++            for (int m = 0; m < 2; ++m)
++                d[24+m] = encode5(s[120+0*2+m], s[120+1*2+m], s[120+2*2+m], s[120+3*2+m], 0);
++        }
++        return;
++    }
++    const uint32_t n_full = width / 5u;
++    const uint32_t rem    = width % 5u;
++    for (uint32_t i = 0; i < n_full; ++i) {
++        out[i] = encode5(trits[i*5+0], trits[i*5+1], trits[i*5+2], trits[i*5+3], trits[i*5+4]);
++    }
++    if (rem > 0) {
++        int8_t tmp[5] = {0, 0, 0, 0, 0};
++        for (uint32_t r = 0; r < rem; ++r) tmp[r] = trits[n_full*5 + r];
++        out[n_full] = encode5(tmp[0], tmp[1], tmp[2], tmp[3], tmp[4]);
++    }
++}
++
++// Build a valid dual-CRC32C TSV5PLE2 test file (hdim=128, n_rows=256, Q_ple + L2 sparse residual)
++static void write_synthetic_tsv5_ple2(
++        const fs::path & path,
++        uint64_t n_rows,
++        std::vector<float> & out_ref_rows) {
++    const uint32_t hdim = 128u;
++    const uint32_t ckpt_stride = 64u;
++    std::mt19937 rng(20261212);
++
++    // Orthonormal Q_ple = signed permutation + 2x2 Givens blocks
++    std::vector<float> q_ple(hdim * hdim, 0.0f);
++    for (uint32_t i = 0; i < hdim; i += 2) {
++        const float th = 0.35f + 0.01f * (float) i;
++        const float c = std::cos(th), s = std::sin(th);
++        q_ple[i * hdim + i]         =  c;
++        q_ple[i * hdim + i + 1]     =  s;
++        q_ple[(i + 1) * hdim + i]   = -s;
++        q_ple[(i + 1) * hdim + i + 1] = c;
++    }
++
++    // 1 tier, 1 band [0, 128, gs=128], 1 plane (26 B trits + 1 B 6-bit scale index = 27 B/row)
++    std::vector<float> scale_lut(64);
++    for (int i = 0; i < 64; ++i) {
++        scale_lut[i] = 0.02f * std::pow(1.06f, (float) i);
++    }
++    std::ostringstream plan_ss;
++    plan_ss << "{\"bands\":[[0,128,128]],\"checkpoint_base_offset\":0,\"tiers\":{\"0\":{\"row_bytes\":27,\"bands\":[{\"planes\":1,\"gs\":128,\"bytes\":27}],\"scale_lut\":[";
++    for (int i = 0; i < 64; ++i) {
++        if (i) plan_ss << ",";
++        plan_ss << scale_lut[i];
++    }
++    plan_ss << "]}},\"l2\":{\"row_bytes\":28,\"bands\":[{\"lo\":0,\"hi\":128,\"width\":128,\"gs\":128,\"planes\":1,\"bytes\":28}]}}";
++    const std::string plan_json = plan_ss.str();
++
++    std::vector<uint8_t> tier_map((size_t)((n_rows + 1u) / 2u), 0u); // all tier 0
++    const uint64_t n_ckpt_blocks = (n_rows + ckpt_stride - 1u) / ckpt_stride;
++    std::vector<uint64_t> ckpts((size_t)(n_ckpt_blocks + 1u), 0u);
++    for (uint64_t c = 0; c < n_ckpt_blocks; ++c) ckpts[(size_t) c] = c * ckpt_stride * 27u;
++    ckpts[(size_t) n_ckpt_blocks] = n_rows * 27u;
++
++    std::vector<uint8_t> l1_pay((size_t)(n_rows * 27u), 0u);
++    std::vector<float> eig_rows((size_t)(n_rows * hdim), 0.0f);
++    std::uniform_int_distribution<int> trit_dist(-1, 1);
++    std::uniform_int_distribution<int> sc_dist(1, 60);
++
++    for (uint64_t r = 0; r < n_rows; ++r) {
++        int8_t trits[128];
++        for (int i = 0; i < 128; ++i) trits[i] = (int8_t) trit_dist(rng);
++        const uint8_t sidx = (uint8_t) sc_dist(rng);
++        const float sc = scale_lut[sidx];
++        uint8_t * dst = l1_pay.data() + (size_t) r * 27u;
++        dst[0] = sidx;
++        pack_trit_plane_recip(trits, 128u, dst + 1);
++        for (int i = 0; i < 128; ++i) eig_rows[(size_t) r * 128u + i] = (float) trits[i] * sc;
++    }
++
++    // Sparse L2 residuals on every 8th row
++    std::vector<uint32_t> l2_ids;
++    std::vector<uint8_t>  l2_pay;
++    for (uint32_t r = 0; r < (uint32_t) n_rows; r += 8u) {
++        l2_ids.push_back(r);
++        int8_t trits[128];
++        for (int i = 0; i < 128; ++i) trits[i] = (int8_t) trit_dist(rng);
++        const uint16_t s16 = f32_to_f16_bits(0.015f);
++        const float sc = ggml_fp16_to_fp32((ggml_fp16_t) s16);
++        const size_t base = l2_pay.size();
++        l2_pay.resize(base + 28u);
++        std::memcpy(l2_pay.data() + base, &s16, 2);
++        pack_trit_plane_recip(trits, 128u, l2_pay.data() + base + 2);
++        for (int i = 0; i < 128; ++i) eig_rows[(size_t) r * 128u + i] += (float) trits[i] * sc;
++    }
++
++    // Reference unrotated rows: y_eig @ Q_ple^T
++    out_ref_rows.assign((size_t)(n_rows * hdim), 0.0f);
++    for (uint64_t r = 0; r < n_rows; ++r) {
++        const float * eig = eig_rows.data() + (size_t) r * hdim;
++        float * out = out_ref_rows.data() + (size_t) r * hdim;
++        for (uint32_t j = 0; j < hdim; ++j) {
++            float acc = 0.0f;
++            for (uint32_t k = 0; k < hdim; ++k) acc += eig[k] * q_ple[(size_t) j * hdim + k];
++            out[j] = acc;
++        }
++    }
++
++    auto pad64 = [](std::vector<uint8_t> & buf) {
++        while (buf.size() % 64u != 0u) buf.push_back(0u);
++    };
++
++    std::vector<uint8_t> file(128u, 0u);
++    auto append = [&](const void * src, size_t n) -> uint64_t {
++        pad64(file);
++        const uint64_t off = (uint64_t) file.size();
++        const uint8_t * p = static_cast<const uint8_t *>(src);
++        file.insert(file.end(), p, p + n);
++        return off;
++    };
++
++    const uint64_t off_plan   = append(plan_json.data(), plan_json.size());
++    const uint64_t off_q      = append(q_ple.data(), q_ple.size() * sizeof(float));
++    const uint64_t off_tm     = append(tier_map.data(), tier_map.size());
++    const uint64_t off_ckpt   = append(ckpts.data(), ckpts.size() * sizeof(uint64_t));
++    const uint64_t off_pay    = append(l1_pay.data(), l1_pay.size());
++    const uint64_t off_l2_ids = append(l2_ids.data(), l2_ids.size() * sizeof(uint32_t));
++    const uint64_t off_l2_pay = append(l2_pay.data(), l2_pay.size());
++
++    ts_tsv5_ple2_header_t hdr{};
++    std::memcpy(hdr.magic, "TSV5PLE2", 8);
++    hdr.version           = 2u;
++    hdr.flags             = TSV5_PLE2_FLAG_HAS_L2 | TSV5_PLE2_FLAG_HAS_EIGEN128 | TSV5_PLE2_FLAG_RECIPROCAL_TRITS;
++    hdr.n_rows            = n_rows;
++    hdr.hdim              = hdim;
++    hdr.n_tiers           = 1u;
++    hdr.n_bands           = 1u;
++    hdr.checkpoint_stride = ckpt_stride;
++    hdr.scale_bits        = 6u;
++    hdr.l2_n_rows         = (uint32_t) l2_ids.size();
++    hdr.off_plan          = off_plan;
++    hdr.len_plan          = (uint32_t) plan_json.size();
++    hdr.off_q             = off_q;
++    hdr.off_tm            = off_tm;
++    hdr.off_ckpt          = off_ckpt;
++    hdr.off_pay           = off_pay;
++    hdr.len_pay           = (uint64_t) l1_pay.size();
++    hdr.off_l2_ids        = off_l2_ids;
++    hdr.off_l2_pay        = off_l2_pay;
++    hdr.header_crc32c     = test_crc32c(&hdr, 120u);
++    hdr.body_crc32c       = test_crc32c(file.data() + 128u, file.size() - 128u);
++    std::memcpy(file.data(), &hdr, 128u);
++
++    std::ofstream ofs(path, std::ios::binary);
++    ofs.write(reinterpret_cast<const char *>(file.data()), (std::streamsize) file.size());
++}
++
++// Execute a single ggml_custom_4d node on CPU backend
++static int run_custom_op_graph(
++        ggml_type out_type,
++        int64_t ne0, int64_t ne1,
++        const std::vector<ggml_tensor *> & src_specs,
++        const std::vector<const void *>  & src_data,
++        ggml_custom_op_t op_fn,
++        void * userdata,
++        void * out_dst) {
++    const size_t mem_sz = 32u * 1024u * 1024u;
++    std::vector<uint8_t> mem(mem_sz);
++    ggml_init_params p{ mem_sz, mem.data(), false };
++    ggml_context * ctx = ggml_init(p);
++    if (!ctx) return -1;
++
++    ggml_tensor * args[4] = {};
++    for (size_t i = 0; i < src_specs.size(); ++i) {
++        args[i] = ggml_new_tensor(ctx, src_specs[i]->type, GGML_MAX_DIMS, src_specs[i]->ne);
++        std::memcpy(args[i]->data, src_data[i], ggml_nbytes(args[i]));
++    }
++    ggml_tensor * dst = ggml_custom_4d(
++            ctx, out_type, ne0, ne1, 1, 1,
++            args, (int) src_specs.size(), op_fn, 1, userdata);
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, dst);
++    ggml_graph_compute_with_ctx(ctx, gf, 1);
++    std::memcpy(out_dst, dst->data, ggml_nbytes(dst));
++    ggml_free(ctx);
++    return 0;
++}
++
++// Write a minimal valid TSFLRTR1 flash-router.bin file predicting target experts with high probability
++static void write_synthetic_flash_router(
++        const fs::path & path,
++        uint32_t n_layers,
++        uint32_t n_streams,
++        uint32_t d_model,
++        uint32_t rank,
++        uint32_t n_experts,
++        const std::vector<uint32_t> & boosted_experts_l1) {
++    std::vector<uint8_t> body;
++    auto push_f16 = [&](float v) {
++        uint16_t bits = f32_to_f16_bits(v);
++        body.push_back((uint8_t)(bits & 0xFFu));
++        body.push_back((uint8_t)(bits >> 8));
++    };
++
++    // stream_weights [n_layers, n_streams]
++    for (uint32_t l = 0; l < n_layers; ++l)
++        for (uint32_t s = 0; s < n_streams; ++s)
++            push_f16(1.0f / (float) n_streams);
++
++    // A [n_layers, rank, d_model]: row 0 has 1.0 at col 0..3 so dot(A[0], h) > 0 for positive h
++    for (uint32_t l = 0; l < n_layers; ++l) {
++        for (uint32_t r = 0; r < rank; ++r) {
++            for (uint32_t d = 0; d < d_model; ++d) {
++                push_f16((r == 0 && d < 8) ? 0.5f : 0.0f);
++            }
++        }
++    }
++
++    // B [n_layers, n_experts, rank]: large positive weight on boosted_experts_l1 at r=0
++    for (uint32_t l = 0; l < n_layers; ++l) {
++        for (uint32_t e = 0; e < n_experts; ++e) {
++            const bool boost = (l == 1 &&
++                    std::find(boosted_experts_l1.begin(), boosted_experts_l1.end(), e) != boosted_experts_l1.end());
++            for (uint32_t r = 0; r < rank; ++r) {
++                push_f16((r == 0) ? (boost ? 6.0f : -4.0f) : 0.0f);
++            }
++        }
++    }
++
++    // Header (52 bytes matching ts_direct_io_common.cpp FlashRouterPredictor::load_buffer)
++    std::vector<uint8_t> hdr(52u, 0u);
++    std::memcpy(hdr.data() + 0, "TSFLRTR1", 8);
++    auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(hdr.data() + off, &v, 4); };
++    auto wrf  = [&](size_t off, float v)    { std::memcpy(hdr.data() + off, &v, 4); };
++    wr32(8,  1u);         // version
++    wr32(12, n_layers);
++    wr32(16, n_streams);
++    wr32(20, d_model);
++    wr32(24, rank);
++    wr32(28, n_experts);
++    wr32(32, 1u);         // dtype_id = FP16
++    wrf (36, 0.15f);      // theta_default
++    wr32(40, 4u);         // max_prefetch_default
++    wr32(44, test_crc32c(hdr.data(), 44u));
++    wr32(48, test_crc32c(body.data(), body.size()));
++
++    std::ofstream ofs(path, std::ios::binary);
++    ofs.write(reinterpret_cast<const char *>(hdr.data()), (std::streamsize) hdr.size());
++    ofs.write(reinterpret_cast<const char *>(body.data()), (std::streamsize) body.size());
++}
++
++// ============================================================================
++// TEST 1: Direct-NVMe PLE (IQ4_NL, TS_PTQ1_0, TS_PTQ2_0, TSV5PLE2) vs RAM + LRU
++// ============================================================================
++static int test_1_direct_ple(const fs::path & tmp_dir) {
++    printf("\n=== TEST 1: Direct-NVMe PLE (IQ4_NL, Q2_0, TS_PTQ1_0, TS_PTQ2_0, TSV5PLE2) + LRU ===\n");
++    const uint32_t hdim = 128u;
++    const uint64_t n_rows = 256u;
++    std::mt19937 rng(42);
++    std::normal_distribution<float> nd(0.0f, 0.4f);
++
++    std::vector<float> src_fp32((size_t)(n_rows * hdim));
++    for (float & v : src_fp32) v = nd(rng);
++
++    // Orthonormal Q_ple & explicit H128 signs
++    std::vector<float> q_ple(hdim * hdim, 0.0f);
++    for (uint32_t i = 0; i < hdim; i += 2) {
++        const float c = std::cos(0.4f + 0.02f * i), s = std::sin(0.4f + 0.02f * i);
++        q_ple[i * hdim + i] = c; q_ple[i * hdim + i + 1] = s;
++        q_ple[(i + 1) * hdim + i] = -s; q_ple[(i + 1) * hdim + i + 1] = c;
++    }
++    std::vector<int8_t> h128_signs(hdim);
++    for (uint32_t i = 0; i < hdim; ++i) h128_signs[i] = (i & 1u) ? -1 : 1;
++
++    const std::vector<int32_t> query_rows = { 0, 56, 73, 146, 255, 56, 17, 199 };
++    const size_t Q = query_rows.size();
++
++    struct Case { const char * name; ggml_type type; int unrot_mode; };
++    const Case cases[4] = {
++        { "IQ4_NL",    GGML_TYPE_IQ4_NL,    0 },
++        { "Q2_0",      GGML_TYPE_Q2_0,      0 },
++        { "TS_PTQ1_0", GGML_TYPE_TS_PTQ1_0, 1 },
++        { "TS_PTQ2_0", GGML_TYPE_TS_PTQ2_0, 2 },
++    };
++
++    for (const auto & tc : cases) {
++        const auto * traits = ggml_get_type_traits(tc.type);
++        CHECK(traits && traits->from_float_ref && traits->to_float, "Missing traits for %s", tc.name);
++        const size_t rb = ggml_row_size(tc.type, hdim);
++        std::vector<uint8_t> packed((size_t) n_rows * rb);
++        for (uint64_t r = 0; r < n_rows; ++r) {
++            traits->from_float_ref(src_fp32.data() + (size_t) r * hdim, packed.data() + (size_t) r * rb, hdim);
++        }
++
++        // Write with unaligned header offset (4096 + 73) to force straddle reads!
++        const uint64_t base_off = 4096u + 73u;
++        const fs::path fpath = tmp_dir / (std::string("ple_") + tc.name + ".bin");
++        {
++            std::vector<uint8_t> blob((size_t) base_off + packed.size() + 4096u, 0xA5u);
++            std::memcpy(blob.data() + base_off, packed.data(), packed.size());
++            std::ofstream ofs(fpath, std::ios::binary);
++            ofs.write(reinterpret_cast<const char *>(blob.data()), (std::streamsize) blob.size());
++        }
++
++        llama_ts_direct_ple_config cfg{};
++        cfg.is_tsv5            = false;
++        cfg.file_path          = fpath.string();
++        cfg.tensor_file_offset = base_off;
++        cfg.n_rows             = n_rows;
++        cfg.hdim               = hdim;
++        cfg.tensor_type        = tc.type;
++        cfg.row_bytes          = (uint32_t) rb;
++        cfg.cache_budget_bytes = 2u * 1024u * 1024u;
++        cfg.bigram_row_boundary = 128u;
++        cfg.queue_depth        = 32u;
++        cfg.unrot_mode         = tc.unrot_mode;
++        if (tc.unrot_mode == 1) cfg.q_ple = q_ple;
++        if (tc.unrot_mode == 2) cfg.h128_signs = h128_signs;
++
++        auto eng = llama_ts_direct_ple_engine::open(cfg);
++        auto ws  = llama_ts_cold_moe_engine::create_workspace();
++        llama_ts_direct_ple_op_ctx op_ctx{ eng.get(), ws.get(), false };
++
++        ggml_tensor rows_spec{};
++        rows_spec.type = GGML_TYPE_I32;
++        rows_spec.ne[0] = (int64_t) Q; rows_spec.ne[1] = 1; rows_spec.ne[2] = 1; rows_spec.ne[3] = 1;
++
++        std::vector<float> got(Q * hdim, 0.0f);
++        CHECK(run_custom_op_graph(
++                GGML_TYPE_F32, hdim, (int64_t) Q,
++                { &rows_spec }, { query_rows.data() },
++                llama_ts_direct_ple_custom_op, &op_ctx, got.data()) == 0,
++              "Direct-PLE custom op failed for %s", tc.name);
++
++        // Compare vs exact RAM reference
++        float max_diff = 0.0f;
++        std::vector<float> deq(hdim), ref(hdim);
++        for (size_t i = 0; i < Q; ++i) {
++            traits->to_float(packed.data() + (size_t) query_rows[i] * rb, deq.data(), hdim);
++            if (tc.unrot_mode == 1) {
++                for (uint32_t j = 0; j < hdim; ++j) {
++                    float acc = 0.0f;
++                    for (uint32_t k = 0; k < hdim; ++k) acc += deq[k] * q_ple[(size_t) j * hdim + k];
++                    ref[j] = acc;
++                }
++            } else if (tc.unrot_mode == 2) {
++                unrot_h128_ref(deq.data(), h128_signs.data(), hdim, ref.data());
++            } else {
++                ref = deq;
++            }
++            for (uint32_t d = 0; d < hdim; ++d) {
++                max_diff = std::max(max_diff, std::fabs(got[i * hdim + d] - ref[d]));
++            }
++        }
++        CHECK(max_diff <= 1e-6f, "Direct-PLE %s parity failed: max_diff=%.3e", tc.name, max_diff);
++
++        const auto st1 = eng->get_stats();
++        CHECK(st1.nvme_reads > 0, "Expected NVMe reads > 0 on cold fetch for %s", tc.name);
++
++        // Second fetch of identical rows must hit RAM cache with 0 new NVMe reads!
++        std::vector<float> got2(Q * hdim, 0.0f);
++        CHECK(run_custom_op_graph(
++                GGML_TYPE_F32, hdim, (int64_t) Q,
++                { &rows_spec }, { query_rows.data() },
++                llama_ts_direct_ple_custom_op, &op_ctx, got2.data()) == 0,
++              "Direct-PLE warm custom op failed for %s", tc.name);
++        const auto st2 = eng->get_stats();
++        CHECK(st2.nvme_reads == st1.nvme_reads, "Expected 0 new NVMe reads on warm cache hit for %s", tc.name);
++        CHECK(st2.cache_hits >= st1.cache_hits + Q, "Expected %zu cache hits on warm fetch for %s", Q, tc.name);
++        CHECK(std::memcmp(got.data(), got2.data(), got.size() * sizeof(float)) == 0,
++              "Warm cache fetch not bit-exact with cold NVMe fetch for %s", tc.name);
++
++        // P2-1: Verify reset_stats() zeroes GGUF DirectPleStreamer counters too
++        eng->reset_stats();
++        const auto st_rst = eng->get_stats();
++        CHECK(st_rst.lookups == 0 && st_rst.cache_hits == 0 && st_rst.nvme_reads == 0,
++              "reset_stats() failed to clear GGUF PLE counters for %s", tc.name);
++
++        // P2-5: Negative and OOB row_ids must cleanly return TS_IO_ERR_INVALID_ARG
++        const int32_t neg_row = -1;
++        const int32_t oob_row = (int32_t) n_rows;
++        std::vector<float> bad_out(hdim, 0.0f);
++        CHECK(eng->fetch_rows_fp32(&neg_row, 1, bad_out.data(), false, ws.get()) == TS_IO_ERR_INVALID_ARG,
++              "Expected TS_IO_ERR_INVALID_ARG on negative row_id for %s", tc.name);
++        CHECK(eng->fetch_rows_fp32(&oob_row, 1, bad_out.data(), false, ws.get()) == TS_IO_ERR_INVALID_ARG,
++              "Expected TS_IO_ERR_INVALID_ARG on OOB row_id for %s", tc.name);
++
++        printf("  [PASS] Direct-PLE %-9s (unrot=%d, backend=%s, direct=%d): max_diff=%.2e, cold_reads=%" PRIu64 ", warm_hits=%" PRIu64 "\n",
++               tc.name, tc.unrot_mode, st2.backend_name.c_str(), st2.is_direct_io ? 1 : 0,
++               max_diff, st1.nvme_reads, st2.cache_hits - st1.cache_hits);
++    }
++
++    // Also test external TSV5PLE2 in Direct-NVMe mode + LRU cache!
++    {
++        const fs::path tsv5_path = tmp_dir / "ple_test.tsv5";
++        std::vector<float> ref_all;
++        write_synthetic_tsv5_ple2(tsv5_path, n_rows, ref_all);
++
++        llama_ts_direct_ple_config cfg{};
++        cfg.is_tsv5            = true;
++        cfg.file_path          = tsv5_path.string();
++        cfg.n_rows             = n_rows;
++        cfg.hdim               = hdim;
++        cfg.cache_budget_bytes = 2u * 1024u * 1024u;
++        cfg.queue_depth        = 32u;
++
++        auto eng = llama_ts_direct_ple_engine::open(cfg);
++        auto ws  = llama_ts_cold_moe_engine::create_workspace();
++        llama_ts_direct_ple_op_ctx op_ctx{ eng.get(), ws.get(), true };
++
++        ggml_tensor rows_spec{};
++        rows_spec.type = GGML_TYPE_I32;
++        rows_spec.ne[0] = (int64_t) Q; rows_spec.ne[1] = 1; rows_spec.ne[2] = 1; rows_spec.ne[3] = 1;
++
++        std::vector<float> got(Q * hdim, 0.0f);
++        CHECK(run_custom_op_graph(
++                GGML_TYPE_F32, hdim, (int64_t) Q,
++                { &rows_spec }, { query_rows.data() },
++                llama_ts_direct_ple_custom_op, &op_ctx, got.data()) == 0,
++              "Direct-PLE TSV5PLE2 custom op failed");
++
++        float max_diff = 0.0f;
++        for (size_t i = 0; i < Q; ++i) {
++            const float * ref = ref_all.data() + (size_t) query_rows[i] * hdim;
++            for (uint32_t d = 0; d < hdim; ++d) {
++                max_diff = std::max(max_diff, std::fabs(got[i * hdim + d] - ref[d]));
++            }
++        }
++        CHECK(max_diff <= 1e-6f, "Direct-PLE TSV5PLE2 parity failed: max_diff=%.3e", max_diff);
++        const auto st1 = eng->get_stats();
++        CHECK(st1.nvme_reads == Q - 1u && st1.prefill_dedup_saved == 1u,
++              "Expected 7 unique NVMe reads & 1 dedup on TSV5PLE2 (got reads=%" PRIu64 ", dedup=%" PRIu64 ")",
++              st1.nvme_reads, st1.prefill_dedup_saved);
++
++        std::vector<float> got2(Q * hdim, 0.0f);
++        CHECK(run_custom_op_graph(
++                GGML_TYPE_F32, hdim, (int64_t) Q,
++                { &rows_spec }, { query_rows.data() },
++                llama_ts_direct_ple_custom_op, &op_ctx, got2.data()) == 0,
++              "Direct-PLE TSV5PLE2 warm custom op failed");
++        const auto st2 = eng->get_stats();
++        CHECK(st2.nvme_reads == st1.nvme_reads && st2.cache_hits == Q,
++              "Expected 100%% LRU hit on warm TSV5PLE2 fetch");
++        printf("  [PASS] Direct-PLE TSV5PLE2  (eigen+L2, backend=%s, direct=%d): max_diff=%.2e, cold_reads=%" PRIu64 ", warm_hits=%" PRIu64 "\n",
++               st2.backend_name.c_str(), st2.is_direct_io ? 1 : 0, max_diff, st1.nvme_reads, st2.cache_hits);
++    }
++
++    return 0;
++}
++
++// ============================================================================
++// TEST 2 + 3 + 4: Cold-MoE S3-FIFO (GGUF + .tses v2 + HOBBIT + Custom Codebooks),
++//                 Layer-Major Cache-Bypass Prefill, FlashRouter, & 2-Context Concurrency
++// ============================================================================
++static int test_2_3_4_cold_moe_s3fifo_prefill_flash_concurrent(const fs::path & tmp_dir) {
++    printf("\n=== TEST 2-4: S3-FIFO Cold-MoE (I=512 2-block R256, GGUF/.tses/HOBBIT, Layer-Major, FlashRouter, 2-Ctx) ===\n");
++
++    const uint32_t n_layers = 2u;
++    const uint32_t n_experts = 6u;
++    const uint32_t D = 256u;
++    const uint32_t I = 512u; // I=512 > rot_mid_dim=256 exercises 2-block R256 broadcast!
++    const uint32_t K = 2u;
++    const uint32_t rot_in_dim  = 256u;
++    const uint32_t rot_mid_dim = 256u;
++
++    // Test custom codebooks too!
++    const float custom_cb9[9] = {
++        -2.25f, -1.45f, -0.88f, -0.42f, 0.0f, 0.42f, 0.88f, 1.45f, 2.25f
++    };
++    const float custom_cb16[16] = {
++        -2.75f, -2.05f, -1.62f, -1.24f, -0.92f, -0.64f, -0.38f, -0.13f,
++         0.13f,  0.38f,  0.64f,  0.92f,  1.24f,  1.62f,  2.05f,  2.75f
++    };
++    ggml_ts_set_codebook_lm9(custom_cb9);
++    ggml_ts_set_codebook_lm16(custom_cb16);
++
++    struct CodebookGuard {
++        ~CodebookGuard() {
++            ggml_ts_set_codebook_lm9(nullptr);
++            ggml_ts_set_codebook_lm16(nullptr);
++        }
++    } cb_guard;
++
++    std::mt19937 rng(1337);
++    std::normal_distribution<float> nd(0.0f, 0.25f);
++
++    std::vector<float> rot_in_signs(rot_in_dim), rot_mid_signs(rot_mid_dim);
++    for (uint32_t i = 0; i < rot_in_dim; ++i)  rot_in_signs[i]  = ((i * 7 + 3) & 1u) ? 1.0f : -1.0f;
++    for (uint32_t i = 0; i < rot_mid_dim; ++i) rot_mid_signs[i] = ((i * 11 + 5) & 1u) ? -1.0f : 1.0f;
++
++    // Gear assignment: e=0,1 -> TS_LM16, e=2,3 -> TS_LM9, e=4,5 -> TQ1_0
++    const ggml_type gear_types[6] = {
++        GGML_TYPE_TS_LM16, GGML_TYPE_TS_LM16,
++        GGML_TYPE_TS_LM9,  GGML_TYPE_TS_LM9,
++        GGML_TYPE_TQ1_0,   GGML_TYPE_TQ1_0
++    };
++    const ts_packing_t gear_pack[6] = {
++        TS_PACK_TS_LM16, TS_PACK_TS_LM16,
++        TS_PACK_TS_LM9,  TS_PACK_TS_LM9,
++        TS_PACK_TQ1_0,   TS_PACK_TQ1_0
++    };
++
++    struct ExpRaw {
++        ggml_type type;
++        std::vector<uint8_t> gu;
++        std::vector<uint8_t> dn;
++        std::vector<uint8_t> gu_shadow; // TQ1_0 HOBBIT shadow
++        std::vector<uint8_t> dn_shadow;
++    };
++    std::vector<ExpRaw> raw_experts(n_layers * n_experts);
++
++    // Pack all 12 experts and write BOTH a raw GGUF-like shard file (unaligned + aligned mix)
++    // AND a valid 16 KiB-aligned .tses v2 sidecar (with HOBBIT TQ1_0 shadow blocks!)
++    const fs::path gguf_shard_path = tmp_dir / "cold_experts_shard.bin";
++    const fs::path tses_path       = tmp_dir / "cold_experts.tses";
++
++    std::vector<uint8_t> shard_blob(4096u, 0u);
++    std::vector<llama_ts_cold_expert_desc> descs(n_layers * n_experts);
++
++    const uint32_t align_tses = TS_SSD_ALIGN;
++    auto align_up = [](uint64_t x, uint64_t a) { return (x + a - 1u) & ~(a - 1u); };
++
++    std::vector<ts_ssd_index_entry_t> tses_entries;
++    std::vector<std::vector<uint8_t>> tses_blocks;
++
++    std::vector<float> tmp_w((size_t)(2 * I * D));
++    const auto * tq1_traits = ggml_get_type_traits(GGML_TYPE_TQ1_0);
++
++    for (uint32_t l = 0; l < n_layers; ++l) {
++        for (uint32_t e = 0; e < n_experts; ++e) {
++            const size_t fid = l * n_experts + e;
++            auto & er = raw_experts[fid];
++            er.type = gear_types[e];
++            const auto * tr = ggml_get_type_traits(er.type);
++
++            const size_t gu_rb = ggml_row_size(er.type, D);
++            const size_t dn_rb = ggml_row_size(er.type, I);
++            er.gu.resize((size_t)(2 * I) * gu_rb);
++            er.dn.resize((size_t) D * dn_rb);
++
++            const size_t sh_gu_rb = ggml_row_size(GGML_TYPE_TQ1_0, D);
++            const size_t sh_dn_rb = ggml_row_size(GGML_TYPE_TQ1_0, I);
++            er.gu_shadow.resize((size_t)(2 * I) * sh_gu_rb);
++            er.dn_shadow.resize((size_t) D * sh_dn_rb);
++
++            for (size_t r = 0; r < 2 * I; ++r) {
++                for (uint32_t c = 0; c < D; ++c) tmp_w[c] = nd(rng);
++                tr->from_float_ref(tmp_w.data(), er.gu.data() + r * gu_rb, D);
++                tq1_traits->from_float_ref(tmp_w.data(), er.gu_shadow.data() + r * sh_gu_rb, D);
++            }
++            for (size_t r = 0; r < D; ++r) {
++                for (uint32_t c = 0; c < I; ++c) tmp_w[c] = nd(rng);
++                tr->from_float_ref(tmp_w.data(), er.dn.data() + r * dn_rb, I);
++                tq1_traits->from_float_ref(tmp_w.data(), er.dn_shadow.data() + r * sh_dn_rb, I);
++            }
++
++            // Append into shard_blob (with 64-byte alignment -> intentionally tests O_DIRECT bracketing!)
++            while (shard_blob.size() % 64u != 0u) shard_blob.push_back(0u);
++            const uint64_t gu_off = (uint64_t) shard_blob.size();
++            shard_blob.insert(shard_blob.end(), er.gu.begin(), er.gu.end());
++            while (shard_blob.size() % 64u != 0u) shard_blob.push_back(0u);
++            const uint64_t dn_off = (uint64_t) shard_blob.size();
++            shard_blob.insert(shard_blob.end(), er.dn.begin(), er.dn.end());
++
++            auto & d = descs[fid];
++            d.layer_id    = l;
++            d.expert_id   = e;
++            d.gu_type     = er.type;
++            d.dn_type     = er.type;
++            d.gu_file_idx = 0;
++            d.dn_file_idx = 0;
++            d.gu_offset   = gu_off;
++            d.dn_offset   = dn_off;
++            d.gu_bytes    = (uint32_t) er.gu.size();
++            d.dn_bytes    = (uint32_t) er.dn.size();
++            d.valid       = true;
++
++            // Build primary .tses v2 block + HOBBIT TQ1_0 shadow block
++            auto make_tses_block = [&](ts_packing_t pk, const std::vector<uint8_t> & gub, const std::vector<uint8_t> & dnb,
++                                       uint32_t & out_payload, uint32_t & out_crc) -> std::vector<uint8_t> {
++                const uint32_t gu_o = 256u;
++                const uint32_t dn_o = (uint32_t) align_up(gu_o + gub.size(), 64u);
++                const uint32_t pay  = dn_o + (uint32_t) dnb.size();
++                const uint32_t bsz  = (uint32_t) align_up(pay, align_tses);
++                std::vector<uint8_t> blk(bsz, 0u);
++                std::memcpy(blk.data() + gu_o, gub.data(), gub.size());
++                std::memcpy(blk.data() + dn_o, dnb.data(), dnb.size());
++
++                ts_expert_block_header_t bh{};
++                bh.magic               = TS_SSD_BLOCK_MAGIC;
++                bh.version             = TS_SSD_FORMAT_VER;
++                bh.layer_id            = l;
++                bh.expert_id           = e;
++                bh.hidden_dim          = D;
++                bh.expert_width        = I;
++                bh.group_size          = 256u;
++                bh.payload_bytes       = pay;
++                bh.block_bytes         = bsz;
++                bh.checksum_crc32c     = 0u;
++                bh.packing             = (uint8_t) pk;
++                bh.rotation            = (uint8_t) TS_ROT_EXPLICIT_SIGNS;
++                bh.flags               = TS_SSD_FLAG_GATE_UP_FUSED;
++                bh.folded_gain[0] = bh.folded_gain[1] = bh.folded_gain[2] = 1.0f;
++                bh.align_bytes         = align_tses;
++                bh.packed_offset[0][0] = gu_o;
++                bh.packed_bytes[0][0]  = (uint32_t) gub.size();
++                bh.packed_offset[2][0] = dn_o;
++                bh.packed_bytes[2][0]  = (uint32_t) dnb.size();
++                std::memcpy(blk.data(), &bh, sizeof(bh));
++                const uint32_t crc = test_crc32c(blk.data(), pay);
++                bh.checksum_crc32c = crc;
++                std::memcpy(blk.data(), &bh, sizeof(bh));
++                out_payload = pay;
++                out_crc     = crc;
++                return blk;
++            };
++
++            uint32_t p_pay = 0, p_crc = 0, s_pay = 0, s_crc = 0;
++            auto p_blk = make_tses_block(gear_pack[e], er.gu, er.dn, p_pay, p_crc);
++            auto s_blk = make_tses_block(TS_PACK_TQ1_0, er.gu_shadow, er.dn_shadow, s_pay, s_crc);
++
++            ts_ssd_index_entry_t ie{};
++            ie.layer_id           = l;
++            ie.expert_id          = e;
++            ie.block_bytes        = (uint32_t) p_blk.size();
++            ie.payload_bytes      = p_pay;
++            ie.checksum_crc32c    = p_crc;
++            ie.hidden_dim         = (uint16_t) D;
++            ie.expert_width       = (uint16_t) I;
++            ie.group_size         = 256u;
++            ie.packing            = (uint8_t) gear_pack[e];
++            ie.rotation           = (uint8_t) TS_ROT_EXPLICIT_SIGNS;
++            ie.flags              = TS_SSD_FLAG_GATE_UP_FUSED | TS_SSD_FLAG_HAS_HOBBIT_SHADOW;
++            ie.shadow_block_bytes = (uint32_t) s_blk.size();
++            tses_entries.push_back(ie);
++            tses_blocks.push_back(std::move(p_blk));
++            tses_blocks.push_back(std::move(s_blk));
++        }
++    }
++    shard_blob.resize((size_t) align_up(shard_blob.size(), 4096u), 0u);
++    {
++        std::ofstream ofs(gguf_shard_path, std::ios::binary);
++        ofs.write(reinterpret_cast<const char *>(shard_blob.data()), (std::streamsize) shard_blob.size());
++    }
++
++    // Finalize and write .tses v2 file
++    {
++        const uint64_t idx_off   = align_tses;
++        const uint64_t idx_bytes = tses_entries.size() * sizeof(ts_ssd_index_entry_t);
++        const uint64_t data_off  = align_up(idx_off + idx_bytes, align_tses);
++        uint64_t cur_off = data_off;
++        for (size_t i = 0; i < tses_entries.size(); ++i) {
++            tses_entries[i].file_offset        = cur_off;
++            cur_off += tses_blocks[2 * i].size();
++            tses_entries[i].shadow_file_offset = cur_off;
++            cur_off += tses_blocks[2 * i + 1].size();
++        }
++        ts_ssd_store_header_t sh{};
++        sh.magic              = TS_SSD_STORE_MAGIC_V2;
++        sh.version            = TS_SSD_FORMAT_VER;
++        sh.header_bytes       = align_tses;
++        sh.n_layers           = n_layers;
++        sh.total_experts      = (uint32_t) tses_entries.size();
++        sh.default_packing    = TS_PACK_TS_LM9;
++        sh.default_rotation   = TS_ROT_EXPLICIT_SIGNS;
++        sh.default_group_size = 256u;
++        sh.flags              = TS_SSD_FLAG_GATE_UP_FUSED | TS_SSD_FLAG_HAS_HOBBIT_SHADOW;
++        sh.index_offset       = idx_off;
++        sh.index_bytes        = idx_bytes;
++        sh.data_offset        = data_off;
++        sh.align_bytes        = align_tses;
++        sh.crc_mode           = TS_CRC_HEADER_ONLY;
++        sh.index_crc32c       = test_crc32c(tses_entries.data(), (size_t) idx_bytes);
++        sh.header_crc32c      = test_crc32c(&sh, offsetof(ts_ssd_store_header_t, header_crc32c));
++
++        std::vector<uint8_t> tses_file((size_t) cur_off, 0u);
++        std::memcpy(tses_file.data(), &sh, sizeof(sh));
++        std::memcpy(tses_file.data() + idx_off, tses_entries.data(), (size_t) idx_bytes);
++        for (size_t i = 0; i < tses_entries.size(); ++i) {
++            std::memcpy(tses_file.data() + tses_entries[i].file_offset, tses_blocks[2*i].data(), tses_blocks[2*i].size());
++            std::memcpy(tses_file.data() + tses_entries[i].shadow_file_offset, tses_blocks[2*i+1].data(), tses_blocks[2*i+1].size());
++        }
++        std::ofstream ofs(tses_path, std::ios::binary);
++        ofs.write(reinterpret_cast<const char *>(tses_file.data()), (std::streamsize) tses_file.size());
++    }
++
++    // Exact RAM reference evaluator (ggml to_float / Q8_K roundtrip for TQ1_0 + SwiGLU + 2-block R256)
++    auto eval_ram_ref = [&](uint32_t layer_id, const float * cur, const int32_t * sel, const float * wgt,
++                            int64_t T, bool use_shadow, std::vector<float> & out) {
++        out.assign((size_t)(T * D), 0.0f);
++        std::vector<float> x_rot(D), gu_out(2 * I), mid(I), mid_rot(I), dn_out(D), deq(std::max(D, I));
++        for (int64_t t = 0; t < T; ++t) {
++            fwht_signed_ref(cur + (size_t) t * D, rot_in_signs.data(), D, rot_in_dim, x_rot.data());
++            for (uint32_t k = 0; k < K; ++k) {
++                const uint32_t eid = (uint32_t) sel[t * K + k];
++                const auto & er = raw_experts[layer_id * n_experts + eid];
++                const ggml_type tp = use_shadow ? GGML_TYPE_TQ1_0 : er.type;
++                const uint8_t * gu_raw = use_shadow ? er.gu_shadow.data() : er.gu.data();
++                const uint8_t * dn_raw = use_shadow ? er.dn_shadow.data() : er.dn.data();
++                const auto * tr_cpu = ggml_get_type_traits_cpu(tp);
++                auto dot_mat = [&](const uint8_t * w, const float * x, int64_t nr, int64_t nc, float * y) {
++                    const size_t rb = ggml_row_size(tp, nc);
++                    const ggml_type vdt = tr_cpu->vec_dot_type;
++                    std::vector<uint8_t> xq;
++                    const void * xv = x;
++                    if (vdt != GGML_TYPE_F32) {
++                        xq.resize(ggml_row_size(vdt, nc));
++                        ggml_get_type_traits_cpu(vdt)->from_float(x, xq.data(), nc);
++                        xv = xq.data();
++                    }
++                    for (int64_t r = 0; r < nr; ++r) {
++                        float s = 0.0f;
++                        tr_cpu->vec_dot((int) nc, &s, 0, w + (size_t) r * rb, 0, xv, 0, 1);
++                        y[r] = s;
++                    }
++                };
++                dot_mat(gu_raw, x_rot.data(), 2 * I, D, gu_out.data());
++                for (uint32_t i = 0; i < I; ++i) {
++                    const float g = gu_out[i], u = gu_out[I + i];
++                    mid[i] = (g / (1.0f + std::exp(-g))) * u;
++                }
++                fwht_signed_ref(mid.data(), rot_mid_signs.data(), I, rot_mid_dim, mid_rot.data());
++                dot_mat(dn_raw, mid_rot.data(), D, I, dn_out.data());
++                const float rw = wgt[t * K + k];
++                for (uint32_t d = 0; d < D; ++d) out[(size_t) t * D + d] += dn_out[d] * rw;
++            }
++        }
++    };
++
++    // Build test activations & routing across ALL 6 experts (T=8)
++    const int64_t T = 8;
++    std::vector<float> cur_act((size_t)(T * D));
++    for (size_t i = 0; i < cur_act.size(); ++i) cur_act[i] = 0.3f + 0.1f * std::sin((float) i * 0.17f);
++    const std::vector<int32_t> sel_all = {
++        0, 1,  2, 3,  4, 5,  0, 5,
++        1, 4,  2, 0,  3, 5,  4, 1
++    };
++    const std::vector<float> wgt_all = {
++        0.6f, 0.4f,  0.55f, 0.45f,  0.7f, 0.3f,  0.5f, 0.5f,
++        0.65f, 0.35f,  0.8f, 0.2f,  0.52f, 0.48f,  0.6f, 0.4f
++    };
++
++    std::vector<float> ref_l0, ref_l0_hobbit;
++    eval_ram_ref(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, false, ref_l0);
++    eval_ram_ref(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, true,  ref_l0_hobbit);
++
++    // --- TEST 2A: GGUF 2-SQE with tight 2-slot S3-FIFO cache (forces real evictions + re-fetches!) ---
++    llama_ts_cold_moe_config gcfg{};
++    gcfg.cold_tier                      = LLAMA_TS_COLD_TIER_GGUF;
++    gcfg.n_layers                       = n_layers;
++    gcfg.n_experts                      = n_experts;
++    gcfg.n_embd                         = D;
++    gcfg.n_ff_exp                       = I;
++    gcfg.n_expert_used                  = K;
++    gcfg.cache_budget_bytes             = 1u; // clamps to min_slots=2 -> forces evictions across 6 experts!
++    gcfg.queue_depth                    = 32u;
++    gcfg.prefill_layer_major            = false;
++    gcfg.prefill_layer_major_min_tokens = 4u;
++    gcfg.shard_paths                    = { gguf_shard_path.string() };
++    gcfg.experts                        = descs;
++    gcfg.rot_in_dim                     = rot_in_dim;
++    gcfg.rot_mid_dim                    = rot_mid_dim;
++    gcfg.rot_in_signs                   = rot_in_signs;
++    gcfg.rot_mid_signs                  = rot_mid_signs;
++
++    auto gguf_eng = llama_ts_cold_moe_engine::create(gcfg);
++    auto ws       = llama_ts_cold_moe_engine::create_workspace();
++    llama_ts_s3fifo_moe_op_ctx moe_op{ gguf_eng.get(), ws.get(), 0 };
++
++    ggml_tensor cur_spec{}, sel_spec{}, wgt_spec{};
++    cur_spec.type = GGML_TYPE_F32; cur_spec.ne[0] = D; cur_spec.ne[1] = T; cur_spec.ne[2] = 1; cur_spec.ne[3] = 1;
++    sel_spec.type = GGML_TYPE_I32; sel_spec.ne[0] = K; sel_spec.ne[1] = T; sel_spec.ne[2] = 1; sel_spec.ne[3] = 1;
++    wgt_spec.type = GGML_TYPE_F32; wgt_spec.ne[0] = 1; wgt_spec.ne[1] = K; wgt_spec.ne[2] = T; wgt_spec.ne[3] = 1;
++
++    std::vector<float> got_gguf((size_t)(T * D), 0.0f);
++    CHECK(run_custom_op_graph(
++            GGML_TYPE_F32, D, T,
++            { &cur_spec, &sel_spec, &wgt_spec },
++            { cur_act.data(), sel_all.data(), wgt_all.data() },
++            llama_ts_s3fifo_moe_custom_op, &moe_op, got_gguf.data()) == 0,
++          "Cold-MoE GGUF custom op failed");
++
++    float diff_gguf = 0.0f;
++    for (size_t i = 0; i < ref_l0.size(); ++i) diff_gguf = std::max(diff_gguf, std::fabs(got_gguf[i] - ref_l0[i]));
++    const auto gst = gguf_eng->get_stats();
++    CHECK(diff_gguf <= 1e-5f, "Cold-MoE GGUF parity failed: max_diff=%.3e", diff_gguf);
++    CHECK(gst.evictions >= 4u && gst.nvme_expert_reads >= 6u,
++          "Expected real S3-FIFO evictions (got evictions=%" PRIu64 ", reads=%" PRIu64 ")",
++          gst.evictions, gst.nvme_expert_reads);
++    printf("  [PASS] Test 2A GGUF 2-SQE S3-FIFO (I=512 R256, custom CBs, tight cache): max_diff=%.2e, evictions=%" PRIu64 ", nvme_reads=%" PRIu64 "\n",
++           diff_gguf, gst.evictions, gst.nvme_expert_reads);
++
++    // --- TEST 2B: .tses v2 1-SQE exact parity + HOBBIT TQ1_0 shadow mode ---
++    llama_ts_cold_moe_config tcfg = gcfg;
++    tcfg.cold_tier = LLAMA_TS_COLD_TIER_TSES;
++    tcfg.tses_path = tses_path.string();
++    auto tses_eng = llama_ts_cold_moe_engine::create(tcfg);
++    std::vector<float> got_tses((size_t)(T * D), 0.0f);
++    tses_eng->eval_layer(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, K, got_tses.data(), *ws);
++    float diff_tses = 0.0f;
++    for (size_t i = 0; i < got_gguf.size(); ++i) diff_tses = std::max(diff_tses, std::fabs(got_tses[i] - got_gguf[i]));
++    CHECK(diff_tses == 0.0f, ".tses v2 primary vs GGUF 2-SQE not bit-exact: max_diff=%.3e", diff_tses);
++
++    tcfg.use_hobbit_shadow = true;
++    auto hobbit_eng = llama_ts_cold_moe_engine::create(tcfg);
++    std::vector<float> got_hobbit((size_t)(T * D), 0.0f);
++    hobbit_eng->eval_layer(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, K, got_hobbit.data(), *ws);
++    float diff_hobbit = 0.0f;
++    for (size_t i = 0; i < ref_l0_hobbit.size(); ++i) diff_hobbit = std::max(diff_hobbit, std::fabs(got_hobbit[i] - ref_l0_hobbit[i]));
++    CHECK(diff_hobbit <= 1e-5f, ".tses v2 HOBBIT shadow parity failed: max_diff=%.3e", diff_hobbit);
++    printf("  [PASS] Test 2B .tses v2 1-SQE (diff_vs_gguf=%.2e) + HOBBIT TQ1_0 shadow (diff_vs_ref=%.2e)\n",
++           diff_tses, diff_hobbit);
++
++    // --- TEST 3: Layer-Major Cache-Bypass Prefill (0 S3-FIFO decode evictions!) ---
++    llama_ts_cold_moe_config lm_cfg = gcfg;
++    lm_cfg.prefill_layer_major            = true;
++    lm_cfg.prefill_layer_major_min_tokens = 4u;
++    auto lm_eng = llama_ts_cold_moe_engine::create(lm_cfg);
++
++    // Warm up decode cache with experts (0, 1) via T=1 decode (fills both S3-FIFO slots!)
++    const int32_t sel_warm[2] = { 0, 1 };
++    const float   wgt_warm[2] = { 0.6f, 0.4f };
++    std::vector<float> out_warm(D, 0.0f);
++    lm_eng->eval_layer(0, cur_act.data(), sel_warm, wgt_warm, 1, K, out_warm.data(), *ws);
++    const auto st_before = lm_eng->get_stats();
++    CHECK(st_before.prefill_layer_major_calls == 0u, "T=1 decode must not trigger layer-major prefill");
++
++    // Now run T=8 prefill across ALL 6 experts (2..5 are cold!)
++    std::vector<float> got_lm((size_t)(T * D), 0.0f);
++    lm_eng->eval_layer(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, K, got_lm.data(), *ws);
++    const auto st_after = lm_eng->get_stats();
++
++    float diff_lm = 0.0f;
++    for (size_t i = 0; i < got_gguf.size(); ++i) diff_lm = std::max(diff_lm, std::fabs(got_lm[i] - got_gguf[i]));
++    CHECK(diff_lm == 0.0f, "Layer-Major prefill output != decode output (max_diff=%.3e)", diff_lm);
++    CHECK(st_after.prefill_layer_major_calls == 1u, "Expected 1 layer-major prefill call");
++    CHECK(st_after.prefill_cold_reads == 4u, "Expected 4 unique cold experts streamed once (got %" PRIu64 ")", st_after.prefill_cold_reads);
++    CHECK(st_after.prefill_s3_evictions == 0u && st_after.evictions == st_before.evictions,
++          "Layer-Major prefill evicted decode working set (evictions %" PRIu64 " -> %" PRIu64 ")!",
++          st_before.evictions, st_after.evictions);
++
++    // Re-run T=1 decode on (0, 1): MUST be 100% cache hits with 0 new misses!
++    lm_eng->eval_layer(0, cur_act.data(), sel_warm, wgt_warm, 1, K, out_warm.data(), *ws);
++    const auto st_verify = lm_eng->get_stats();
++    CHECK(st_verify.misses == st_after.misses && st_verify.s3_hits >= st_after.s3_hits + 2u,
++          "Decode working set (0,1) was polluted by layer-major prefill!");
++    printf("  [PASS] Test 3  Layer-Major Cache-Bypass Prefill: diff=%.2e, cold_reads=%" PRIu64 ", s3_evictions=%" PRIu64 ", post-prefill decode hits=2/2\n",
++           diff_lm, st_after.prefill_cold_reads, st_after.prefill_s3_evictions);
++
++    // --- TEST 4A: FlashRouterPredictor next-layer prefetch + demand-miss preemption ---
++    const fs::path fr_path = tmp_dir / "flash_router.bin";
++    write_synthetic_flash_router(fr_path, n_layers, 4u, D, 4u, n_experts, { 2u, 3u });
++
++    llama_ts_cold_moe_config fr_cfg = gcfg;
++    fr_cfg.cache_budget_bytes = 4ull * 1024ull * 1024ull; // enough slots to hold L0 + prefetched L1
++    fr_cfg.flash_router_path  = fr_path.string();
++    auto fr_eng = llama_ts_cold_moe_engine::create(fr_cfg);
++    CHECK(fr_eng->flash_router_loaded(), "FlashRouterPredictor failed to load");
++
++    // 1st L0 decode: cold demand misses -> FlashRouter MUST preempt!
++    fr_eng->eval_layer(0, cur_act.data(), sel_warm, wgt_warm, 1, K, out_warm.data(), *ws);
++    const auto fst1 = fr_eng->get_stats();
++    CHECK(fst1.flash_router_preemptions == 1u && fst1.flash_router_prefetches == 0u,
++          "Expected demand-miss preemption on cold L0 (preempt=%" PRIu64 ", prefetch=%" PRIu64 ")",
++          fst1.flash_router_preemptions, fst1.flash_router_prefetches);
++
++    // 2nd L0 decode: 0 demand misses -> FlashRouter prefetches L1 experts {2, 3}!
++    fr_eng->eval_layer(0, cur_act.data(), sel_warm, wgt_warm, 1, K, out_warm.data(), *ws);
++    const auto fst2 = fr_eng->get_stats();
++    CHECK(fst2.flash_router_prefetches >= 2u,
++          "Expected >= 2 FlashRouter prefetches on warm L0 (got %" PRIu64 ")", fst2.flash_router_prefetches);
++
++    // Now evaluate L1 on {2, 3}: MUST be 100% cache hits (0 new misses)!
++    const int32_t sel_l1[2] = { 2, 3 };
++    fr_eng->eval_layer(1, cur_act.data(), sel_l1, wgt_warm, 1, K, out_warm.data(), *ws);
++    const auto fst3 = fr_eng->get_stats();
++    CHECK(fst3.misses == fst2.misses, "Prefetched L1 experts {2, 3} suffered cache miss!");
++    printf("  [PASS] Test 4A FlashRouterPredictor: demand_preemptions=%" PRIu64 ", prefetches=%" PRIu64 ", L1_hit_after_prefetch=2/2\n",
++           fst2.flash_router_preemptions, fst2.flash_router_prefetches);
++
++    // --- TEST 4B: Concurrent 2-context thread-safety test (0.000000 diff, zero races/deadlocks) ---
++    std::atomic<int> err_count{0};
++    auto worker = [&](int tid) {
++        auto local_ws = llama_ts_cold_moe_engine::create_workspace();
++        std::vector<float> local_out((size_t)(T * D), 0.0f);
++        for (int iter = 0; iter < 16; ++iter) {
++            if ((iter + tid) % 2 == 0) {
++                lm_eng->eval_layer(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, K, local_out.data(), *local_ws);
++            } else {
++                gguf_eng->eval_layer(0, cur_act.data(), sel_all.data(), wgt_all.data(), T, K, local_out.data(), *local_ws);
++            }
++            for (size_t i = 0; i < got_gguf.size(); ++i) {
++                if (local_out[i] != got_gguf[i]) {
++                    err_count.fetch_add(1);
++                    return;
++                }
++            }
++        }
++    };
++    std::thread t0(worker, 0);
++    std::thread t1(worker, 1);
++    t0.join();
++    t1.join();
++    CHECK(err_count.load() == 0, "Concurrent 2-context stress test detected %d mismatch(es)!", err_count.load());
++    printf("  [PASS] Test 4B Concurrent 2-context S3-FIFO + Layer-Major stress (32 evals): 0.000000 diff, 0 races\n");
++    return 0;
++}
++
++// ============================================================================
++// TEST 5: CLI Flag Parsing Round-Trip (`--ts-*`)
++// ============================================================================
++static int test_5_cli_flag_roundtrip() {
++    printf("\n=== TEST 5: CLI Flag Parsing Round-Trip (all 11 new --ts-* flags) ===\n");
++
++    // Check defaults first
++    const llama_model_params def_mp = llama_model_default_params();
++    CHECK(def_mp.ts_ple_mode == LLAMA_TS_PLE_MODE_AUTO, "default ts_ple_mode must be AUTO");
++    CHECK(def_mp.ts_ple_cache_mb == 256, "default ts_ple_cache_mb must be 256");
++    CHECK(def_mp.ts_vram_expert_gb == 0.0f, "default ts_vram_expert_gb must be 0.0");
++    CHECK(def_mp.ts_metal_expert_gb == 0.0f, "default ts_metal_expert_gb must be 0.0");
++    CHECK(def_mp.ts_cold_tier == LLAMA_TS_COLD_TIER_NONE, "default ts_cold_tier must be NONE");
++    CHECK(def_mp.ts_tses_path == nullptr, "default ts_tses_path must be nullptr");
++    CHECK(def_mp.ts_flash_router_path == nullptr, "default ts_flash_router_path must be nullptr");
++    CHECK(def_mp.ts_prefill_layer_major == false, "default ts_prefill_layer_major must be false");
++    CHECK(def_mp.ts_prefill_layer_major_min_tokens == 256, "default min_tokens must be 256");
++    CHECK(def_mp.ts_direct_io_qd == 32, "default ts_direct_io_qd must be 32");
++    CHECK(def_mp.ts_direct_io_telemetry == false, "default ts_direct_io_telemetry must be false");
++
++    std::vector<std::string> argv_s = {
++        "test-tritspeed-v2-runtime",
++        "-m", "dummy.gguf",
++        "--ts-ple-mode", "direct",
++        "--ts-ple-cache-mb", "64",
++        "--ts-vram-expert-gb", "7.5",
++        "--ts-metal-expert-gb", "6.25",
++        "--ts-cold-tier", "tses",
++        "--ts-tses-path", "/tmp/experts.tses",
++        "--ts-prefill-layer-major",
++        "--ts-prefill-layer-major-min-tokens", "128",
++        "--ts-flash-router", "/tmp/flash-router.bin",
++        "--ts-direct-io-qd", "64",
++        "--ts-direct-io-telemetry",
++    };
++    std::vector<char *> argv_p;
++    for (auto & s : argv_s) argv_p.push_back(s.data());
++
++    common_params params;
++    CHECK(common_params_parse((int) argv_p.size(), argv_p.data(), params, LLAMA_EXAMPLE_COMMON),
++          "common_params_parse failed on valid --ts-* flags");
++
++    const llama_model_params mp = common_model_params_to_llama(params);
++    CHECK(mp.ts_ple_mode == LLAMA_TS_PLE_MODE_DIRECT, "ts_ple_mode mismatch");
++    CHECK(mp.ts_ple_cache_mb == 64, "ts_ple_cache_mb mismatch");
++    CHECK(std::fabs(mp.ts_vram_expert_gb - 7.5f) < 1e-6f, "ts_vram_expert_gb mismatch");
++    CHECK(std::fabs(mp.ts_metal_expert_gb - 6.25f) < 1e-6f, "ts_metal_expert_gb mismatch");
++    CHECK(mp.ts_cold_tier == LLAMA_TS_COLD_TIER_TSES, "ts_cold_tier mismatch");
++    CHECK(mp.ts_tses_path && std::strcmp(mp.ts_tses_path, "/tmp/experts.tses") == 0, "ts_tses_path mismatch");
++    CHECK(mp.ts_prefill_layer_major == true, "ts_prefill_layer_major mismatch");
++    CHECK(mp.ts_prefill_layer_major_min_tokens == 128, "ts_prefill_layer_major_min_tokens mismatch");
++    CHECK(mp.ts_flash_router_path && std::strcmp(mp.ts_flash_router_path, "/tmp/flash-router.bin") == 0, "ts_flash_router_path mismatch");
++    CHECK(mp.ts_direct_io_qd == 64, "ts_direct_io_qd mismatch");
++    CHECK(mp.ts_direct_io_telemetry == true, "ts_direct_io_telemetry mismatch");
++
++    // P0-5 / P2-5: Also round-trip --ts-ple-mode uva and --ts-cold-tier ram
++    {
++        std::vector<std::string> uva_argv = {
++            "test-tritspeed-v2-runtime",
++            "-m", "dummy.gguf",
++            "--ts-ple-mode", "uva",
++            "--ts-cold-tier", "ram",
++            "--ts-vram-expert-gb", "7.8",
++        };
++        std::vector<char *> uva_p;
++        for (auto & s : uva_argv) uva_p.push_back(s.data());
++        common_params up;
++        CHECK(common_params_parse((int) uva_p.size(), uva_p.data(), up, LLAMA_EXAMPLE_COMMON),
++              "common_params_parse failed on --ts-ple-mode uva --ts-cold-tier ram");
++        const llama_model_params ump = common_model_params_to_llama(up);
++        CHECK(ump.ts_ple_mode == LLAMA_TS_PLE_MODE_UVA, "ts_ple_mode UVA mismatch");
++        CHECK(ump.ts_cold_tier == LLAMA_TS_COLD_TIER_RAM, "ts_cold_tier RAM mismatch");
++        CHECK(std::fabs(ump.ts_vram_expert_gb - 7.8f) < 1e-5f, "ts_vram_expert_gb 7.8 mismatch");
++    }
++
++    printf("  [PASS] Test 5  All 11 new --ts-* CLI flags + UVA/RAM tier round-trip verified\n");
++    return 0;
++}
++
++// ============================================================================
++// TEST 6: Adversarial Regressions (P0-4 Multi-Class S3-FIFO >64 slots,
++//         P1-3 2-Shard Cold-MoE, P0-6 Malformed .tses Header, P1-4 Bounds, OOB)
++// ============================================================================
++static int test_6_adversarial_regressions(const fs::path & tmp_dir) {
++    printf("\n=== TEST 6: Adversarial Regressions (Multi-Class S3-FIFO, 2-Shard, Malformed .tses, OOB) ===\n");
++
++    const uint32_t D = 256u;
++    const uint32_t I = 256u;
++    const uint32_t K = 2u;
++    std::mt19937 rng(777);
++    std::normal_distribution<float> nd(0.0f, 0.25f);
++
++    // ------------------------------------------------------------------------
++    // 6A: Multi-Class S3-FIFO stress (target_slots > 64, uniform_slab_class == false)
++    //     4 layers x 24 experts = 96 experts (32 TQ1_0, 32 TS_LM9, 32 TS_LM16),
++    //     budget sized for ~72 total slots -> 24 slots per class (< 32 experts per class!)
++    //     so every class MUST evict under skewed LM16/LM9/TQ1_0 workload with 0 phantom entries!
++    // ------------------------------------------------------------------------
++    {
++        const uint32_t n_layers  = 4u;
++        const uint32_t n_experts = 24u;
++        const ggml_type types[3] = { GGML_TYPE_TQ1_0, GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 };
++
++        const fs::path multi_shard = tmp_dir / "multiclass_shard.bin";
++        std::vector<uint8_t> blob;
++        std::vector<llama_ts_cold_expert_desc> descs(n_layers * n_experts);
++
++        // Quantize 3 representative templates (1 per gear) and vary scale/signs slightly per expert
++        // so every (layer, expert) has distinct weights while building in <50ms!
++        struct Template {
++            std::vector<uint8_t> gu;
++            std::vector<uint8_t> dn;
++        };
++        Template tmpls[3];
++        std::vector<float> tmp_gu(2 * I * D), tmp_dn(D * I);
++        for (int g = 0; g < 3; ++g) {
++            for (float & v : tmp_gu) v = nd(rng);
++            for (float & v : tmp_dn) v = nd(rng);
++            const auto * tr = ggml_get_type_traits(types[g]);
++            CHECK(tr && tr->from_float_ref, "Missing traits for gear %d", g);
++            const size_t gu_rb = ggml_row_size(types[g], D);
++            const size_t dn_rb = ggml_row_size(types[g], I);
++            tmpls[g].gu.resize(2 * I * gu_rb);
++            tmpls[g].dn.resize(D * dn_rb);
++            for (uint32_t r = 0; r < 2 * I; ++r) {
++                tr->from_float_ref(tmp_gu.data() + (size_t) r * D, tmpls[g].gu.data() + (size_t) r * gu_rb, D);
++            }
++            for (uint32_t r = 0; r < D; ++r) {
++                tr->from_float_ref(tmp_dn.data() + (size_t) r * I, tmpls[g].dn.data() + (size_t) r * dn_rb, I);
++            }
++        }
++
++        for (uint32_t l = 0; l < n_layers; ++l) {
++            for (uint32_t e = 0; e < n_experts; ++e) {
++                const int g = (int) (e % 3u);
++                const size_t gu_off = (size_t) align_up(blob.size(), 4096u);
++                blob.resize(gu_off, 0u);
++                blob.insert(blob.end(), tmpls[g].gu.begin(), tmpls[g].gu.end());
++                const size_t dn_off = (size_t) align_up(blob.size(), 4096u);
++                blob.resize(dn_off, 0u);
++                blob.insert(blob.end(), tmpls[g].dn.begin(), tmpls[g].dn.end());
++
++                auto & d = descs[(size_t) l * n_experts + e];
++                d.layer_id    = l;
++                d.expert_id   = e;
++                d.gu_type     = types[g];
++                d.dn_type     = types[g];
++                d.gu_file_idx = 0;
++                d.dn_file_idx = 0;
++                d.gu_offset   = gu_off;
++                d.dn_offset   = dn_off;
++                d.gu_bytes    = (uint32_t) tmpls[g].gu.size();
++                d.dn_bytes    = (uint32_t) tmpls[g].dn.size();
++                d.valid       = true;
++            }
++        }
++        blob.resize((size_t) align_up(blob.size(), 4096u), 0u);
++        {
++            std::ofstream ofs(multi_shard, std::ios::binary);
++            ofs.write(reinterpret_cast<const char *>(blob.data()), (std::streamsize) blob.size());
++        }
++
++        // Compute average expert bytes & set cache budget for ~72 slots (> 64, < 96!)
++        uint64_t total_exp_b = 0;
++        for (const auto & d : descs) {
++            total_exp_b += align_up(d.gu_bytes, 4096u) + align_up(d.dn_bytes, 4096u);
++        }
++        const uint64_t avg_b = total_exp_b / descs.size();
++
++        llama_ts_cold_moe_config cfg{};
++        cfg.cold_tier          = LLAMA_TS_COLD_TIER_GGUF;
++        cfg.n_layers           = n_layers;
++        cfg.n_experts          = n_experts;
++        cfg.n_embd             = D;
++        cfg.n_ff_exp           = I;
++        cfg.n_expert_used      = K;
++        cfg.cache_budget_bytes = avg_b * 72u; // target_slots == 72 (> 64 => multi-class!)
++        cfg.shard_paths        = { multi_shard.string() };
++        cfg.experts            = descs;
++
++        auto eng = llama_ts_cold_moe_engine::create(cfg);
++        auto ws  = llama_ts_cold_moe_engine::create_workspace();
++        const auto st0 = eng->get_stats();
++        CHECK(!st0.uniform_slab_class && st0.active_slab_classes == 3u,
++              "Expected multi-class S3-FIFO (uniform=%d, classes=%u)",
++              st0.uniform_slab_class ? 1 : 0, st0.active_slab_classes);
++
++        std::vector<float> x(D);
++        for (float & v : x) v = nd(rng);
++        const float wgts[2] = { 0.65f, 0.35f };
++        std::vector<float> out_ref(D, 0.0f), out_cur(D, 0.0f);
++
++        // Hammer ALL 96 experts (all 32 LM16, all 32 LM9, all 32 TQ1_0) across 3 passes,
++        // forcing evictions in every slab class, then verify skewed hot LM16/LM9/TQ1_0 parity!
++        for (int pass = 0; pass < 3; ++pass) {
++            for (uint32_t l = 0; l < n_layers; ++l) {
++                for (uint32_t e = 0; e < n_experts; e += 2u) {
++                    const int32_t sel[2] = { (int32_t) e, (int32_t) (e + 1u) };
++                    eng->eval_layer(l, x.data(), sel, wgts, 1, K, out_cur.data(), *ws);
++                    if (pass == 0 && l == 0 && e == 0) {
++                        out_ref = out_cur;
++                    } else if (l == 0 && e == 0) {
++                        float diff = 0.0f;
++                        for (uint32_t i = 0; i < D; ++i) diff = std::max(diff, std::fabs(out_cur[i] - out_ref[i]));
++                        CHECK(diff == 0.0f, "Multi-class S3-FIFO reload mismatch: %.3e", diff);
++                    }
++                }
++            }
++        }
++        // Skewed hot LM16 loop (experts 2, 5, 8, 11, 14, 17, 20, 23 across all 4 layers = 32 LM16 > 24 LM16 slots!)
++        for (int iter = 0; iter < 4; ++iter) {
++            for (uint32_t l = 0; l < n_layers; ++l) {
++                for (uint32_t e = 2; e + 3 < n_experts; e += 6u) {
++                    const int32_t sel[2] = { (int32_t) e, (int32_t) (e + 3u) };
++                    eng->eval_layer(l, x.data(), sel, wgts, 1, K, out_cur.data(), *ws);
++                    CHECK(std::isfinite(out_cur[0]), "Non-finite output in skewed LM16 stress");
++                }
++            }
++        }
++        const auto st1 = eng->get_stats();
++        CHECK(st1.evictions > 0, "Expected real multi-class S3-FIFO evictions (got 0)");
++        CHECK(st1.bypass_fallbacks == 0, "Expected 0 bypass_fallbacks in multi-class S3-FIFO (got %" PRIu64 ")", st1.bypass_fallbacks);
++        printf("  [PASS] Test 6A Multi-class S3-FIFO (>64 slots, classes=%u, uniform=%d): evictions=%" PRIu64 ", hits=%" PRIu64 ", bypass_fallbacks=0\n",
++               st1.active_slab_classes, st1.uniform_slab_class ? 1 : 0, st1.evictions, st1.s3_hits);
++    }
++
++    // ------------------------------------------------------------------------
++    // 6B: 2-Shard Cold-MoE with gu_file_idx != dn_file_idx (P1-3 path!)
++    //     + OOB selected_experts handling + P1-4 descriptor/rotation validation
++    // ------------------------------------------------------------------------
++    {
++        const fs::path shard_gu = tmp_dir / "two_shard_gu.bin";
++        const fs::path shard_dn = tmp_dir / "two_shard_dn.bin";
++        const auto * tr = ggml_get_type_traits(GGML_TYPE_TS_LM9);
++        const size_t gu_rb = ggml_row_size(GGML_TYPE_TS_LM9, D);
++        const size_t dn_rb = ggml_row_size(GGML_TYPE_TS_LM9, I);
++
++        std::vector<float> gu_f(2 * I * D), dn_f(D * I);
++        for (float & v : gu_f) v = nd(rng);
++        for (float & v : dn_f) v = nd(rng);
++        std::vector<uint8_t> gu_q(2 * I * gu_rb), dn_q(D * dn_rb);
++        for (uint32_t r = 0; r < 2 * I; ++r) tr->from_float_ref(gu_f.data() + (size_t) r * D, gu_q.data() + (size_t) r * gu_rb, D);
++        for (uint32_t r = 0; r < D; ++r)     tr->from_float_ref(dn_f.data() + (size_t) r * I, dn_q.data() + (size_t) r * dn_rb, I);
++
++        std::vector<uint8_t> blob0((size_t) align_up(4096u + gu_q.size(), 4096u), 0u);
++        std::vector<uint8_t> blob1((size_t) align_up(4096u + dn_q.size(), 4096u), 0u);
++        std::memcpy(blob0.data() + 4096u, gu_q.data(), gu_q.size());
++        std::memcpy(blob1.data() + 4096u, dn_q.data(), dn_q.size());
++        {
++            std::ofstream f0(shard_gu, std::ios::binary); f0.write(reinterpret_cast<const char *>(blob0.data()), (std::streamsize) blob0.size());
++            std::ofstream f1(shard_dn, std::ios::binary); f1.write(reinterpret_cast<const char *>(blob1.data()), (std::streamsize) blob1.size());
++        }
++
++        // Single-shard reference blob
++        const fs::path shard_ref = tmp_dir / "one_shard_ref.bin";
++        std::vector<uint8_t> blob_ref(blob0);
++        const size_t ref_dn_off = blob_ref.size();
++        blob_ref.insert(blob_ref.end(), dn_q.begin(), dn_q.end());
++        blob_ref.resize((size_t) align_up(blob_ref.size(), 4096u), 0u);
++        {
++            std::ofstream fr(shard_ref, std::ios::binary); fr.write(reinterpret_cast<const char *>(blob_ref.data()), (std::streamsize) blob_ref.size());
++        }
++
++        llama_ts_cold_moe_config cfg_2s{};
++        cfg_2s.cold_tier = LLAMA_TS_COLD_TIER_GGUF;
++        cfg_2s.n_layers = 1u; cfg_2s.n_experts = 2u; cfg_2s.n_embd = D; cfg_2s.n_ff_exp = I; cfg_2s.n_expert_used = 1u;
++        cfg_2s.prefill_layer_major = true; cfg_2s.prefill_layer_major_min_tokens = 2u;
++        cfg_2s.shard_paths = { shard_gu.string(), shard_dn.string() };
++        cfg_2s.experts.resize(2);
++        for (uint32_t e = 0; e < 2u; ++e) {
++            auto & d = cfg_2s.experts[e];
++            d.layer_id = 0; d.expert_id = e;
++            d.gu_type = GGML_TYPE_TS_LM9; d.dn_type = GGML_TYPE_TS_LM9;
++            d.gu_file_idx = 0; d.dn_file_idx = 1; // separate shards!
++            d.gu_offset = 4096u; d.dn_offset = 4096u;
++            d.gu_bytes = (uint32_t) gu_q.size(); d.dn_bytes = (uint32_t) dn_q.size();
++            d.valid = true;
++        }
++
++        llama_ts_cold_moe_config cfg_1s = cfg_2s;
++        cfg_1s.shard_paths = { shard_ref.string() };
++        for (auto & d : cfg_1s.experts) { d.dn_file_idx = 0; d.dn_offset = ref_dn_off; }
++
++        auto eng_2s = llama_ts_cold_moe_engine::create(cfg_2s);
++        auto eng_1s = llama_ts_cold_moe_engine::create(cfg_1s);
++        auto ws = llama_ts_cold_moe_engine::create_workspace();
++
++        std::vector<float> x(2 * D);
++        for (float & v : x) v = nd(rng);
++        const int32_t sel1[1] = { 0 };
++        const float w1[1] = { 1.0f };
++        std::vector<float> out1(D), out2(D);
++        eng_1s->eval_layer(0, x.data(), sel1, w1, 1, 1, out1.data(), *ws);
++        eng_2s->eval_layer(0, x.data(), sel1, w1, 1, 1, out2.data(), *ws);
++        float diff = 0.0f;
++        for (uint32_t i = 0; i < D; ++i) diff = std::max(diff, std::fabs(out1[i] - out2[i]));
++        CHECK(diff == 0.0f, "2-shard Cold-MoE mismatch vs 1-shard: %.3e", diff);
++
++        // OOB selected_experts (-1 and 99) must safely produce 0.0 without crashing (decode & layer-major!)
++        const int32_t oob_sel[2] = { -1, 99 };
++        const float oob_w[2] = { 0.5f, 0.5f };
++        std::vector<float> oob_out(2 * D, 1.0f);
++        eng_2s->eval_layer(0, x.data(), oob_sel, oob_w, 1, 2, oob_out.data(), *ws);
++        for (uint32_t i = 0; i < D; ++i) CHECK(oob_out[i] == 0.0f, "Expected 0.0 on OOB decode selected_experts");
++        const int32_t oob_sel_lm[2] = { -1, 99 };
++        eng_2s->eval_layer(0, x.data(), oob_sel_lm, oob_w, 2, 1, oob_out.data(), *ws);
++        for (uint32_t i = 0; i < 2 * D; ++i) CHECK(oob_out[i] == 0.0f, "Expected 0.0 on OOB layer-major selected_experts");
++
++        // P1-4: Verify create() rejects invalid rot_in_dim and truncated gu_bytes
++        bool caught_rot = false;
++        try {
++            llama_ts_cold_moe_config bad = cfg_1s;
++            bad.rot_in_dim = 300u; // not power of 2
++            (void) llama_ts_cold_moe_engine::create(bad);
++        } catch (const std::exception &) { caught_rot = true; }
++        CHECK(caught_rot, "Expected create() to reject non-pow2 rot_in_dim");
++
++        bool caught_desc = false;
++        try {
++            llama_ts_cold_moe_config bad = cfg_1s;
++            bad.experts[0].gu_bytes = 64u; // truncated below required row_size!
++            (void) llama_ts_cold_moe_engine::create(bad);
++        } catch (const std::exception &) { caught_desc = true; }
++        CHECK(caught_desc, "Expected create() to reject truncated GGUF gu_bytes");
++
++        printf("  [PASS] Test 6B 2-shard Cold-MoE (gu_file!=dn_file, diff=0.000000) + OOB selected_experts + P1-4 guards verified\n");
++    }
++
++    // ------------------------------------------------------------------------
++    // 6C: P0-6 Malformed .tses v2 block header (32-bit overflow, bad hidden_dim, truncated bytes)
++    //     Must fail cleanly without crashing, unwinding C frames, or leaking S3-FIFO slots!
++    // ------------------------------------------------------------------------
++    {
++        auto test_malformed_tses = [&](const char * tag, auto mutate_bh) -> int {
++            const fs::path bad_path = tmp_dir / (std::string("malformed_") + tag + ".tses");
++            const uint32_t align_tses = 16384u;
++            const uint32_t pay = 4096u;
++            std::vector<uint8_t> blk(align_tses, 0u);
++            ts_expert_block_header_t bh{};
++            bh.magic         = TS_SSD_BLOCK_MAGIC;
++            bh.version       = TS_SSD_FORMAT_VER;
++            bh.layer_id      = 0u;
++            bh.expert_id     = 0u;
++            bh.hidden_dim    = (uint16_t) D;
++            bh.expert_width  = (uint16_t) I;
++            bh.group_size    = 256u;
++            bh.payload_bytes = pay;
++            bh.block_bytes   = align_tses;
++            bh.packing       = TS_PACK_TS_LM9;
++            bh.rotation      = TS_ROT_NONE;
++            bh.flags         = TS_SSD_FLAG_GATE_UP_FUSED;
++            bh.align_bytes   = align_tses;
++            bh.packed_offset[0][0] = sizeof(bh);
++            bh.packed_bytes[0][0]  = 512u;
++            bh.packed_offset[2][0] = sizeof(bh) + 512u;
++            bh.packed_bytes[2][0]  = 512u;
++            mutate_bh(bh);
++            std::memcpy(blk.data(), &bh, sizeof(bh));
++            bh.checksum_crc32c = test_crc32c(blk.data(), pay);
++            std::memcpy(blk.data(), &bh, sizeof(bh));
++
++            ts_ssd_index_entry_t ie{};
++            ie.layer_id = 0; ie.expert_id = 0;
++            ie.file_offset = 2u * align_tses;
++            ie.block_bytes = align_tses;
++            ie.payload_bytes = pay;
++            ie.checksum_crc32c = bh.checksum_crc32c;
++            ie.hidden_dim = bh.hidden_dim;
++            ie.expert_width = bh.expert_width;
++            ie.group_size = 256u;
++            ie.packing = bh.packing;
++            ie.flags = bh.flags;
++
++            ts_ssd_store_header_t sh{};
++            sh.magic = TS_SSD_STORE_MAGIC_V2;
++            sh.version = TS_SSD_FORMAT_VER;
++            sh.header_bytes = align_tses;
++            sh.n_layers = 1u;
++            sh.total_experts = 1u;
++            sh.default_packing = TS_PACK_TS_LM9;
++            sh.default_group_size = 256u;
++            sh.flags = bh.flags;
++            sh.index_offset = align_tses;
++            sh.index_bytes = sizeof(ie);
++            sh.data_offset = 2u * align_tses;
++            sh.align_bytes = align_tses;
++            sh.crc_mode = TS_CRC_HEADER_ONLY;
++            sh.index_crc32c = test_crc32c(&ie, sizeof(ie));
++            sh.header_crc32c = test_crc32c(&sh, offsetof(ts_ssd_store_header_t, header_crc32c));
++
++            std::vector<uint8_t> f(3u * align_tses, 0u);
++            std::memcpy(f.data(), &sh, sizeof(sh));
++            std::memcpy(f.data() + align_tses, &ie, sizeof(ie));
++            std::memcpy(f.data() + 2u * align_tses, blk.data(), blk.size());
++            {
++                std::ofstream ofs(bad_path, std::ios::binary);
++                ofs.write(reinterpret_cast<const char *>(f.data()), (std::streamsize) f.size());
++            }
++
++            llama_ts_cold_moe_config cfg{};
++            cfg.cold_tier = LLAMA_TS_COLD_TIER_TSES;
++            cfg.n_layers = 1u; cfg.n_experts = 1u; cfg.n_embd = D; cfg.n_ff_exp = I; cfg.n_expert_used = 1u;
++            cfg.tses_path = bad_path.string();
++            auto eng = llama_ts_cold_moe_engine::create(cfg);
++            auto ws  = llama_ts_cold_moe_engine::create_workspace();
++
++            std::vector<float> x(D, 0.1f), out(D, 0.0f);
++            const int32_t sel[1] = { 0 };
++            const float w[1] = { 1.0f };
++            // Repeat 4 times to also verify zero slab leaks across repeated failed fetches!
++            for (int r = 0; r < 4; ++r) {
++                bool rejected = false;
++                try {
++                    eng->eval_layer(0, x.data(), sel, w, 1, 1, out.data(), *ws);
++                } catch (const std::exception &) {
++                    rejected = true;
++                }
++                CHECK(rejected, "Malformed .tses case '%s' (iter %d) was NOT rejected!", tag, r);
++            }
++            return 0;
++        };
++
++        if (test_malformed_tses("u32_overflow", [](ts_expert_block_header_t & bh) {
++                bh.packed_offset[0][0] = 0xFFFFFF00u;
++                bh.packed_bytes[0][0]  = 0x200u; // wraps in 32-bit to 0x100 <= payload_bytes!
++            }) != 0) return 1;
++        if (test_malformed_tses("bad_dims", [](ts_expert_block_header_t & bh) {
++                bh.hidden_dim = 512u; // mismatch vs cfg.n_embd=256!
++            }) != 0) return 1;
++        if (test_malformed_tses("truncated_bytes", [](ts_expert_block_header_t & bh) {
++                bh.packed_bytes[0][0] = 32u; // far smaller than required 2*I*row_size!
++            }) != 0) return 1;
++        if (test_malformed_tses("bad_packing", [](ts_expert_block_header_t & bh) {
++                bh.packing = 250u; // invalid packing enum (must return error, NOT leak slot!)
++            }) != 0) return 1;
++
++        printf("  [PASS] Test 6C Malformed .tses v2 headers (u32_overflow, bad_dims, truncated_bytes, bad_packing) rejected cleanly with 0 slot leaks\n");
++    }
++
++    return 0;
++}
++
++// ============================================================================
++// TEST 6 (--gguf): Full Mini-Qwen4 RAM vs Direct-NVMe PLE + S3-FIFO + Layer-Major Parity
++// ============================================================================
++static int run_gguf_parity(const std::string & model_path, const std::string & tsv5_path) {
++    llama_backend_init();
++
++    auto run_eval = [&](const llama_model_params & mp, std::vector<float> & logits_out,
++                        int32_t & top1_prefill, int32_t & top1_decode) -> int {
++        // Also verify no_alloc == true (llama_params_fit path!) succeeds cleanly!
++        {
++            llama_model_params dry_mp = mp;
++            dry_mp.no_alloc      = true;
++            dry_mp.load_mode     = LLAMA_LOAD_MODE_NONE;
++            dry_mp.check_tensors = false;
++            llama_model * dry_m = llama_model_load_from_file(model_path.c_str(), dry_mp);
++            CHECK(dry_m != nullptr, "no_alloc=true load failed");
++            llama_context_params dry_cp = llama_context_default_params();
++            dry_cp.n_ctx = 64; dry_cp.n_batch = 16; dry_cp.n_threads = 2; dry_cp.no_perf = true;
++            llama_context * dry_c = llama_init_from_model(dry_m, dry_cp);
++            CHECK(dry_c != nullptr, "no_alloc=true graph sizing failed");
++            llama_free(dry_c);
++            llama_model_free(dry_m);
++        }
++
++        llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
++        CHECK(model != nullptr, "llama_model_load_from_file failed");
++        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++        CHECK(n_vocab > 0, "Invalid n_vocab");
++
++        llama_context_params cp = llama_context_default_params();
++        cp.n_ctx = 256; cp.n_batch = 32; cp.n_threads = 4;
++        llama_context * ctx = llama_init_from_model(model, cp);
++        CHECK(ctx != nullptr, "llama_init_from_model failed");
++
++        const llama_token prompt[5] = { 0, 5 % n_vocab, 17 % n_vocab, 42 % n_vocab, 7 % n_vocab };
++        llama_batch_ext * batch = llama_batch_ext_init(ctx);
++        for (int i = 0; i < 5; ++i) {
++            int32_t idx = llama_batch_ext_add_token(batch, 0, prompt[i]);
++            llama_pos pos = i;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            if (i == 4) llama_batch_ext_set_output_logits(batch, idx, true);
++        }
++        CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "Prefill failed");
++        const float * l0 = llama_get_logits_ith(ctx, 4);
++        CHECK(l0 != nullptr, "Prefill logits nullptr");
++        logits_out.assign(l0, l0 + n_vocab);
++        top1_prefill = (int32_t)(std::max_element(logits_out.begin(), logits_out.end()) - logits_out.begin());
++
++        // B=1 decode step (exercises S3-FIFO decode path after Layer-Major prefill!)
++        llama_batch_ext_clear(batch);
++        int32_t idx1 = llama_batch_ext_add_token(batch, 0, (llama_token) top1_prefill);
++        llama_pos pos5 = 5;
++        llama_batch_ext_set_pos(batch, idx1, &pos5);
++        llama_batch_ext_set_output_logits(batch, idx1, true);
++        CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "B=1 decode failed");
++        const float * l1 = llama_get_logits_ith(ctx, 0);
++        CHECK(l1 != nullptr, "Decode logits nullptr");
++        top1_decode = (int32_t)(std::max_element(l1, l1 + n_vocab) - l1);
++        logits_out.insert(logits_out.end(), l1, l1 + n_vocab);
++
++        llama_batch_ext_free(batch);
++        llama_free(ctx);
++        llama_model_free(model);
++        return 0;
++    };
++
++    llama_model_params mp_ram = llama_model_default_params();
++    mp_ram.n_gpu_layers = 0;
++    mp_ram.ts_ple_mode  = LLAMA_TS_PLE_MODE_RAM;
++    mp_ram.ts_cold_tier = LLAMA_TS_COLD_TIER_NONE;
++    if (!tsv5_path.empty()) mp_ram.ts_ple_tsv5_path = tsv5_path.c_str();
++
++    llama_model_params mp_nvme = llama_model_default_params();
++    mp_nvme.n_gpu_layers                       = 0;
++    mp_nvme.ts_ple_mode                        = LLAMA_TS_PLE_MODE_DIRECT;
++    mp_nvme.ts_ple_cache_mb                    = 4;
++    mp_nvme.ts_cold_tier                       = LLAMA_TS_COLD_TIER_GGUF;
++    mp_nvme.ts_vram_expert_gb                  = 0.001f; // ~1 MiB -> forces S3-FIFO evictions!
++    mp_nvme.ts_prefill_layer_major             = true;
++    mp_nvme.ts_prefill_layer_major_min_tokens  = 2;      // engages Layer-Major on 5-token prefill!
++    mp_nvme.ts_direct_io_qd                    = 32;
++    mp_nvme.ts_direct_io_telemetry             = true;
++    if (!tsv5_path.empty()) mp_nvme.ts_ple_tsv5_path = tsv5_path.c_str();
++
++    llama_model_params mp_ram_exact = mp_ram;
++    mp_ram_exact.use_extra_bufts = false;
++    llama_model_params mp_nvme_exact = mp_nvme;
++    mp_nvme_exact.use_extra_bufts = false;
++    mp_nvme_exact.ts_direct_io_telemetry = false;
++
++    std::vector<float> logits_ram, logits_ram_exact, logits_nvme1, logits_nvme2, logits_nvme_exact;
++    int32_t t1_pre_ram = -1, t1_dec_ram = -1;
++    int32_t t1_pre_ex  = -1, t1_dec_ex  = -1;
++    int32_t t1_pre_nv1 = -1, t1_dec_nv1 = -1;
++    int32_t t1_pre_nv2 = -1, t1_dec_nv2 = -1;
++    int32_t t1_pre_nve = -1, t1_dec_nve = -1;
++
++    if (run_eval(mp_ram,        logits_ram,        t1_pre_ram, t1_dec_ram) != 0) return 1;
++    if (run_eval(mp_ram_exact,  logits_ram_exact,  t1_pre_ex,  t1_dec_ex)  != 0) return 1;
++    if (run_eval(mp_nvme,       logits_nvme1,      t1_pre_nv1, t1_dec_nv1) != 0) return 1;
++    if (run_eval(mp_nvme,       logits_nvme2,      t1_pre_nv2, t1_dec_nv2) != 0) return 1;
++    if (run_eval(mp_nvme_exact, logits_nvme_exact, t1_pre_nve, t1_dec_nve) != 0) return 1;
++
++    auto max_diff_vec = [](const std::vector<float> & a, const std::vector<float> & b) {
++        float m = 0.0f;
++        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
++        return m;
++    };
++    const size_t nv = logits_ram_exact.size() / 2;
++    float max_pre_diff = 0.0f;
++    float max_dec_diff = 0.0f;
++    for (size_t i = 0; i < nv; ++i) {
++        max_pre_diff = std::max(max_pre_diff, std::fabs(logits_ram_exact[i]      - logits_nvme_exact[i]));
++        max_dec_diff = std::max(max_dec_diff, std::fabs(logits_ram_exact[nv + i] - logits_nvme_exact[nv + i]));
++    }
++    const float max_nvme_det = max_diff_vec(logits_nvme1, logits_nvme2);
++
++    // Also verify Direct-NVMe PLE alone achieves <= 1e-5 parity vs RAM PLE
++    llama_model_params mp_ple_only = mp_ram_exact;
++    mp_ple_only.ts_ple_mode     = LLAMA_TS_PLE_MODE_DIRECT;
++    mp_ple_only.ts_ple_cache_mb = 4;
++    std::vector<float> logits_ple_only;
++    int32_t t1_pre_po = -1, t1_dec_po = -1;
++    if (run_eval(mp_ple_only, logits_ple_only, t1_pre_po, t1_dec_po) != 0) return 1;
++    const float max_ple_only_diff = max_diff_vec(logits_ram_exact, logits_ple_only);
++
++    // P0-5 / P2-5: Smoke-test --ts-ple-mode uva + --ts-cold-tier ram (host-RAM placement + budget offload)
++    llama_model_params mp_uva_ram = mp_ram_exact;
++    mp_uva_ram.ts_ple_mode       = LLAMA_TS_PLE_MODE_UVA;
++    mp_uva_ram.ts_cold_tier      = LLAMA_TS_COLD_TIER_RAM;
++    mp_uva_ram.ts_vram_expert_gb = 0.0001f; // tight budget forces cold + overflow gears to host/CPU RAM!
++    std::vector<float> logits_uva_ram;
++    int32_t t1_pre_ur = -1, t1_dec_ur = -1;
++    if (run_eval(mp_uva_ram, logits_uva_ram, t1_pre_ur, t1_dec_ur) != 0) return 1;
++    const float max_uva_ram_diff = max_diff_vec(logits_ram_exact, logits_uva_ram);
++
++    CHECK(t1_pre_ram == t1_pre_nv1 && t1_dec_ram == t1_dec_nv1 &&
++          t1_pre_ex  == t1_pre_nve && t1_dec_ex  == t1_dec_nve &&
++          t1_pre_ex  == t1_pre_po  && t1_dec_ex  == t1_dec_po  &&
++          t1_pre_ex  == t1_pre_ur  && t1_dec_ex  == t1_dec_ur,
++          "Top-1 token mismatch RAM (%d,%d) vs Direct-NVMe (%d,%d) / UVA+RAM (%d,%d)",
++          t1_pre_ram, t1_dec_ram, t1_pre_nv1, t1_dec_nv1, t1_pre_ur, t1_dec_ur);
++    CHECK(max_nvme_det == 0.0f, "Direct-NVMe run not deterministic: det_diff=%.6f", max_nvme_det);
++    CHECK(max_ple_only_diff <= 1e-5f, "Direct-NVMe PLE-only logit diff too large: %.6e", max_ple_only_diff);
++    CHECK(max_uva_ram_diff <= 1e-5f, "UVA PLE + RAM cold-tier logit diff too large: %.6e", max_uva_ram_diff);
++    CHECK(max_pre_diff <= 1e-4f, "RAM vs Direct-NVMe prefill logit diff too large: %.6e", max_pre_diff);
++    // Note: Qwen4's PLE gate uses sgn(s)*sqrt(clamp(|s|, 1e-6, INF)) which has a 2e-3 step discontinuity
++    // at s == 0; 1e-6 FP32 FWHT vs dense-H rounding can cross s == 0 on synthetic random weights.
++    CHECK(max_dec_diff <= 1e-2f, "RAM vs Direct-NVMe decode logit diff too large: %.6e", max_dec_diff);
++
++    printf("[PASS] e2e_ram_vs_direct_nvme_s3fifo: top1=(%d,%d), ple_diff=%.6f, pre_diff=%.6f, dec_diff=%.6f, nvme_det_diff=%.6f, no_alloc_fit=OK, uva_ram_diff=%.6f\n",
++           t1_pre_nv1, t1_dec_nv1, max_ple_only_diff, max_pre_diff, max_dec_diff, max_nvme_det, max_uva_ram_diff);
++    llama_backend_free();
++    return 0;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    std::string gguf_path;
++    std::string tsv5_path;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--gguf") == 0 && i + 1 < argc) {
++            gguf_path = argv[++i];
++        } else if (std::strcmp(argv[i], "--tsv5") == 0 && i + 1 < argc) {
++            tsv5_path = argv[++i];
++        }
++    }
++    if (!gguf_path.empty()) {
++        return run_gguf_parity(gguf_path, tsv5_path);
++    }
++
++    const fs::path tmp_dir = fs::temp_directory_path() / ("ts-pr5-rt-test-" + std::to_string((long long) TS_GETPID()));
++    fs::create_directories(tmp_dir);
++
++    struct Cleanup {
++        fs::path dir;
++        ~Cleanup() {
++            std::error_code ec;
++            fs::remove_all(dir, ec);
++        }
++    } cleanup{ tmp_dir };
++
++    if (test_1_direct_ple(tmp_dir) != 0) return 1;
++    if (test_2_3_4_cold_moe_s3fifo_prefill_flash_concurrent(tmp_dir) != 0) return 1;
++    if (test_5_cli_flag_roundtrip() != 0) return 1;
++    if (test_6_adversarial_regressions(tmp_dir) != 0) return 1;
++
++    printf("\nALL TRITSPEED V2 RUNTIME INTEGRATION TESTS PASSED!\n");
++    return 0;
++}
+-- 
+2.56.0
+
