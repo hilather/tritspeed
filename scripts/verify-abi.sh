@@ -35,9 +35,10 @@ TS_STATIC_ASSERT(TS_GGML_TYPE_TS_TP2_0  == 202, "TS_TP2_0 must be ID 202");
 TS_STATIC_ASSERT(TS_GGML_TYPE_TS_PTQ1_0 == 203, "TS_PTQ1_0 must be ID 203");
 TS_STATIC_ASSERT(TS_GGML_TYPE_TS_PTQ2_0 == 204, "TS_PTQ2_0 must be ID 204");
 TS_STATIC_ASSERT(TS_GGML_TYPE_TS_V5_PLE == 205, "TS_V5_PLE must be ID 205");
+TS_STATIC_ASSERT(TS_GGML_TYPE_TS_TQ2_0  == 206, "TS_TQ2_0 must be ID 206");
 TS_STATIC_ASSERT(TS_GGML_TYPE_COUNT     == 216, "GGML_TYPE_COUNT must be 216");
 TS_STATIC_ASSERT(TS_GGML_TYPE_TS_LM9    >= TS_GGML_TYPE_PRIVATE_MIN &&
-                 TS_GGML_TYPE_TS_V5_PLE <= TS_GGML_TYPE_PRIVATE_MAX, "private IDs out of 200..215 range");
+                 TS_GGML_TYPE_TS_TQ2_0  <= TS_GGML_TYPE_PRIVATE_MAX, "private IDs out of 200..215 range");
 
 /* ---- Block struct layout & offset checks ---- */
 TS_STATIC_ASSERT(sizeof(ts_block_tq1_0_t)   == 54,  "block_tq1_0 size");
@@ -56,6 +57,14 @@ TS_STATIC_ASSERT(offsetof(ts_block_ts_lm16_t, d)  == 128, "block_ts_lm16.d offse
 TS_STATIC_ASSERT(sizeof(ts_block_tp2_0_t)   == 68,  "block_tp2_0 size");
 TS_STATIC_ASSERT(sizeof(ts_block_ptq1_0_t)  == 28,  "block_ptq1_0 size");
 TS_STATIC_ASSERT(sizeof(ts_block_ptq2_0_t)  == 56,  "block_ptq2_0 size");
+
+TS_STATIC_ASSERT(sizeof(ts_block_ts_tq2_0_t)     == 108, "block_ts_tq2_0 size");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, qs1) == 0,   "block_ts_tq2_0.qs1 offset");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, qh1) == 48,  "block_ts_tq2_0.qh1 offset");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, qs2) == 52,  "block_ts_tq2_0.qs2 offset");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, qh2) == 100, "block_ts_tq2_0.qh2 offset");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, d1)  == 104, "block_ts_tq2_0.d1 offset");
+TS_STATIC_ASSERT(offsetof(ts_block_ts_tq2_0_t, d2)  == 106, "block_ts_tq2_0.d2 offset");
 
 /* ---- .tses v2 struct sizes & zero-padding offset checks ---- */
 TS_STATIC_ASSERT(sizeof(ts_ssd_store_header_t) == 128, "ts_ssd_store_header_t size");
