@@ -277,6 +277,7 @@ size_t ggml_type_block_bytes(uint32_t gtype, uint32_t* out_qk) noexcept {
         case TS_GGML_TYPE_TS_TP2_0:  *out_qk = 128; return TS_BLOCK_TP2_0_BYTES;
         case TS_GGML_TYPE_TS_PTQ1_0: *out_qk = 128; return TS_BLOCK_PTQ1_0_BYTES;
         case TS_GGML_TYPE_TS_PTQ2_0: *out_qk = 128; return TS_BLOCK_PTQ2_0_BYTES;
+        case TS_GGML_TYPE_TS_TQ2_0:  *out_qk = 256; return TS_BLOCK_TS_TQ2_0_BYTES;
         default:  *out_qk = 0;   return 0;
     }
 }
