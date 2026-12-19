@@ -1,0 +1,119 @@
+From 84229eba59754cb45796c54fe3b4f99dfb1be646 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 15:39:17 -0500
+Subject: [PATCH 1/2] V2-24: qwen4exp loads true-ternary TS_PTQ1_0 / TS_PTQ2_0
+ expert gears by their own names
+
+The split_gear_fused loader looked gear tensors up only by the slot names tq1_0 / lm9 / lm16 and threw
+"unknown gear name" for any other name in tritspeed.exp_map_gear_ids. A slot is only a container: MUL_MAT_ID
+runs whatever type the slot's tensor has. Slot 0 now also takes the name ptq1_0 and slot 1 ptq2_0 (tensor
+suffixes and gear-id names, with ts_ prefixes accepted in the ids like the other gears), and ptq1_0 is a cold
+gear for --ts-cold-tier ram like tq1_0. The gate_up and down tensors of a slot are looked up separately, so
+each may use either name of its slot; one tensor present under two names is refused. PTQ gears need one
+gate_up slice (exp_map ne[1] = 2), because only the fused 3-gear op handles more and it does not run PTQ
+types; a file with more is refused at load instead of asserting at graph build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-model.cpp     |  8 +++++---
+ src/models/qwen4exp.cpp | 43 +++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 9e1c5a3..edee4f0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3100,9 +3100,10 @@ static void ts_parse_exp_map_gear_ids(const std::string & json, int8_t gear_id_t
+             if (gid < 0 || gid >= 8) {
+                 throw std::runtime_error(format("tritspeed.exp_map_gear_ids: gear id %d out of [0, 7]", gid));
+             }
+-            if (gname == "tq1_0" || gname == "t1p") {
++            if (gname == "tq1_0" || gname == "t1p" || gname == "ptq1_0" || gname == "ts_ptq1_0") {
+                 gear_id_to_slot[gid] = LLAMA_TS_GEAR_TQ1_0;
+-            } else if (gname == "lm9" || gname == "ts_lm9" || gname == "tq2_0" || gname == "ts_tq2_0") {
++            } else if (gname == "lm9" || gname == "ts_lm9" || gname == "tq2_0" || gname == "ts_tq2_0" ||
++                       gname == "ptq2_0" || gname == "ts_ptq2_0") {
+                 gear_id_to_slot[gid] = LLAMA_TS_GEAR_LM9;
+             } else if (gname == "lm16" || gname == "ts_lm16") {
+                 gear_id_to_slot[gid] = LLAMA_TS_GEAR_LM16;
+@@ -3899,7 +3900,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+          tn.tensor == LLM_TENSOR_FFN_UP_EXPS)) {
+         const ggml_tensor * meta = ml.get_tensor_meta(tn.str().c_str());
+         const size_t t_bytes = meta ? ggml_nbytes(meta) : 0;
+-        const bool is_cold_gear = (tn.suffix != nullptr && std::strcmp(tn.suffix, "tq1_0") == 0);
++        const bool is_cold_gear = (tn.suffix != nullptr &&
++                                   (std::strcmp(tn.suffix, "tq1_0") == 0 || std::strcmp(tn.suffix, "ptq1_0") == 0));
+         const bool over_vram_budget =
+                 (ts.ram_tier_vram_budget_bytes > 0) &&
+                 (ts.ram_tier_hot_gpu_bytes + t_bytes > ts.ram_tier_vram_budget_bytes);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e2e192b..38ae361 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1126,8 +1126,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+ 
+         const std::string exp_map_name = tn(LLM_TENSOR_FFN_EXP_MAP, il).str();
+         if (const auto * w_em = ml.get_weight(exp_map_name.c_str())) {
+-            // TritSpeed v2 split_gear_fused routed experts (TQ1_0 / TS_LM9 / TS_LM16), supporting W_gu >= 1
+-            static const char * const k_gear_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++            // TritSpeed v2 split_gear_fused routed experts (TQ1_0 / TS_LM9 / TS_LM16, or the true-ternary
++            // TS_PTQ1_0 / TS_PTQ2_0 gears, which take slots 0 and 1), supporting W_gu >= 1. A slot's tensors may
++            // carry any of its names; the tensor type is what MUL_MAT_ID runs (the fused 3-gear path checks types).
++            static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][2] = {
++                { "tq1_0", "ptq1_0" },
++                { "lm9",   "ptq2_0" },
++                { "lm16",  nullptr  },
++            };
++            // per slot and per projection: the name present (gate_up and down may use different names of one slot)
++            const char * k_gu_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++            const char * k_dn_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++            bool ptq_present = false;
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                for (int proj = 0; proj < 2; ++proj) {
++                    const llm_tensor t = proj == 0 ? LLM_TENSOR_FFN_GATE_UP_EXPS : LLM_TENSOR_FFN_DOWN_EXPS;
++                    int n_named = 0;
++                    for (int alt = 0; alt < 2 && k_slot_sufs[g][alt] != nullptr; ++alt) {
++                        const char * suf = k_slot_sufs[g][alt];
++                        if (const auto * w = ml.get_weight(tn(t, suf, il).str().c_str())) {
++                            (proj == 0 ? k_gu_sufs : k_dn_sufs)[g] = suf;
++                            ++n_named;
++                            ptq_present = ptq_present || w->tensor->type == GGML_TYPE_TS_PTQ1_0 ||
++                                                         w->tensor->type == GGML_TYPE_TS_PTQ2_0;
++                        }
++                    }
++                    if (n_named > 1) {
++                        throw std::runtime_error(format("blk.%d split_gear_fused: the %s tensor of gear slot %d is present under two names",
++                                                        il, proj == 0 ? "gate_up" : "down", g));
++                    }
++                }
++            }
+             const int64_t n_map_rows  = w_em->tensor->ne[1];
+             const int64_t n_gu_slices = n_map_rows - 1;
+             if (n_map_rows < 2 || ((2 * n_ff_exp) % n_gu_slices) != 0) {
+@@ -1135,6 +1164,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+                     "blk.%d %s invalid ne[1]=%" PRId64 " for 2*n_ff_exp=%" PRId64,
+                     il, exp_map_name.c_str(), n_map_rows, 2 * n_ff_exp));
+             }
++            if (ptq_present && n_map_rows != 2) {
++                // only the fused 3-gear op handles W_gu > 1, and it runs TQ1_0 / TS_LM9 / TS_LM16 only
++                throw std::runtime_error(format(
++                    "blk.%d split_gear_fused: TS_PTQ1_0 / TS_PTQ2_0 gears need one gate_up slice (%s ne[1] = 2), got %" PRId64,
++                    il, exp_map_name.c_str(), n_map_rows));
++            }
+             const int64_t gu_slice_rows = (2 * n_ff_exp) / n_gu_slices;
+             layer.ffn_exp_map = create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, il), { n_expert, n_map_rows }, flags);
+ 
+@@ -1165,8 +1200,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             int64_t total_gu = 0;
+             int64_t total_dn = 0;
+             for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gear_sufs[g], il);
+-                const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_gear_sufs[g], il);
++                const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gu_sufs[g], il);
++                const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_dn_sufs[g], il);
+                 if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
+                     const int64_t ne_g = w_gu->tensor->ne[2];
+                     if (use_cold_moe) {
+-- 
+2.56.0
+
