@@ -1,0 +1,358 @@
+From ff37b6d274f319fa995a47801b9ac15ec8095d2e Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 15:56:04 -0500
+Subject: [PATCH 2/2] V2-25: CUDA MUL_MAT / MUL_MAT_ID for true-ternary
+ TS_PTQ1_0 / TS_PTQ2_0 experts
+
+The CUDA backend had only get_rows and dequantize for the PTQ types (the PLE table), so routed experts in
+these types ran on the CPU. Up to 16 columns (decode, MTP drafts) a new exact FP32 mat-vec runs one warp per
+row, each lane decoding one packed byte's base-3 digits in registers, both planes summed for TS_PTQ2_0;
+it is zero-sync and graph-safe. Larger batches dequantize the weight tensor to F16 and take the stock F16
+path. mmvq fusion is skipped for these types. test-backend-ops gains PTQ MUL_MAT / MUL_MAT_ID cases at the
+Qwen4 expert shapes, decode and prefill batch sizes. The scheduler's expert-copy callback (used when expert
+weights stay in host memory and a large batch is offloaded) now skips the -1 ids of split-gear MUL_MAT_ID
+instead of asserting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fusion.cu    |   5 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu |  55 ++++++++++++
+ ggml/src/ggml-cuda/ts-cuda.cu   | 150 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ts-cuda.cuh  |  10 +++
+ src/llama-context.cpp           |   5 +-
+ tests/test-backend-ops.cpp      |  11 +++
+ 6 files changed, 235 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index a342793..5375afe 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -155,6 +155,11 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+ 
++    // TS_PTQ1_0 / TS_PTQ2_0 have their own mat-vec (ts-cuda.cu); mmvq does not know them
++    if (src0->type == GGML_TYPE_TS_PTQ1_0 || src0->type == GGML_TYPE_TS_PTQ2_0) {
++        return false;
++    }
++
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                                    src0->view_src;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fe3c111..b945f28 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2226,6 +2226,28 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     }
+ }
+ 
++// TS_PTQ1_0 / TS_PTQ2_0 large-batch path: the whole weight tensor dequantized to F16 in a pool buffer, described by
++// a stack copy of src0 with type F16 (same ne, F16 strides). The caller runs the stock F16 matmul on it.
++static ggml_tensor ggml_cuda_ts_ptq_to_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                                           ggml_cuda_pool_alloc<half> & buf) {
++    GGML_ASSERT(ggml_is_contiguous(src0));
++    const int64_t n = ggml_nelements(src0);
++    buf.alloc(ctx.pool(), n);
++    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(src0->type);
++    GGML_ASSERT(to_fp16 != nullptr);
++    to_fp16(src0->data, buf.get(), n, ctx.stream());
++    ggml_tensor t = *src0;
++    t.type  = GGML_TYPE_F16;
++    t.data  = buf.get();
++    t.nb[0] = sizeof(half);
++    t.nb[1] = t.nb[0] * t.ne[0];
++    t.nb[2] = t.nb[1] * t.ne[1];
++    t.nb[3] = t.nb[2] * t.ne[2];
++    t.view_src = nullptr;
++    t.buffer   = src0->buffer;
++    return t;
++}
++
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -2241,6 +2263,19 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    if (ggml_cuda_is_ts_ple_type(src0->type) && dst->type == GGML_TYPE_F32 &&
++        (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 || src1->type == GGML_TYPE_F16)) {
++        if (ggml_cuda_ts_ptq_use_mmv(src1, nullptr)) {
++            ggml_cuda_ts_ptq_mul_mat_vec(ctx, src0, src1, nullptr, dst);
++            return false;
++        }
++        ggml_cuda_pool_alloc<half> buf;
++        const ggml_tensor src0_f16 = ggml_cuda_ts_ptq_to_f16(ctx, src0, buf);
++        ggml_tensor dst_f16 = *dst;
++        dst_f16.src[0] = const_cast<ggml_tensor *>(&src0_f16);
++        return ggml_cuda_mul_mat(ctx, &src0_f16, src1, &dst_f16);
++    }
++
+     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+         (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+@@ -2331,6 +2366,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         return false;
+     }
+ 
++    // TS_PTQ1_0 / TS_PTQ2_0: zero-sync mat-vec for small batches; larger ones dequantize and take the F16 path
++    if (ggml_cuda_is_ts_ple_type(src0->type)) {
++        return !ggml_cuda_ts_ptq_use_mmv(src1, dst->src[2]);
++    }
++
+     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+         if (ggml_is_quantized(src0->type)) {
+             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+@@ -2372,6 +2412,18 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         return false;
+     }
+ 
++    if (ggml_cuda_is_ts_ple_type(src0->type)) {
++        if (ggml_cuda_ts_ptq_use_mmv(src1, ids)) {
++            ggml_cuda_ts_ptq_mul_mat_vec(ctx, src0, src1, ids, dst);
++            return false;
++        }
++        ggml_cuda_pool_alloc<half> buf;
++        const ggml_tensor src0_f16 = ggml_cuda_ts_ptq_to_f16(ctx, src0, buf);
++        ggml_tensor dst_f16 = *dst;
++        dst_f16.src[0] = const_cast<ggml_tensor *>(&src0_f16);
++        return ggml_cuda_mul_mat_id(ctx, &dst_f16);
++    }
++
+     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+ 
+@@ -4347,6 +4399,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                     case GGML_TYPE_TS_TQ2_0:
+                     case GGML_TYPE_BF16:
+                         return true;
++                    case GGML_TYPE_TS_PTQ1_0:
++                    case GGML_TYPE_TS_PTQ2_0:
++                        return a->ne[0] % QK_TS_PTQ1_0 == 0 && ggml_is_contiguous(a) && op->type == GGML_TYPE_F32;
+                     default:
+                         return false;
+                 }
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
+index 645c0f0..d37317b 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cu
++++ b/ggml/src/ggml-cuda/ts-cuda.cu
+@@ -1938,6 +1938,156 @@ void ggml_cuda_ts_mul_mat_id(
+     }
+ }
+ 
++// ============================================================================
++// TS_PTQ1_0 / TS_PTQ2_0 MUL_MAT & MUL_MAT_ID (true-ternary routed experts)
++//   Small batches (<= GGML_CUDA_TS_PTQ_MMV_MAX_COLS columns): exact FP32 mat-vec, one warp per row; each lane
++//   owns one packed byte of a 128-weight block and decodes its 4-5 base-3 digits in registers (the same
++//   ((uint8)(q * 3^n) * 3) >> 8 decode as the CPU vec_dot), so no tables or shared memory are needed.
++//   Larger batches: dequantize the whole weight tensor to F16 (convert.cu) and run the stock F16 path.
++// ============================================================================
++
++#define GGML_CUDA_TS_PTQ_MMV_MAX_COLS 16
++
++template <typename src1_t>
++static __device__ __forceinline__ float ts_ptq_plane_dot_lane(
++        const block_ts_ptq1_0 * __restrict__ blk, const src1_t * __restrict__ xb, const int lane) {
++    // lanes 0..15: weights lane + 16n (n<5); 16..23: 80 + (lane-16) + 8n (n<5); 24..25: 120 + (lane-24) + 2n (n<4)
++    if (lane >= 26) {
++        return 0.0f;
++    }
++    const uint32_t q = blk->qs[lane];
++    int base, stride, ndig;
++    if (lane < 16)      { base = lane;             stride = 16; ndig = 5; }
++    else if (lane < 24) { base = 80 + (lane - 16); stride = 8;  ndig = 5; }
++    else                { base = 120 + (lane - 24); stride = 2; ndig = 4; }
++    float s = 0.0f;
++    uint32_t p3 = 1;
++#pragma unroll
++    for (int n = 0; n < 5; ++n) {
++        if (n < ndig) {
++            const uint32_t qn = (q * p3) & 0xFFu;
++            const int t = (int)((qn * 3u) >> 8) - 1;
++            s = fmaf((float)t, ggml_cuda_cast<float>(xb[base + n * stride]), s);
++        }
++        p3 *= 3u;
++    }
++    return s * __half2float(blk->d);
++}
++
++template <int n_planes, typename src1_t, bool is_moe>
++__launch_bounds__(128, 4)
++static __global__ void k_ts_ptq_mul_mat_vec(
++        const char * __restrict__ src0_base, const src1_t * __restrict__ src1_base,
++        const int32_t * __restrict__ ids, float * __restrict__ dst_base,
++        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne11, const int64_t ne12,
++        const int64_t r2, const int64_t r3, const int64_t total_y, const int64_t total_z,
++        const size_t nb01, const size_t nb02, const size_t nb03,
++        const size_t s11, const size_t s12, const size_t s13,
++        const size_t sd1, const size_t sd2, const size_t sd3, const size_t si0, const size_t si1) {
++    const int     lane = (int)threadIdx.x;
++    const int64_t row  = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
++    if (row >= ne01) {
++        return;
++    }
++    const int64_t nb = ne00 / QK_TS_PTQ1_0;
++    for (int64_t z = (int64_t)blockIdx.z; z < total_z; z += (int64_t)gridDim.z) {
++    for (int64_t y = (int64_t)blockIdx.y; y < total_y; y += (int64_t)gridDim.y) {
++        const char *   w;
++        const src1_t * x;
++        float *        d;
++        if constexpr (is_moe) {
++            const int32_t e = ids[y * si0 + z * si1];
++            d = dst_base + y * sd1 + z * sd2 + row;
++            if (e < 0 || e >= ne02) {
++                if (lane == 0) {
++                    *d = 0.0f;
++                }
++                continue;
++            }
++            w = src0_base + (size_t)e * nb02;
++            x = src1_base + (size_t)(y % ne11) * s11 + (size_t)z * s12;
++        } else {
++            const int64_t i12 = z % ne12;
++            const int64_t i13 = z / ne12;
++            w = src0_base + (size_t)(i13 / r3) * nb03 + (size_t)(i12 / r2) * nb02;
++            x = src1_base + (size_t)i13 * s13 + (size_t)i12 * s12 + (size_t)y * s11;
++            d = dst_base  + (size_t)i13 * sd3 + (size_t)i12 * sd2 + (size_t)y * sd1 + row;
++        }
++        const block_ts_ptq1_0 * planes = (const block_ts_ptq1_0 *)(w + (size_t)row * nb01);
++        float acc = 0.0f;
++        for (int64_t ib = 0; ib < nb; ++ib) {
++            const src1_t * xb = x + ib * QK_TS_PTQ1_0;
++#pragma unroll
++            for (int p = 0; p < n_planes; ++p) {
++                acc += ts_ptq_plane_dot_lane(planes + ib * n_planes + p, xb, lane);
++            }
++        }
++        acc = warp_reduce_sum(acc);
++        if (lane == 0) {
++            *d = acc;
++        }
++    }
++    }
++}
++
++template <int n_planes, typename src1_t>
++static void ts_ptq_launch_mmv(cudaStream_t stream, const ggml_tensor * src0, const ggml_tensor * src1,
++                              const ggml_tensor * ids, ggml_tensor * dst) {
++    const bool is_moe = ids != nullptr;
++    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne02 = src0->ne[2], ne03 = src0->ne[3];
++    const int64_t ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
++    const int64_t r2 = is_moe ? 1 : ne12 / ne02;
++    const int64_t r3 = is_moe ? 1 : ne13 / ne03;
++    const size_t e1 = ggml_type_size(src1->type);
++    const int64_t total_y = is_moe ? ids->ne[0] : ne11;
++    const int64_t total_z = is_moe ? ids->ne[1] : ne12 * ne13;
++    constexpr int NW = 4;
++    const dim3 grid((unsigned int)((ne01 + NW - 1) / NW),
++                    (unsigned int)MIN(total_y, (int64_t)UINT16_MAX),
++                    (unsigned int)MIN(total_z, (int64_t)UINT16_MAX));
++    const dim3 block(32, NW, 1);
++    const size_t si0 = is_moe ? ids->nb[0] / sizeof(int32_t) : 0;
++    const size_t si1 = is_moe ? ids->nb[1] / sizeof(int32_t) : 0;
++#define TS_PTQ_ARGS (const char *)src0->data, (const src1_t *)src1->data, is_moe ? (const int32_t *)ids->data : nullptr, \
++        (float *)dst->data, ne00, ne01, ne02, ne11, ne12, r2, r3, total_y, total_z, src0->nb[1], src0->nb[2], src0->nb[3], \
++        src1->nb[1] / e1, src1->nb[2] / e1, src1->nb[3] / e1, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), \
++        dst->nb[3] / sizeof(float), si0, si1
++    if (is_moe) {
++        k_ts_ptq_mul_mat_vec<n_planes, src1_t, true><<<grid, block, 0, stream>>>(TS_PTQ_ARGS);
++    } else {
++        k_ts_ptq_mul_mat_vec<n_planes, src1_t, false><<<grid, block, 0, stream>>>(TS_PTQ_ARGS);
++    }
++#undef TS_PTQ_ARGS
++}
++
++bool ggml_cuda_ts_ptq_use_mmv(const ggml_tensor * src1, const ggml_tensor * ids) {
++    const int64_t cols = ids ? ids->ne[1] : src1->ne[1] * src1->ne[2] * src1->ne[3];
++    return cols <= GGML_CUDA_TS_PTQ_MMV_MAX_COLS;
++}
++
++void ggml_cuda_ts_ptq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                                  const ggml_tensor * ids, ggml_tensor * dst) {
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(src0->ne[0] % QK_TS_PTQ1_0 == 0);
++    GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
++    cudaStream_t stream = ctx.stream();
++    const bool two = src0->type == GGML_TYPE_TS_PTQ2_0;
++    GGML_ASSERT(two || src0->type == GGML_TYPE_TS_PTQ1_0);
++    switch (src1->type) {
++        case GGML_TYPE_F32:
++            two ? ts_ptq_launch_mmv<2, float>(stream, src0, src1, ids, dst) : ts_ptq_launch_mmv<1, float>(stream, src0, src1, ids, dst);
++            break;
++        case GGML_TYPE_BF16:
++            two ? ts_ptq_launch_mmv<2, nv_bfloat16>(stream, src0, src1, ids, dst) : ts_ptq_launch_mmv<1, nv_bfloat16>(stream, src0, src1, ids, dst);
++            break;
++        case GGML_TYPE_F16:
++            two ? ts_ptq_launch_mmv<2, half>(stream, src0, src1, ids, dst) : ts_ptq_launch_mmv<1, half>(stream, src0, src1, ids, dst);
++            break;
++        default:
++            GGML_ABORT("%s: unsupported src1 type %s\n", __func__, ggml_type_name(src1->type));
++    }
++}
++
+ // ============================================================================
+ // 1-Barrier FP32 FWHT R2048 & 0-Barrier R256 with Fused Sign-Flip Prologue
+ // Exact ordering: x_rot = FWHT_d(x * signs) / sqrt(d)
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cuh b/ggml/src/ggml-cuda/ts-cuda.cuh
+index 1730743..3e1c1e9 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cuh
++++ b/ggml/src/ggml-cuda/ts-cuda.cuh
+@@ -77,6 +77,16 @@ void ggml_cuda_ts_mul_mat_id(
+         const ggml_tensor * ids,
+         ggml_tensor * dst);
+ 
++// TS_PTQ1_0 / TS_PTQ2_0 mat-vec for MUL_MAT (ids == nullptr) and MUL_MAT_ID; used when
++// ggml_cuda_ts_ptq_use_mmv() is true, otherwise the caller dequantizes to F16 and runs the F16 path.
++bool ggml_cuda_ts_ptq_use_mmv(const ggml_tensor * src1, const ggml_tensor * ids);
++void ggml_cuda_ts_ptq_mul_mat_vec(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0,
++        const ggml_tensor * src1,
++        const ggml_tensor * ids,
++        ggml_tensor * dst);
++
+ // Dequantization converters (contiguous, used by convert.cu & cuBLAS fallback)
+ template <typename dst_t>
+ void dequantize_row_tq1_0_cuda(const void * vx, dst_t * y, int64_t k, cudaStream_t stream);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 31a6b6a..3a2bc88 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3427,7 +3427,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+-                GGML_ASSERT(id >= 0 && id < n_expert);
++                if (id < 0) {
++                    continue; // split-gear MUL_MAT_ID: -1 marks a token whose expert sits in another gear tensor
++                }
++                GGML_ASSERT(id < n_expert);
+                 st.used[id] = true;
+             }
+         }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f6d56b1..c127110 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14548,6 +14548,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
+ 
++    // true-ternary routed experts (TS_PTQ1_0 one plane, TS_PTQ2_0 two planes, 128-weight blocks): the Qwen4
++    // gate_up (1024 x 2048) and down (2048 x 512) shapes, decode (mat-vec) and prefill (F16 fallback) batch sizes
++    for (ggml_type ta : {GGML_TYPE_TS_PTQ1_0, GGML_TYPE_TS_PTQ2_0}) {
++        for (int n : {1, 3, 16, 17, 64}) {
++            test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 64, 8, false, 1024, n, 2048));
++            test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 64, 8, false, 2048, n, 512));
++            test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 1024, n, 2048, {1, 1}, {1, 1}));
++        }
++        test_cases.emplace_back(new test_mul_mat(ta, GGML_TYPE_F32, 256, 2, 384, {3, 2}, {2, 1}));
++    }
++
+     // repeated expert ids within a row
+     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+         for (int n : {9, 16, 33, 64}) {
+-- 
+2.56.0
+
