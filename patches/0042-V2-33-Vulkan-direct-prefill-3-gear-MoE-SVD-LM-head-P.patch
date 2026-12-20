@@ -1,0 +1,3148 @@
+From 7a268502a32a4cc239f341872883b379533644c9 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:31:10 -0500
+Subject: [PATCH 42/45] V2-33: Vulkan direct prefill, 3-gear MoE, SVD LM-head,
+ PLE Eigen128, and post-sign FWHT
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  | 117 ++++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   8 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 639 +++++++++++++++++-
+ .../vulkan-shaders/dequant_funcs_cm2.glsl     | 168 +++++
+ .../vulkan-shaders/mul_mat_vec_ts_lm16.comp   |  44 +-
+ .../vulkan-shaders/mul_mat_vec_ts_lm9.comp    | 102 +--
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    |   5 +
+ .../vulkan-shaders/mul_mm_cm2.comp            |  12 +-
+ .../vulkan-shaders/mul_mm_funcs.glsl          | 104 +++
+ .../vulkan-shaders/ts_hadamard.comp           |  32 +-
+ .../ts_moe_3gear_down_reduce.comp             | 357 ++++++++++
+ .../vulkan-shaders/ts_moe_3gear_gate_up.comp  | 353 ++++++++++
+ .../ts_moe_3gear_swiglu_r256.comp             | 259 +++++++
+ .../vulkan-shaders/ts_ple_eigen128.comp       |  47 ++
+ .../vulkan-shaders/ts_svd_lmhead.comp         | 540 +++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   6 +
+ 16 files changed, 2717 insertions(+), 76 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_down_reduce.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_gate_up.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_swiglu_r256.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ts_ple_eigen128.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/ts_svd_lmhead.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 645232e..1a4695b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -247,6 +247,123 @@ struct vk_op_ts_hadamard_push_constants {
+     float scale;
+ };
+ 
++struct vk_op_ts_ple_eigen128_push_constants {
++    uint32_t n_cols;
++    uint32_t a_off_v4;
++    uint32_t b_off;
++    uint32_t d_off;
++    uint32_t stride_b;
++    uint32_t stride_d;
++};
++static_assert(sizeof(vk_op_ts_ple_eigen128_push_constants) <= 128);
++
++struct vk_op_ts_moe_3gear_swiglu_push_constants {
++    uint32_t n_ff_e;
++    uint32_t blocks_per_exp;
++    uint32_t total_blocks;
++    uint32_t has_signs;
++    uint32_t gu_off;
++    uint32_t dst_off;
++    float    swiglu_limit;
++    float    scale;
++};
++static_assert(sizeof(vk_op_ts_moe_3gear_swiglu_push_constants) <= 128);
++
++struct vk_op_ts_moe_3gear_gate_up_push_constants {
++    uint32_t k_in;
++    uint32_t n_out;
++    uint32_t slice_rows;
++    uint32_t n_exp;
++    uint32_t k_used;
++    uint32_t n_tok;
++    uint32_t x_ne1;
++    uint32_t x_is_3d;
++    uint32_t sx1;
++    uint32_t sx2;
++    uint32_t si0;
++    uint32_t si1;
++    uint32_t sd1;
++    uint32_t sd2;
++    uint32_t gids_packed;
++    uint32_t types_packed;
++    uint32_t np0;
++    uint32_t np1;
++    uint32_t np2;
++    uint32_t ne0;
++    uint32_t ne1;
++    uint32_t ne2;
++    uint32_t na0;
++    uint32_t na1;
++    uint32_t na2;
++    uint32_t x_off;
++    uint32_t sel_off;
++    uint32_t d_off;
++    uint32_t map_off;
++};
++static_assert(sizeof(vk_op_ts_moe_3gear_gate_up_push_constants) == 116 &&
++              sizeof(vk_op_ts_moe_3gear_gate_up_push_constants) <= 128);
++
++struct vk_op_ts_moe_3gear_down_reduce_push_constants {
++    uint32_t k_in;
++    uint32_t n_out;
++    uint32_t dn_map_off;
++    uint32_t n_exp;
++    uint32_t k_used;
++    uint32_t n_tok;
++    uint32_t sx1;
++    uint32_t sx2;
++    uint32_t si0;
++    uint32_t si1;
++    uint32_t sw_slot;
++    uint32_t sw_tok;
++    uint32_t sd1;
++    uint32_t gids_packed;
++    uint32_t types_packed;
++    uint32_t np0;
++    uint32_t np1;
++    uint32_t np2;
++    uint32_t ne0;
++    uint32_t ne1;
++    uint32_t ne2;
++    uint32_t na0;
++    uint32_t na1;
++    uint32_t na2;
++    uint32_t x_off;
++    uint32_t sel_off;
++    uint32_t w_off;
++    uint32_t d_off;
++    uint32_t map_off;
++};
++static_assert(sizeof(vk_op_ts_moe_3gear_down_reduce_push_constants) == 116 &&
++              sizeof(vk_op_ts_moe_3gear_down_reduce_push_constants) <= 128);
++
++struct vk_op_ts_svd_lmhead_push_constants {
++    uint32_t D;
++    uint32_t V;
++    uint32_t r;
++    uint32_t vr_s1;
++    uint32_t w_type;
++    uint32_t u_type;
++    uint32_t h_elem_off;
++    uint32_t d_elem_off;
++    uint32_t top_k;
++    uint32_t dense_thresh;
++    uint32_t k0_eff;
++    uint32_t approx_mode;
++    float    min_p;
++    float    temp;
++    float    eps_extra;
++    uint32_t off_z;
++    uint32_t off_norms;
++    uint32_t off_scnt;
++    uint32_t off_sids;
++    uint32_t off_ssc;
++    uint32_t off_ub;
++    uint32_t off_surv;
++};
++static_assert(sizeof(vk_op_ts_svd_lmhead_push_constants) == 88 &&
++              sizeof(vk_op_ts_svd_lmhead_push_constants) <= 128);
++
+ struct vk_op_dsv4_hc_comb_push_constants {
+     uint32_t n_tokens;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 7400cc5..51c005b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1014,6 +1014,13 @@ struct vk_device_struct {
+     vk_pipeline pipeline_ts_hadamard_r256_f32;
+     vk_pipeline pipeline_ts_hadamard_r512_f32;
+     vk_pipeline pipeline_ts_hadamard_r2048_f32;
++    vk_pipeline pipeline_ts_ple_eigen128_f32;
++    vk_pipeline pipeline_ts_moe_3gear_swiglu_r128_f32;
++    vk_pipeline pipeline_ts_moe_3gear_swiglu_r256_f32;
++    vk_pipeline pipeline_ts_moe_3gear_swiglu_r512_f32;
++    vk_pipeline pipeline_ts_moe_3gear_gate_up_f32;
++    vk_pipeline pipeline_ts_moe_3gear_down_reduce_f32;
++    vk_pipeline pipeline_ts_svd_lmhead_f32[7];
+     vk_pipeline pipeline_cumsum_f32;
+     vk_pipeline pipeline_cumsum_small_f32;
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+@@ -1416,6 +1423,7 @@ struct ggml_backend_vk_context {
+     bool fused_topk_qsa {};
+     bool fused_hc_post_gate {};
+     bool fused_ts_signed_fwht {};
++    bool fused_ts_post_signed_fwht {};
+     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+ 
+     // for GGML_VK_PERF_LOGGER
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dd9ac8d..9049979 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2673,6 +2673,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     static const ggml_type non_lut_quant_types[] = {
+         GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
+         GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
++        GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16, GGML_TYPE_TS_PTQ1_0, GGML_TYPE_TS_PTQ2_0, GGML_TYPE_TS_TQ2_0,
+     };
+ 
+ #define FOR_EACH_LUT_TYPE_NONFP4(X) \
+@@ -2891,7 +2892,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+                 continue;
+             }
+-            auto& tc = ((type >= GGML_TYPE_Q2_K && type <= GGML_TYPE_Q6_K) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0) ? tc_mmq_k : tc_mmq;
++            auto& tc = ((type >= GGML_TYPE_Q2_K && type <= GGML_TYPE_Q6_K) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 ||
++                        type == GGML_TYPE_TS_LM9 || type == GGML_TYPE_TS_LM16 || type == GGML_TYPE_TS_PTQ1_0 ||
++                        type == GGML_TYPE_TS_PTQ2_0 || type == GGML_TYPE_TS_TQ2_0) ? tc_mmq_k : tc_mmq;
+             spec_fn_t qs = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a, (uint32_t)type); };
+             create_cm2_pipelines({type, GGML_TYPE_F16, false, true},  tc, "matmul_quant_f16_f16acc", matmul_quant_f16_f16acc_cm2_len, matmul_quant_f16_f16acc_cm2_data, sizeof(vk_mat_mat_push_constants), 3, qs);
+             create_cm2_pipelines({type, GGML_TYPE_F16, false, false}, tc, "matmul_quant_f16",        matmul_quant_f16_cm2_len,        matmul_quant_f16_cm2_data,        sizeof(vk_mat_mat_push_constants), 3, qs);
+@@ -4368,6 +4371,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 ggml_vk_create_pipeline(device, device->pipeline_ts_hadamard_r512_f32,  "ts_hadamard_r512_shmem_f32",  ts_hadamard_shmem_f32_len, ts_hadamard_shmem_f32_data, "main", 3, sizeof(vk_op_ts_hadamard_push_constants), {1, 1, 1}, {  512u, 256u }, 1);
+                 ggml_vk_create_pipeline(device, device->pipeline_ts_hadamard_r2048_f32, "ts_hadamard_r2048_shmem_f32", ts_hadamard_shmem_f32_len, ts_hadamard_shmem_f32_data, "main", 3, sizeof(vk_op_ts_hadamard_push_constants), {1, 1, 1}, { 2048u, 256u }, 1);
+             }
++            // TritSpeed v2 Mode 2 SwiGLU + FWHT (rdim in {128, 256, 512})
++            if (ts_fwht_subgroup) {
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r128_f32, "ts_moe_3gear_swiglu_r128_f32", ts_moe_3gear_swiglu_r256_f32_len, ts_moe_3gear_swiglu_r256_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 128u, 256u }, 1, true, true, device->subgroup_size);
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r256_f32, "ts_moe_3gear_swiglu_r256_f32", ts_moe_3gear_swiglu_r256_f32_len, ts_moe_3gear_swiglu_r256_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 256u, 256u }, 1, true, true, device->subgroup_size);
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r512_f32, "ts_moe_3gear_swiglu_r512_f32", ts_moe_3gear_swiglu_r256_f32_len, ts_moe_3gear_swiglu_r256_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 512u, 256u }, 1, true, true, device->subgroup_size);
++            } else {
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r128_f32, "ts_moe_3gear_swiglu_r128_shmem_f32", ts_moe_3gear_swiglu_r256_shmem_f32_len, ts_moe_3gear_swiglu_r256_shmem_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 128u, 256u }, 1);
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r256_f32, "ts_moe_3gear_swiglu_r256_shmem_f32", ts_moe_3gear_swiglu_r256_shmem_f32_len, ts_moe_3gear_swiglu_r256_shmem_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 256u, 256u }, 1);
++                ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_swiglu_r512_f32, "ts_moe_3gear_swiglu_r512_shmem_f32", ts_moe_3gear_swiglu_r256_shmem_f32_len, ts_moe_3gear_swiglu_r256_shmem_f32_data, "main", 3, sizeof(vk_op_ts_moe_3gear_swiglu_push_constants), {1, 1, 1}, { 512u, 256u }, 1);
++            }
++        }
++        // TritSpeed v2 PLE Eigen128, 3-gear MoE (GATE_UP / DOWN_REDUCE), and SVD LM-head pipelines
++        if (device->properties.limits.maxComputeWorkGroupInvocations >= 128) {
++            ggml_vk_create_pipeline(device, device->pipeline_ts_ple_eigen128_f32, "ts_ple_eigen128_f32",
++                ts_ple_eigen128_f32_len, ts_ple_eigen128_f32_data, "main", 3, sizeof(vk_op_ts_ple_eigen128_push_constants), {1, 1, 1}, {}, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_gate_up_f32, "ts_moe_3gear_gate_up_f32",
++                ts_moe_3gear_gate_up_f32_len, ts_moe_3gear_gate_up_f32_data, "main", 10, sizeof(vk_op_ts_moe_3gear_gate_up_push_constants), {1, 1, 1}, {}, 1);
++            ggml_vk_create_pipeline(device, device->pipeline_ts_moe_3gear_down_reduce_f32, "ts_moe_3gear_down_reduce_f32",
++                ts_moe_3gear_down_reduce_f32_len, ts_moe_3gear_down_reduce_f32_data, "main", 11, sizeof(vk_op_ts_moe_3gear_down_reduce_push_constants), {1, 1, 1}, {}, 1);
++            for (uint32_t st = 0; st < 7; ++st) {
++                ggml_vk_create_pipeline(device, device->pipeline_ts_svd_lmhead_f32[st],
++                    "ts_svd_lmhead_f32_s" + std::to_string(st),
++                    ts_svd_lmhead_f32_len, ts_svd_lmhead_f32_data, "main", 9, sizeof(vk_op_ts_svd_lmhead_push_constants), {1, 1, 1}, { st }, 1);
++            }
+         }
+     }
+ 
+@@ -7332,6 +7359,10 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
+ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
+         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
+         bool mul_mat_id = false, bool stream_k = false) {
++    if (ggml_vk_is_ts_custom_cb_type(src0_type) && !ggml_vk_ts_codebook_is_default(src0_type)) {
++        // Direct MULMAT_QUANT uses compiled-in default LM9/LM16 codebooks; fall back to dequant+F16 when custom codebook is active
++        return nullptr;
++    }
+     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
+     vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k};
+     auto it = ctx->device->pipeline_matmul.find(key);
+@@ -8740,6 +8771,584 @@ static void ggml_vk_ts_signed_fwht(ggml_backend_vk_context * ctx, vk_context & s
+     ggml_vk_dispatch_pipeline(ctx, subctx, ts_pipe, { x_buf, s_buf, d_buf }, pc, { wg_x, 1, 1 });
+ }
+ 
++// TritSpeed v2: Fused MUL_MAT(GGML_HINT_SRC0_IS_HADAMARD) -> [optional RESHAPE] -> MUL(y, signs_1d_f32) (has_signs == 2)
++static bool ggml_vk_can_fuse_ts_post_signed_fwht(
++        const ggml_backend_vk_context * ctx,
++        const ggml_cgraph * cgraph,
++        int node_idx,
++        int & extra_ops) {
++    const ggml_tensor * fwht_node = cgraph->nodes[node_idx];
++    if (fwht_node->op != GGML_OP_MUL_MAT ||
++        ggml_get_op_params_i32(fwht_node, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
++        fwht_node->src[2] != nullptr ||
++        fwht_node->type != GGML_TYPE_F32 || !ggml_is_contiguous(fwht_node) ||
++        fwht_node->src[0]->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const ggml_tensor * x_src = fwht_node->src[1];
++    const int64_t n = fwht_node->ne[0];
++    if (!x_src || x_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_src) ||
++        !ggml_are_same_shape(x_src, fwht_node) ||
++        ggml_vk_ts_hadamard_pipeline(ctx->device, n) == nullptr) {
++        return false;
++    }
++
++    const ggml_tensor * mul_node = nullptr;
++    const ggml_tensor * mid_node = fwht_node;
++    if (node_idx + 2 < cgraph->n_nodes &&
++        cgraph->nodes[node_idx + 1]->op == GGML_OP_RESHAPE &&
++        cgraph->nodes[node_idx + 2]->op == GGML_OP_MUL) {
++        const ggml_tensor * rsh = cgraph->nodes[node_idx + 1];
++        mul_node = cgraph->nodes[node_idx + 2];
++        if (rsh->src[0] != fwht_node || !ggml_is_contiguous(rsh)) {
++            return false;
++        }
++        if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL })) {
++            return false;
++        }
++        mid_node = rsh;
++        extra_ops = 2;
++    } else if (node_idx + 1 < cgraph->n_nodes &&
++               cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
++        mul_node = cgraph->nodes[node_idx + 1];
++        if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL })) {
++            return false;
++        }
++        extra_ops = 1;
++    } else {
++        return false;
++    }
++
++    if (mul_node->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul_node) ||
++        ggml_nelements(mul_node) != ggml_nelements(fwht_node) || mul_node->ne[0] != n) {
++        return false;
++    }
++
++    const ggml_tensor * s_src = nullptr;
++    if (mul_node->src[0] == mid_node && ggml_are_same_shape(mid_node, mul_node) &&
++        mul_node->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_node->src[1]) &&
++        mul_node->src[1]->ne[0] == n && ggml_nrows(mul_node->src[1]) == 1) {
++        s_src = mul_node->src[1];
++    } else if (mul_node->src[1] == mid_node && ggml_are_same_shape(mid_node, mul_node) &&
++               mul_node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_node->src[0]) &&
++               mul_node->src[0]->ne[0] == n && ggml_nrows(mul_node->src[0]) == 1) {
++        s_src = mul_node->src[0];
++    } else {
++        return false;
++    }
++
++    if ((vk_tensor_offset(s_src) + s_src->view_offs) % ctx->device->properties.limits.minStorageBufferOffsetAlignment != 0) {
++        return false;
++    }
++    return true;
++}
++
++static void ggml_vk_ts_post_signed_fwht(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * fwht_node = cgraph->nodes[node_idx];
++    ggml_tensor *       mul_node  = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++    const ggml_tensor * mid_node  = (ctx->num_additional_fused_ops == 2) ? cgraph->nodes[node_idx + 1] : fwht_node;
++    const ggml_tensor * x_src     = fwht_node->src[1];
++    const ggml_tensor * s_src     = (mul_node->src[0] == mid_node) ? mul_node->src[1] : mul_node->src[0];
++    const int64_t       n         = fwht_node->ne[0];
++
++    vk_pipeline ts_pipe = ggml_vk_ts_hadamard_pipeline(ctx->device, n);
++    GGML_ASSERT(ts_pipe != nullptr);
++    const uint32_t n_rows      = (uint32_t)ggml_nrows(fwht_node);
++    const uint32_t rows_per_wg = (n == 2048) ? 1u : 8u;
++    const uint32_t max_wg_x    = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
++    const uint32_t wg_x        = std::min(CEIL_DIV(n_rows, rows_per_wg), max_wg_x);
++    ggml_pipeline_request_descriptor_sets(ctx, ts_pipe, 1);
++
++    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x_src, true);
++    const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, s_src, false);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, mul_node, true);
++
++    vk_op_ts_hadamard_push_constants pc = {
++        n_rows,
++        0,
++        0,
++        2, // post-sign multiply mode: FWHT(x)/sqrt(N) * signs
++        1.0f / std::sqrt((float)n),
++    };
++    init_pushconst_tensor_offsets(ctx, pc, x_src, nullptr, nullptr, nullptr, mul_node);
++    ggml_vk_dispatch_pipeline(ctx, subctx, ts_pipe, { x_buf, s_buf, d_buf }, pc, { wg_x, 1, 1 });
++}
++
++// TritSpeed v2 PLE Eigen128 specialized F32[128,128] x F32[128,N] fast path
++static bool ggml_vk_can_use_ts_ple_eigen128(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    if (ctx->num_additional_fused_ops != 0 || ctx->device->pipeline_ts_ple_eigen128_f32 == nullptr) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[0] != 128 || src0->ne[1] != 128 || src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    const int64_t n_cols = ggml_nrows(src1);
++    if (n_cols <= 0 || n_cols > 256 || (get_misalign_bytes(ctx, src0) % 16) != 0) {
++        return false;
++    }
++    return true;
++}
++
++static void ggml_vk_ts_ple_eigen128(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    vk_pipeline pipe = ctx->device->pipeline_ts_ple_eigen128_f32;
++    const uint32_t n_cols = (uint32_t)ggml_nrows(src1);
++    ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
++
++    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    vk_op_ts_ple_eigen128_push_constants pc = {
++        n_cols,
++        get_misalign_bytes(ctx, src0) / 16u,
++        get_misalign_bytes(ctx, src1) / (uint32_t)sizeof(float),
++        get_misalign_bytes(ctx, dst)  / (uint32_t)sizeof(float),
++        128u,
++        128u,
++    };
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { a_buf, b_buf, d_buf }, pc, { n_cols, 1, 1 });
++}
++
++// TritSpeed v2 Native GGML_OP_TS_MOE_3GEAR on Vulkan
++static bool ggml_vk_supports_ts_moe_3gear(const vk_device & device, const ggml_tensor * op) {
++    if (!op || op->op != GGML_OP_TS_MOE_3GEAR || op->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const int32_t mode = ggml_get_op_params_i32(op, 0);
++    if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
++        const ggml_tensor * gu    = op->src[0];
++        const ggml_tensor * signs = (ggml_get_op_params_i32(op, 1) != 0) ? op->src[1] : nullptr;
++        if (!gu || gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || !ggml_is_contiguous(op)) {
++            return false;
++        }
++        const int64_t rdim = signs ? signs->ne[0] : 256;
++        if (rdim != 128 && rdim != 256 && rdim != 512) {
++            return false;
++        }
++        if (op->ne[0] % rdim != 0) {
++            return false;
++        }
++        if (signs != nullptr) {
++            if (signs->type != GGML_TYPE_F32 || !ggml_is_contiguous(signs) ||
++                (vk_tensor_offset(signs) + signs->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
++                return false;
++            }
++        }
++        return (rdim == 128 ? device->pipeline_ts_moe_3gear_swiglu_r128_f32 :
++                rdim == 512 ? device->pipeline_ts_moe_3gear_swiglu_r512_f32 :
++                              device->pipeline_ts_moe_3gear_swiglu_r256_f32) != nullptr;
++    }
++
++    if (mode == GGML_TS_MOE_3GEAR_GATE_UP || mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
++        if (mode == GGML_TS_MOE_3GEAR_GATE_UP && device->pipeline_ts_moe_3gear_gate_up_f32 == nullptr) {
++            return false;
++        }
++        if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE && device->pipeline_ts_moe_3gear_down_reduce_f32 == nullptr) {
++            return false;
++        }
++        const ggml_tensor * w0       = op->src[0];
++        const ggml_tensor * w1       = op->src[1];
++        const ggml_tensor * w2       = op->src[2];
++        const ggml_tensor * exp_map  = op->src[3];
++        const ggml_tensor * x_in     = op->src[4];
++        const ggml_tensor * sel_exps = op->src[5];
++        if (!w0 || !w1 || !w2 || !exp_map || !x_in || !sel_exps) {
++            return false;
++        }
++        if ((exp_map->type != GGML_TYPE_I16 && exp_map->type != GGML_TYPE_I32) || !ggml_is_contiguous(exp_map) || exp_map->ne[1] < 2) {
++            return false;
++        }
++        if (sel_exps->type != GGML_TYPE_I32 || x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in)) {
++            return false;
++        }
++        if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
++            const ggml_tensor * wgt = op->src[6];
++            if (!wgt || wgt->type != GGML_TYPE_F32) {
++                return false;
++            }
++        }
++        const int32_t raw_mask     = ggml_get_op_params_i32(op, 4);
++        const int32_t present_mask = raw_mask & 0x7;
++        const int32_t arena_mask   = (raw_mask >> 4) & 0x7;
++        const int32_t check_mask   = (present_mask != 0 || arena_mask != 0) ? present_mask : 0x7;
++        const size_t  align        = device->properties.limits.minStorageBufferOffsetAlignment;
++
++        auto check_aligned = [align](const ggml_tensor * t) {
++            return t != nullptr && ((vk_tensor_offset(t) + t->view_offs) % align == 0);
++        };
++        if ((check_mask & 1) && (w0->type != GGML_TYPE_TQ1_0 && w0->type != GGML_TYPE_TS_PTQ1_0)) return false;
++        if ((check_mask & 2) && (w1->type != GGML_TYPE_TS_LM9 && w1->type != GGML_TYPE_TS_TQ2_0 && w1->type != GGML_TYPE_TS_PTQ2_0)) return false;
++        if ((check_mask & 4) && (w2->type != GGML_TYPE_TS_LM16)) return false;
++        if ((check_mask & 1) && (!ggml_is_contiguous(w0) || !check_aligned(w0))) return false;
++        if ((check_mask & 2) && (!ggml_is_contiguous(w1) || !check_aligned(w1))) return false;
++        if ((check_mask & 4) && (!ggml_is_contiguous(w2) || !check_aligned(w2))) return false;
++        if ((check_mask & 2) && w1->type == GGML_TYPE_TS_LM9 && !ggml_vk_ts_codebook_is_default(GGML_TYPE_TS_LM9)) return false;
++        if ((check_mask & 4) && !ggml_vk_ts_codebook_is_default(GGML_TYPE_TS_LM16)) return false;
++
++        const int arena_base = (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) ? 7 : 6;
++        for (int g = 0; g < 3; ++g) {
++            if (arena_mask & (1 << g)) {
++                const ggml_tensor * a = op->src[arena_base + g];
++                if (!a || !ggml_is_contiguous(a) || !check_aligned(a)) return false;
++                if (g == 0 && a->type != GGML_TYPE_TQ1_0 && a->type != GGML_TYPE_TS_PTQ1_0) return false;
++                if (g == 1 && a->type != GGML_TYPE_TS_LM9 && a->type != GGML_TYPE_TS_TQ2_0 && a->type != GGML_TYPE_TS_PTQ2_0) return false;
++                if (g == 2 && a->type != GGML_TYPE_TS_LM16) return false;
++                if (g == 1 && a->type == GGML_TYPE_TS_LM9 && !ggml_vk_ts_codebook_is_default(GGML_TYPE_TS_LM9)) return false;
++                if (g == 2 && !ggml_vk_ts_codebook_is_default(GGML_TYPE_TS_LM16)) return false;
++            }
++        }
++        const bool any_256 =
++            ((check_mask & 1) && w0->type == GGML_TYPE_TQ1_0) ||
++            ((check_mask & 2) && (w1->type == GGML_TYPE_TS_LM9 || w1->type == GGML_TYPE_TS_TQ2_0)) ||
++            ((check_mask & 4) != 0) ||
++            ((arena_mask & 1) && op->src[arena_base + 0]->type == GGML_TYPE_TQ1_0) ||
++            ((arena_mask & 2) && (op->src[arena_base + 1]->type == GGML_TYPE_TS_LM9 || op->src[arena_base + 1]->type == GGML_TYPE_TS_TQ2_0)) ||
++            ((arena_mask & 4) != 0);
++        const int64_t k_align = any_256 ? 256 : 128;
++        if (x_in->ne[0] % k_align != 0) {
++            return false;
++        }
++        return true;
++    }
++    return false;
++}
++
++static void ggml_vk_ts_moe_3gear(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const int32_t mode = ggml_get_op_params_i32(dst, 0);
++    if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
++        const ggml_tensor * gu    = dst->src[0];
++        const ggml_tensor * signs = (ggml_get_op_params_i32(dst, 1) != 0) ? dst->src[1] : nullptr;
++        const float swiglu_limit  = ggml_get_op_params_f32(dst, 2);
++        const uint32_t rdim       = (uint32_t)(signs ? signs->ne[0] : 256);
++        const uint32_t n_ff_e     = (uint32_t)dst->ne[0];
++        const uint32_t blocks_per_exp = n_ff_e / rdim;
++        const uint32_t n_exps     = (uint32_t)(dst->ne[1] * dst->ne[2] * dst->ne[3]);
++        const uint32_t total_blks = n_exps * blocks_per_exp;
++
++        vk_pipeline pipe = (rdim == 128u) ? ctx->device->pipeline_ts_moe_3gear_swiglu_r128_f32
++                         : (rdim == 512u) ? ctx->device->pipeline_ts_moe_3gear_swiglu_r512_f32
++                                          : ctx->device->pipeline_ts_moe_3gear_swiglu_r256_f32;
++        GGML_ASSERT(pipe != nullptr);
++        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
++
++        const vk_subbuffer gu_buf = ggml_vk_tensor_subbuffer(ctx, gu, true);
++        const vk_subbuffer s_buf  = signs ? ggml_vk_tensor_subbuffer(ctx, signs, false) : gu_buf;
++        const vk_subbuffer d_buf  = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++        vk_op_ts_moe_3gear_swiglu_push_constants pc = {
++            n_ff_e,
++            blocks_per_exp,
++            total_blks,
++            signs ? 1u : 0u,
++            get_misalign_bytes(ctx, gu)  / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++            swiglu_limit,
++            1.0f / std::sqrt((float)rdim),
++        };
++        const uint32_t wg_x = std::min(CEIL_DIV(total_blks, 8u), ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { gu_buf, s_buf, d_buf }, pc, { wg_x, 1, 1 });
++        return;
++    }
++
++    const ggml_tensor * w0       = dst->src[0];
++    const ggml_tensor * w1       = dst->src[1];
++    const ggml_tensor * w2       = dst->src[2];
++    const ggml_tensor * exp_map  = dst->src[3];
++    const ggml_tensor * x_in     = dst->src[4];
++    const ggml_tensor * sel_exps = dst->src[5];
++
++    const uint32_t gid0         = (uint32_t)(ggml_get_op_params_i32(dst, 1) & 0xF);
++    const uint32_t gid1         = (uint32_t)(ggml_get_op_params_i32(dst, 2) & 0xF);
++    const uint32_t gid2         = (uint32_t)(ggml_get_op_params_i32(dst, 3) & 0xF);
++    const uint32_t raw_mask     = (uint32_t)ggml_get_op_params_i32(dst, 4);
++    const uint32_t present_mask = raw_mask & 0x7u;
++    const uint32_t arena_mask   = (raw_mask >> 4u) & 0x7u;
++    const uint32_t eff_present  = (present_mask != 0u || arena_mask != 0u) ? present_mask : 0x7u;
++    const uint32_t np0          = (uint32_t)std::max<int32_t>(0, ggml_get_op_params_i32(dst, 5));
++    const uint32_t np1          = (uint32_t)std::max<int32_t>(0, ggml_get_op_params_i32(dst, 6));
++    const uint32_t np2          = (uint32_t)std::max<int32_t>(0, ggml_get_op_params_i32(dst, 7));
++
++    const int arena_base = (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) ? 7 : 6;
++    const ggml_tensor * a0 = (arena_mask & 1u) ? dst->src[arena_base + 0] : nullptr;
++    const ggml_tensor * a1 = (arena_mask & 2u) ? dst->src[arena_base + 1] : nullptr;
++    const ggml_tensor * a2 = (arena_mask & 4u) ? dst->src[arena_base + 2] : nullptr;
++
++    const ggml_type t0 = (eff_present & 1u) ? w0->type : (a0 ? a0->type : w0->type);
++    const ggml_type t1 = (eff_present & 2u) ? w1->type : (a1 ? a1->type : w1->type);
++    const uint32_t slot0_kind = (t0 == GGML_TYPE_TS_PTQ1_0) ? 1u : 0u;
++    const uint32_t slot1_kind = (t1 == GGML_TYPE_TS_TQ2_0) ? 1u : ((t1 == GGML_TYPE_TS_PTQ2_0) ? 2u : 0u);
++    const uint32_t map_is_i32 = (exp_map->type == GGML_TYPE_I32) ? 1u : 0u;
++    const uint32_t gids_packed = gid0 | (gid1 << 4u) | (gid2 << 8u) | (eff_present << 12u) | (arena_mask << 16u) | (map_is_i32 << 20u);
++    const uint32_t types_packed = slot0_kind | (slot1_kind << 8u);
++
++    const vk_subbuffer x_buf   = ggml_vk_tensor_subbuffer(ctx, x_in, true);
++    const vk_subbuffer sel_buf = ggml_vk_tensor_subbuffer(ctx, sel_exps, true);
++    const vk_subbuffer map_buf = ggml_vk_tensor_subbuffer(ctx, exp_map, true);
++    const vk_subbuffer d_buf   = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    const vk_subbuffer w0_buf  = (eff_present & 1u) ? ggml_vk_tensor_subbuffer(ctx, w0, false) : x_buf;
++    const vk_subbuffer w1_buf  = (eff_present & 2u) ? ggml_vk_tensor_subbuffer(ctx, w1, false) : x_buf;
++    const vk_subbuffer w2_buf  = (eff_present & 4u) ? ggml_vk_tensor_subbuffer(ctx, w2, false) : x_buf;
++    const vk_subbuffer a0_buf  = a0 ? ggml_vk_tensor_subbuffer(ctx, a0, false) : w0_buf;
++    const vk_subbuffer a1_buf  = a1 ? ggml_vk_tensor_subbuffer(ctx, a1, false) : w1_buf;
++    const vk_subbuffer a2_buf  = a2 ? ggml_vk_tensor_subbuffer(ctx, a2, false) : w2_buf;
++
++    const uint32_t map_elem_sz = map_is_i32 ? (uint32_t)sizeof(int32_t) : (uint32_t)sizeof(int16_t);
++    const uint32_t k_in   = (uint32_t)x_in->ne[0];
++    const uint32_t n_out  = (uint32_t)dst->ne[0];
++    const uint32_t n_exp  = (uint32_t)exp_map->ne[0];
++    const uint32_t k_used = (uint32_t)sel_exps->ne[0];
++    const uint32_t n_tok  = (uint32_t)sel_exps->ne[1];
++
++    if (mode == GGML_TS_MOE_3GEAR_GATE_UP) {
++        vk_pipeline pipe = ctx->device->pipeline_ts_moe_3gear_gate_up_f32;
++        GGML_ASSERT(pipe != nullptr);
++        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
++
++        const uint32_t slice_rows = (uint32_t)((eff_present & 1u) ? w0->ne[1] : ((eff_present & 2u) ? w1->ne[1] : ((eff_present & 4u) ? w2->ne[1] : (a0 ? a0->ne[1] : (a1 ? a1->ne[1] : a2->ne[1])))));
++        const uint32_t x_is_3d = (x_in->ne[2] == sel_exps->ne[1]) ? 1u : 0u;
++        vk_op_ts_moe_3gear_gate_up_push_constants pc = {
++            k_in, n_out, slice_rows, n_exp, k_used, n_tok,
++            (uint32_t)x_in->ne[1], x_is_3d,
++            (uint32_t)(x_in->nb[1] / sizeof(float)), (uint32_t)(x_in->nb[2] / sizeof(float)),
++            (uint32_t)(sel_exps->nb[0] / sizeof(int32_t)), (uint32_t)(sel_exps->nb[1] / sizeof(int32_t)),
++            (uint32_t)(dst->nb[1] / sizeof(float)), (uint32_t)(dst->nb[2] / sizeof(float)),
++            gids_packed, types_packed,
++            np0, np1, np2,
++            (uint32_t)w0->ne[2], (uint32_t)w1->ne[2], (uint32_t)w2->ne[2],
++            (uint32_t)(a0 ? a0->ne[2] : 0), (uint32_t)(a1 ? a1->ne[2] : 0), (uint32_t)(a2 ? a2->ne[2] : 0),
++            get_misalign_bytes(ctx, x_in) / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, sel_exps) / (uint32_t)sizeof(int32_t),
++            get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, exp_map) / map_elem_sz,
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipe,
++            { w0_buf, w1_buf, w2_buf, a0_buf, a1_buf, a2_buf, map_buf, x_buf, sel_buf, d_buf },
++            pc, { CEIL_DIV(n_out, 4u), k_used, n_tok });
++        return;
++    }
++
++    if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
++        vk_pipeline pipe = ctx->device->pipeline_ts_moe_3gear_down_reduce_f32;
++        GGML_ASSERT(pipe != nullptr);
++        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
++
++        const ggml_tensor * weights = dst->src[6];
++        const vk_subbuffer wgt_buf  = ggml_vk_tensor_subbuffer(ctx, weights, true);
++        const bool w_is_3d = (weights->ne[0] == 1 && weights->ne[1] == sel_exps->ne[0]);
++        const uint32_t sw_slot = (uint32_t)((w_is_3d ? weights->nb[1] : weights->nb[0]) / sizeof(float));
++        const uint32_t sw_tok  = (uint32_t)((w_is_3d ? weights->nb[2] : weights->nb[1]) / sizeof(float));
++        const uint32_t dn_map_off = (uint32_t)((exp_map->ne[1] - 1) * exp_map->ne[0]);
++
++        vk_op_ts_moe_3gear_down_reduce_push_constants pc = {
++            k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
++            (uint32_t)(x_in->nb[1] / sizeof(float)), (uint32_t)(x_in->nb[2] / sizeof(float)),
++            (uint32_t)(sel_exps->nb[0] / sizeof(int32_t)), (uint32_t)(sel_exps->nb[1] / sizeof(int32_t)),
++            sw_slot, sw_tok,
++            (uint32_t)(dst->nb[1] / sizeof(float)),
++            gids_packed, types_packed,
++            np0, np1, np2,
++            (uint32_t)w0->ne[2], (uint32_t)w1->ne[2], (uint32_t)w2->ne[2],
++            (uint32_t)(a0 ? a0->ne[2] : 0), (uint32_t)(a1 ? a1->ne[2] : 0), (uint32_t)(a2 ? a2->ne[2] : 0),
++            get_misalign_bytes(ctx, x_in) / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, sel_exps) / (uint32_t)sizeof(int32_t),
++            get_misalign_bytes(ctx, weights) / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, dst) / (uint32_t)sizeof(float),
++            get_misalign_bytes(ctx, exp_map) / map_elem_sz,
++        };
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipe,
++            { w0_buf, w1_buf, w2_buf, a0_buf, a1_buf, a2_buf, map_buf, x_buf, sel_buf, wgt_buf, d_buf },
++            pc, { CEIL_DIV(n_out, 4u), n_tok, 1u });
++    }
++}
++
++// TritSpeed v2 Native GGML_OP_TS_SVD_LMHEAD on Vulkan (7-stage zero-host-sync pipeline)
++static bool ggml_vk_supports_ts_svd_lmhead(const vk_device & device, const ggml_tensor * op) {
++    if (!op || op->op != GGML_OP_TS_SVD_LMHEAD || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++        return false;
++    }
++    if (device->pipeline_ts_svd_lmhead_f32[0] == nullptr) {
++        return false;
++    }
++    const ggml_tensor * w_exact  = op->src[0];
++    const ggml_tensor * h        = op->src[1];
++    const ggml_tensor * vr       = op->src[2];
++    const ggml_tensor * u_packed = op->src[3];
++    const ggml_tensor * rho_par  = op->src[4];
++    const ggml_tensor * rho_perp = op->src[5];
++    const ggml_tensor * c0       = op->src[6];
++    if (!w_exact || !h || !vr || !u_packed || !rho_par || !rho_perp || !c0) {
++        return false;
++    }
++    const int64_t D = w_exact->ne[0];
++    switch (w_exact->type) {
++        case GGML_TYPE_Q6_K:
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++            if (D % QK_K != 0) return false;
++            break;
++        case GGML_TYPE_Q8_0:
++            if (D % QK8_0 != 0) return false;
++            break;
++        case GGML_TYPE_F16:
++        case GGML_TYPE_BF16:
++        case GGML_TYPE_F32:
++            if (D <= 0) return false;
++            break;
++        default:
++            return false;
++    }
++    if (!ggml_is_contiguous(w_exact) || !ggml_is_contiguous(u_packed)) {
++        return false;
++    }
++    if (h->type != GGML_TYPE_F32 || !ggml_is_contiguous(h) || h->ne[2] != 1 || h->ne[3] != 1) {
++        return false;
++    }
++    if (vr->type != GGML_TYPE_F32 || !ggml_is_contiguous(vr) || vr->ne[0] != D || vr->ne[1] <= 0 || (vr->ne[1] % 32 != 0)) {
++        return false;
++    }
++    if (u_packed->type != GGML_TYPE_Q4_0 && u_packed->type != GGML_TYPE_Q8_0 &&
++        u_packed->type != GGML_TYPE_F16  && u_packed->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (rho_par->type != GGML_TYPE_F16 || !ggml_is_contiguous(rho_par) ||
++        rho_perp->type != GGML_TYPE_F16 || !ggml_is_contiguous(rho_perp)) {
++        return false;
++    }
++    if (c0->type != GGML_TYPE_I32 || !ggml_is_contiguous(c0) || c0->ne[0] < 1) {
++        return false;
++    }
++    const size_t align = device->properties.limits.minStorageBufferOffsetAlignment;
++    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ w_exact, vr, u_packed, rho_par, rho_perp, c0 }) {
++        if ((vk_tensor_offset(t) + t->view_offs) % align != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void ggml_vk_ts_svd_lmhead(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
++    const ggml_tensor * w_exact  = dst->src[0];
++    const ggml_tensor * h_in     = dst->src[1];
++    const ggml_tensor * vr       = dst->src[2];
++    const ggml_tensor * u_packed = dst->src[3];
++    const ggml_tensor * rho_par  = dst->src[4];
++    const ggml_tensor * rho_perp = dst->src[5];
++    const ggml_tensor * c0       = dst->src[6];
++
++    const uint32_t D = (uint32_t)w_exact->ne[0];
++    const uint32_t V = (uint32_t)w_exact->ne[1];
++    const uint32_t r = (uint32_t)vr->ne[1];
++    const int64_t  n_out = h_in->ne[1];
++
++    const uint32_t top_k        = (uint32_t)std::max<int32_t>(1, ggml_get_op_params_i32(dst, 0));
++    const float    min_p        = ggml_get_op_params_f32(dst, 1);
++    const float    temp         = ggml_get_op_params_f32(dst, 2);
++    const uint32_t dense_thresh = (uint32_t)std::max<int32_t>(1, ggml_get_op_params_i32(dst, 3));
++    const float    eps_extra    = std::max<float>(0.0f, ggml_get_op_params_f32(dst, 4));
++    const uint32_t approx_mode  = (ggml_get_op_params_i32(dst, 5) != 0) ? 1u : 0u;
++    const uint32_t k0_eff       = (uint32_t)std::min<int64_t>(c0->ne[0], 64);
++
++    // 32-bit word offsets into ctx->prealloc_split_k
++    const uint32_t off_z     = 0u;
++    const uint32_t off_norms = GGML_PAD(off_z + r, 64u);
++    const uint32_t off_scnt  = GGML_PAD(off_norms + 16u, 64u);
++    const uint32_t off_sids  = GGML_PAD(off_scnt + 16u, 64u);
++    const uint32_t off_ssc   = GGML_PAD(off_sids + 512u, 64u);
++    const uint32_t off_ub    = GGML_PAD(off_ssc + 512u, 64u);
++    const uint32_t off_surv  = GGML_PAD(off_ub + V, 64u);
++    const uint32_t surv_cap  = std::max<uint32_t>(dense_thresh, 64u);
++    const size_t   total_scr = (size_t)(approx_mode ? GGML_PAD(r, 64u) : GGML_PAD(off_surv + surv_cap, 64u)) * sizeof(uint32_t);
++
++    if (ctx->prealloc_size_split_k < total_scr) {
++        ctx->prealloc_size_split_k = total_scr;
++        ggml_vk_preallocate_buffers(ctx, subctx);
++    }
++
++    const uint32_t n_stages = approx_mode ? 2u : 7u;
++    for (uint32_t st = 0; st < 7u; ++st) {
++        if (!approx_mode || st == 0u || st == 2u) {
++            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_ts_svd_lmhead_f32[st], (uint32_t)n_out);
++        }
++    }
++    GGML_UNUSED(n_stages);
++
++    if (ctx->prealloc_split_k_need_sync) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
++
++    const vk_subbuffer w_buf    = ggml_vk_tensor_subbuffer(ctx, w_exact, false);
++    const vk_subbuffer h_buf    = ggml_vk_tensor_subbuffer(ctx, h_in, true);
++    const vk_subbuffer vr_buf   = ggml_vk_tensor_subbuffer(ctx, vr, false);
++    const vk_subbuffer u_buf    = ggml_vk_tensor_subbuffer(ctx, u_packed, false);
++    const vk_subbuffer rpa_buf  = ggml_vk_tensor_subbuffer(ctx, rho_par, false);
++    const vk_subbuffer rpe_buf  = ggml_vk_tensor_subbuffer(ctx, rho_perp, false);
++    const vk_subbuffer c0_buf   = ggml_vk_tensor_subbuffer(ctx, c0, false);
++    const vk_subbuffer d_buf    = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    const vk_subbuffer scr_buf  = { ctx->prealloc_split_k, 0, total_scr };
++
++    const uint32_t h_base_off = get_misalign_bytes(ctx, h_in) / (uint32_t)sizeof(float);
++    const uint32_t d_base_off = get_misalign_bytes(ctx, dst)  / (uint32_t)sizeof(float);
++    const uint32_t h_s1       = (uint32_t)(h_in->nb[1] / sizeof(float));
++    const uint32_t d_s1       = (uint32_t)(dst->nb[1]  / sizeof(float));
++    const uint32_t vr_s1      = (uint32_t)(vr->nb[1]   / sizeof(float));
++
++    const std::array<vk_subbuffer, 9> bufs = { w_buf, h_buf, vr_buf, u_buf, rpa_buf, rpe_buf, c0_buf, d_buf, scr_buf };
++
++    for (int64_t row_out = 0; row_out < n_out; ++row_out) {
++        if (row_out > 0) {
++            ggml_vk_sync_buffers(ctx, subctx);
++        }
++        vk_op_ts_svd_lmhead_push_constants pc = {
++            D, V, r, vr_s1,
++            (uint32_t)w_exact->type, (uint32_t)u_packed->type,
++            h_base_off + (uint32_t)row_out * h_s1,
++            d_base_off + (uint32_t)row_out * d_s1,
++            top_k, dense_thresh, k0_eff, approx_mode,
++            min_p, temp, eps_extra,
++            off_z, off_norms, off_scnt, off_sids, off_ssc, off_ub, off_surv,
++        };
++
++        // Stage 0: proj_z
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[0], bufs, pc, { CEIL_DIV(r, 4u), 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        if (approx_mode != 0u) {
++            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[2], bufs, pc, { 256u, 1u, 1u });
++            continue;
++        }
++
++        // Stage 1: norm_perp + reset surv_count
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[1], bufs, pc, { 1u, 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        // Stage 2: scan_u -> ub_buf + 256 dynamic seed_ids
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[2], bufs, pc, { 256u, 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        // Stage 3: eval_seeds (320 seeds = 80 WGs x 4 sub-warps)
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[3], bufs, pc, { CEIL_DIV(256u + k0_eff, 4u), 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        // Stage 4: compute_tau (dedup + 512-elem bitonic sort)
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[4], bufs, pc, { 1u, 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        // Stage 5: compact_survivors + fill -INFINITY
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[5], bufs, pc, { 256u, 1u, 1u });
++        ggml_vk_sync_buffers(ctx, subctx);
++
++        // Stage 6: eval_survivors (sparse exact OR dense fallback)
++        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ts_svd_lmhead_f32[6], bufs, pc, { 128u, 1u, 1u });
++    }
++    ctx->prealloc_split_k_need_sync = true;
++}
++
+ static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
+     return (uint32_t)(t->nb[i] / ggml_type_size(t->type));
+ }
+@@ -8929,6 +9538,11 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+     ggml_tensor * src1 = dst->src[1];
+     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
+ 
++    if (ctx->fused_ts_post_signed_fwht) {
++        ggml_vk_ts_post_signed_fwht(ctx, subctx, cgraph, node_idx);
++        return;
++    }
++
+     bool folded = false;
+ 
+     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
+@@ -8960,6 +9574,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+         }
+     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
+         ggml_vk_fwht(ctx, subctx, src1, dst);
++    } else if (ggml_vk_can_use_ts_ple_eigen128(ctx, src0, src1, dst)) {
++        ggml_vk_ts_ple_eigen128(ctx, subctx, src0, src1, dst);
+     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
+         // detect 0213 permutation, and batch size of 1
+         src0->nb[0] <= src0->nb[2] &&
+@@ -15221,6 +15837,16 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     case GGML_OP_OPT_STEP_SGD:
+         ggml_vk_opt_step_sgd(ctx, compute_ctx, src0, src1, src2, node);
+ 
++        break;
++
++    case GGML_OP_TS_MOE_3GEAR:
++        ggml_vk_ts_moe_3gear(ctx, compute_ctx, node);
++
++        break;
++
++    case GGML_OP_TS_SVD_LMHEAD:
++        ggml_vk_ts_svd_lmhead(ctx, compute_ctx, node);
++
+         break;
+     default:
+         return false;
+@@ -16943,6 +17569,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_topk_qsa = false;
+         ctx->fused_hc_post_gate = false;
+         ctx->fused_ts_signed_fwht = false;
++        ctx->fused_ts_post_signed_fwht = false;
+         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+         const char *fusion_string {};
+         if (!ctx->device->disable_fusion) {
+@@ -17011,6 +17638,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_ts_signed_fwht = true;
+                 fusion_string = "TS_SIGNED_FWHT";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (int ts_post_fwht_extra = 0; ggml_vk_can_fuse_ts_post_signed_fwht(ctx, cgraph, i, ts_post_fwht_extra)) {
++                ctx->num_additional_fused_ops = ts_post_fwht_extra;
++                ctx->fused_ts_post_signed_fwht = true;
++                fusion_string = "TS_POST_SIGNED_FWHT";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -17191,6 +17823,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_topk_qsa = false;
+                 ctx->fused_hc_post_gate = false;
+                 ctx->fused_ts_signed_fwht = false;
++                ctx->fused_ts_post_signed_fwht = false;
+                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+                 fusion_string = nullptr;
+             }
+@@ -18689,6 +19322,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 ggml_is_contiguous(op->src[0]) &&
+                 ggml_is_contiguous(op->src[1]) &&
+                 ggml_is_contiguous(op);
++        case GGML_OP_TS_MOE_3GEAR:
++            return ggml_vk_supports_ts_moe_3gear(device, op);
++        case GGML_OP_TS_SVD_LMHEAD:
++            return ggml_vk_supports_ts_svd_lmhead(device, op);
+         default:
+             return false;
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
+index 0cc90c0..e02f260 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
+@@ -274,6 +274,174 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
+     return v;
+ }
+ 
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTS_TQ2_0 {
++    readonly block_ts_tq2_0 block;
++};
++
++float16_t dequantFuncTS_TQ2_0(const in decodeBufTS_TQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const uint bidx = tq1_0_byte_of(e);
++    const uint dig  = tq1_0_digit_of(e);
++    const uint qb1  = uint(bidx < 48u ? bl.block.qs1[bidx] : bl.block.qh1[bidx - 48u]);
++    const uint qb2  = uint(bidx < 48u ? bl.block.qs2[bidx] : bl.block.qh2[bidx - 48u]);
++    const float t1  = float(tq1_0_trit(qb1, dig)) - 1.0;
++    const float t2  = float(tq1_0_trit(qb2, dig)) - 1.0;
++    return float16_t(fma(t2, float(bl.block.d2), t1 * float(bl.block.d1)));
++}
++
++f16vec4 dequantFuncTS_TQ2_0_v(const in decodeBufTS_TQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const float d1 = float(bl.block.d1);
++    const float d2 = float(bl.block.d2);
++    f16vec4 v;
++    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++        const uint ee   = e + k;
++        const uint bidx = tq1_0_byte_of(ee);
++        const uint dig  = tq1_0_digit_of(ee);
++        const uint qb1  = uint(bidx < 48u ? bl.block.qs1[bidx] : bl.block.qh1[bidx - 48u]);
++        const uint qb2  = uint(bidx < 48u ? bl.block.qs2[bidx] : bl.block.qh2[bidx - 48u]);
++        const float t1  = float(tq1_0_trit(qb1, dig)) - 1.0;
++        const float t2  = float(tq1_0_trit(qb2, dig)) - 1.0;
++        v[k] = float16_t(fma(t2, d2, t1 * d1));
++    }
++    return v;
++}
++
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTS_PTQ1_0 {
++    readonly block_ts_ptq1_0 block;
++};
++
++float16_t dequantFuncTS_PTQ1_0(const in decodeBufTS_PTQ1_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const uint qb = uint(bl.block.qs[ts_ptq1_0_byte_of(e)]);
++    const float t = float(tq1_0_trit(qb, ts_ptq1_0_digit_of(e))) - 1.0;
++    return float16_t(t * float(bl.block.d));
++}
++
++f16vec4 dequantFuncTS_PTQ1_0_v(const in decodeBufTS_PTQ1_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const float d = float(bl.block.d);
++    f16vec4 v;
++    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++        const uint ee = e + k;
++        const uint qb = uint(bl.block.qs[ts_ptq1_0_byte_of(ee)]);
++        v[k] = float16_t((float(tq1_0_trit(qb, ts_ptq1_0_digit_of(ee))) - 1.0) * d);
++    }
++    return v;
++}
++
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTS_PTQ2_0 {
++    readonly block_ts_ptq2_0 block;
++};
++
++float16_t dequantFuncTS_PTQ2_0(const in decodeBufTS_PTQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e    = coordInBlock[1];
++    const uint bidx = ts_ptq1_0_byte_of(e);
++    const uint dig  = ts_ptq1_0_digit_of(e);
++    const float t1  = float(tq1_0_trit(uint(bl.block.p1.qs[bidx]), dig)) - 1.0;
++    const float t2  = float(tq1_0_trit(uint(bl.block.p2.qs[bidx]), dig)) - 1.0;
++    return float16_t(fma(t2, float(bl.block.p2.d), t1 * float(bl.block.p1.d)));
++}
++
++f16vec4 dequantFuncTS_PTQ2_0_v(const in decodeBufTS_PTQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const float d1 = float(bl.block.p1.d);
++    const float d2 = float(bl.block.p2.d);
++    f16vec4 v;
++    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++        const uint ee   = e + k;
++        const uint bidx = ts_ptq1_0_byte_of(ee);
++        const uint dig  = ts_ptq1_0_digit_of(ee);
++        const float t1  = float(tq1_0_trit(uint(bl.block.p1.qs[bidx]), dig)) - 1.0;
++        const float t2  = float(tq1_0_trit(uint(bl.block.p2.qs[bidx]), dig)) - 1.0;
++        v[k] = float16_t(fma(t2, d2, t1 * d1));
++    }
++    return v;
++}
++
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTS_LM9 {
++    readonly block_ts_lm9 block;
++};
++
++float16_t dequantFuncTS_LM9(const in decodeBufTS_LM9 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    uint dig = 4u;
++    if (e < 160u) {
++        dig = ts_lm9_digit_at(uint(bl.block.qs[e % 32u]), e / 32u);
++    } else if (e < 240u) {
++        const uint rem = e - 160u;
++        dig = ts_lm9_digit_at(uint(bl.block.qs[32u + (rem % 16u)]), rem / 16u);
++    } else {
++        const uint rem = e - 240u;
++        const uint qb  = uint(bl.block.qh[rem & 7u]);
++        const uint nib = (rem < 8u) ? (qb & 0x0Fu) : (qb >> 4u);
++        dig = (nib < 9u) ? nib : 4u;
++    }
++    return float16_t(float(bl.block.d) * TS_LM9_CB_DEFAULT[dig]);
++}
++
++f16vec4 dequantFuncTS_LM9_v(const in decodeBufTS_LM9 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e = coordInBlock[1];
++    const float d = float(bl.block.d);
++    f16vec4 v;
++    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++        const uint ee = e + k;
++        uint dig = 4u;
++        if (ee < 160u) {
++            dig = ts_lm9_digit_at(uint(bl.block.qs[ee % 32u]), ee / 32u);
++        } else if (ee < 240u) {
++            const uint rem = ee - 160u;
++            dig = ts_lm9_digit_at(uint(bl.block.qs[32u + (rem % 16u)]), rem / 16u);
++        } else {
++            const uint rem = ee - 240u;
++            const uint qb  = uint(bl.block.qh[rem & 7u]);
++            const uint nib = (rem < 8u) ? (qb & 0x0Fu) : (qb >> 4u);
++            dig = (nib < 9u) ? nib : 4u;
++        }
++        v[k] = float16_t(d * TS_LM9_CB_DEFAULT[dig]);
++    }
++    return v;
++}
++
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTS_LM16 {
++    readonly block_ts_lm16 block;
++};
++
++float16_t dequantFuncTS_LM16(const in decodeBufTS_LM16 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e   = coordInBlock[1];
++    const uint g   = e / 32u;
++    const uint rem = e % 32u;
++    const uint qb  = uint(bl.block.qs[16u * g + (rem & 15u)]);
++    const uint nib = (rem < 16u) ? (qb & 0x0Fu) : (qb >> 4u);
++    return float16_t(float(bl.block.d) * TS_LM16_CB_DEFAULT[nib]);
++}
++
++f16vec4 dequantFuncTS_LM16_v(const in decodeBufTS_LM16 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++{
++    const uint e   = coordInBlock[1];
++    const float d  = float(bl.block.d);
++    const uint g   = e / 32u;
++    const uint rem = e % 32u;
++    const uint j   = rem & 15u;
++    const bool hi  = (rem >= 16u);
++    f16vec4 v;
++    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
++        const uint qb  = uint(bl.block.qs[16u * g + j + k]);
++        const uint nib = hi ? (qb >> 4u) : (qb & 0x0Fu);
++        v[k] = float16_t(d * TS_LM16_CB_DEFAULT[nib]);
++    }
++    return v;
++}
++
+ layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {
+    readonly block_tq2_0 block;
+ };
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm16.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm16.comp
+index 2cfc268..f25ee82 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm16.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm16.comp
+@@ -58,28 +58,36 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+ 
+     for (uint nrow = 0u; nrow < num_rows; ++nrow) {
+         const uint ib0 = a_offset + (first_row + nrow) * num_blocks_per_row;
+-        for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+-            const uint b_base = jcol * p.batch_stride_b;
+-            // Subgroup-uniform trip count so every active lane participates identically in subgroupShuffle.
+-            for (uint i = tid / 16u; i < i_limit; i += wg_blocks) {
+-                const bool valid = (i < num_blocks_per_row);
+-                const FLOAT_TYPE d = valid ? FLOAT_TYPE(float(data_a[ib0 + i].d)) : FLOAT_TYPE(0);
+-                const uint k = tid % 16u;
+-                FLOAT_TYPE blk_sum = FLOAT_TYPE(0);
++        // Outer K-block loop, inner jcol loop: decode each LM16 weight block ONCE across all NUM_COLS!
++        // Subgroup-uniform trip count so every active lane participates identically in subgroupShuffle.
++        for (uint i = tid / 16u; i < i_limit; i += wg_blocks) {
++            const bool valid = (i < num_blocks_per_row);
++            const FLOAT_TYPE d = valid ? FLOAT_TYPE(float(data_a[ib0 + i].d)) : FLOAT_TYPE(0);
++            const uint k = tid % 16u;
++            FLOAT_TYPE blk_sum[NUM_COLS];
++            [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                blk_sum[jcol] = FLOAT_TYPE(0);
++            }
+ 
+-                // 8 x 32-weight split-half nibble sub-groups
+-                [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+-                    const uint b = valid ? uint(data_a[ib0 + i].qs[16u * g + k]) : 0u;
+-                    const FLOAT_TYPE clo = ts_lm16_lut_lookup(cb_reg, b & 0x0Fu);
+-                    const FLOAT_TYPE chi = ts_lm16_lut_lookup(cb_reg, b >> 4u);
+-                    if (valid) {
+-                        blk_sum += clo * FLOAT_TYPE(data_b[b_base + b_offset + i * QUANT_K + 32u * g + k]);
+-                        blk_sum += chi * FLOAT_TYPE(data_b[b_base + b_offset + i * QUANT_K + 32u * g + 16u + k]);
++            // 8 x 32-weight split-half nibble sub-groups
++            [[unroll]] for (uint g = 0u; g < 8u; ++g) {
++                const uint b = valid ? uint(data_a[ib0 + i].qs[16u * g + k]) : 0u;
++                const FLOAT_TYPE clo = ts_lm16_lut_lookup(cb_reg, b & 0x0Fu);
++                const FLOAT_TYPE chi = ts_lm16_lut_lookup(cb_reg, b >> 4u);
++                if (valid) {
++                    const uint b_lo = b_offset + i * QUANT_K + 32u * g + k;
++                    const uint b_hi = b_offset + i * QUANT_K + 32u * g + 16u + k;
++                    [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                        const uint b_base = jcol * p.batch_stride_b;
++                        blk_sum[jcol] += clo * FLOAT_TYPE(data_b[b_base + b_lo]);
++                        blk_sum[jcol] += chi * FLOAT_TYPE(data_b[b_base + b_hi]);
+                     }
+                 }
++            }
+ 
+-                if (valid) {
+-                    temp[jcol][nrow] += blk_sum * d;
++            if (valid) {
++                [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                    temp[jcol][nrow] += blk_sum[jcol] * d;
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm9.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm9.comp
+index 9a0a094..c859456 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm9.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_ts_lm9.comp
+@@ -60,57 +60,69 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+ 
+     for (uint nrow = 0u; nrow < num_rows; ++nrow) {
+         const uint ib0 = a_offset + (first_row + nrow) * num_blocks_per_row;
+-        for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
+-            const uint b_base = jcol * p.batch_stride_b;
+-            // Subgroup-uniform trip count so every active lane in a subgroup participates
+-            // identically in subgroupShuffle even when num_blocks_per_row % wg_blocks != 0.
+-            for (uint i = tid / 8u; i < i_limit; i += wg_blocks) {
+-                const bool valid = (i < num_blocks_per_row);
+-                const FLOAT_TYPE d = valid ? FLOAT_TYPE(float(data_a[ib0 + i].d)) : FLOAT_TYPE(0);
+-                FLOAT_TYPE blk_sum = FLOAT_TYPE(0);
++        // Outer K-block loop, inner jcol loop: decode each LM9 weight block ONCE across all NUM_COLS!
++        // Subgroup-uniform trip count so every active lane in a subgroup participates
++        // identically in subgroupShuffle even when num_blocks_per_row % wg_blocks != 0.
++        for (uint i = tid / 8u; i < i_limit; i += wg_blocks) {
++            const bool valid = (i < num_blocks_per_row);
++            const FLOAT_TYPE d = valid ? FLOAT_TYPE(float(data_a[ib0 + i].d)) : FLOAT_TYPE(0);
++            FLOAT_TYPE blk_sum[NUM_COLS];
++            [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                blk_sum[jcol] = FLOAT_TYPE(0);
++            }
+ 
+-                // qs[0..31]: 32 uint16 words x 5 base-9 digits = 160 weights
+-                [[unroll]] for (uint m = tid % 8u; m < 32u; m += 8u) {
+-                    uint w = valid ? uint(data_a[ib0 + i].qs[m]) : 0u;
+-                    [[unroll]] for (uint n = 0u; n < 5u; ++n) {
+-                        const uint dig = ts_lm9_step(w);
+-                        const FLOAT_TYPE c = ts_lm9_lut_lookup(cb_reg, dig);
+-                        if (valid) {
+-                            const uint b_idx = i * QUANT_K + n * 32u + m;
+-                            blk_sum += c * FLOAT_TYPE(data_b[b_base + b_offset + b_idx]);
+-                        }
+-                    }
+-                }
+-
+-                // qs[32..47]: 16 uint16 words x 5 base-9 digits = 80 weights
+-                [[unroll]] for (uint m = tid % 8u; m < 16u; m += 8u) {
+-                    uint w = valid ? uint(data_a[ib0 + i].qs[32u + m]) : 0u;
+-                    [[unroll]] for (uint n = 0u; n < 5u; ++n) {
+-                        const uint dig = ts_lm9_step(w);
+-                        const FLOAT_TYPE c = ts_lm9_lut_lookup(cb_reg, dig);
+-                        if (valid) {
+-                            const uint b_idx = i * QUANT_K + 160u + n * 16u + m;
+-                            blk_sum += c * FLOAT_TYPE(data_b[b_base + b_offset + b_idx]);
+-                        }
+-                    }
+-                }
+-
+-                // qh[0..7]: 8 bytes x 2 split-half nibbles = 16 weights (qh >= 9 -> 4)
+-                const uint k = tid % 8u;
+-                {
+-                    const uint qb = valid ? uint(data_a[ib0 + i].qh[k]) : 0u;
+-                    const uint lo = qb & 0x0Fu;
+-                    const uint hi = qb >> 4u;
+-                    const FLOAT_TYPE clo = ts_lm9_lut_lookup(cb_reg, lo < 9u ? lo : 4u);
+-                    const FLOAT_TYPE chi = ts_lm9_lut_lookup(cb_reg, hi < 9u ? hi : 4u);
++            // qs[0..31]: 32 uint16 words x 5 base-9 digits = 160 weights
++            [[unroll]] for (uint m = tid % 8u; m < 32u; m += 8u) {
++                uint w = valid ? uint(data_a[ib0 + i].qs[m]) : 0u;
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const uint dig = ts_lm9_step(w);
++                    const FLOAT_TYPE c = ts_lm9_lut_lookup(cb_reg, dig);
+                     if (valid) {
+-                        blk_sum += clo * FLOAT_TYPE(data_b[b_base + b_offset + i * QUANT_K + 240u + k]);
+-                        blk_sum += chi * FLOAT_TYPE(data_b[b_base + b_offset + i * QUANT_K + 248u + k]);
++                        const uint b_idx = b_offset + i * QUANT_K + n * 32u + m;
++                        [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                            blk_sum[jcol] += c * FLOAT_TYPE(data_b[jcol * p.batch_stride_b + b_idx]);
++                        }
+                     }
+                 }
++            }
+ 
++            // qs[32..47]: 16 uint16 words x 5 base-9 digits = 80 weights
++            [[unroll]] for (uint m = tid % 8u; m < 16u; m += 8u) {
++                uint w = valid ? uint(data_a[ib0 + i].qs[32u + m]) : 0u;
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const uint dig = ts_lm9_step(w);
++                    const FLOAT_TYPE c = ts_lm9_lut_lookup(cb_reg, dig);
++                    if (valid) {
++                        const uint b_idx = b_offset + i * QUANT_K + 160u + n * 16u + m;
++                        [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                            blk_sum[jcol] += c * FLOAT_TYPE(data_b[jcol * p.batch_stride_b + b_idx]);
++                        }
++                    }
++                }
++            }
++
++            // qh[0..7]: 8 bytes x 2 split-half nibbles = 16 weights (qh >= 9 -> 4)
++            const uint k = tid % 8u;
++            {
++                const uint qb = valid ? uint(data_a[ib0 + i].qh[k]) : 0u;
++                const uint lo = qb & 0x0Fu;
++                const uint hi = qb >> 4u;
++                const FLOAT_TYPE clo = ts_lm9_lut_lookup(cb_reg, lo < 9u ? lo : 4u);
++                const FLOAT_TYPE chi = ts_lm9_lut_lookup(cb_reg, hi < 9u ? hi : 4u);
+                 if (valid) {
+-                    temp[jcol][nrow] += blk_sum * d;
++                    const uint b_lo = b_offset + i * QUANT_K + 240u + k;
++                    const uint b_hi = b_offset + i * QUANT_K + 248u + k;
++                    [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                        const uint b_base = jcol * p.batch_stride_b;
++                        blk_sum[jcol] += clo * FLOAT_TYPE(data_b[b_base + b_lo]);
++                        blk_sum[jcol] += chi * FLOAT_TYPE(data_b[b_base + b_hi]);
++                    }
++                }
++            }
++
++            if (valid) {
++                [[unroll]] for (uint jcol = 0u; jcol < NUM_COLS; ++jcol) {
++                    temp[jcol][nrow] += blk_sum[jcol] * d;
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index 970ea7a..7f6d7e0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -108,6 +108,11 @@ layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q
+ layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
+ layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
+ layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
++layout (binding = 0) readonly buffer BUF_TS_LM9   { block_ts_lm9 data[];   } a_ts_lm9;
++layout (binding = 0) readonly buffer BUF_TS_LM16  { block_ts_lm16 data[];  } a_ts_lm16;
++layout (binding = 0) readonly buffer BUF_TS_PTQ1_0 { block_ts_ptq1_0 data[]; } a_ts_ptq1_0;
++layout (binding = 0) readonly buffer BUF_TS_PTQ2_0 { block_ts_ptq2_0 data[]; } a_ts_ptq2_0;
++layout (binding = 0) readonly buffer BUF_TS_TQ2_0  { block_ts_tq2_0 data[];  } a_ts_tq2_0;
+ // Packed16 aliases
+ layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
+ layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
+index b4406c0..ac81e22 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
+@@ -53,7 +53,7 @@ layout (constant_id = 6) const uint subgroup_size = 32;
+ 
+ uint mm_quant_k() {
+     // Use ternary expressions instead of a switch to keep qk as a specialization-constant expression.
+-    return (MmTypeA == GGML_TYPE_Q1_0) ? 128u :
++    return (MmTypeA == GGML_TYPE_Q1_0 || MmTypeA == GGML_TYPE_TS_PTQ1_0 || MmTypeA == GGML_TYPE_TS_PTQ2_0) ? 128u :
+            (MmTypeA == GGML_TYPE_Q2_0) ?  64u :
+           ((MmTypeA == GGML_TYPE_Q4_0 || MmTypeA == GGML_TYPE_Q4_1 ||
+             MmTypeA == GGML_TYPE_Q5_0 || MmTypeA == GGML_TYPE_Q5_1 ||
+@@ -152,6 +152,11 @@ float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], con
+     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
+     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
+     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_TQ2_0:  return dequantFuncTS_TQ2_0 (decodeBufTS_TQ2_0 (bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_PTQ1_0: return dequantFuncTS_PTQ1_0(decodeBufTS_PTQ1_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_PTQ2_0: return dequantFuncTS_PTQ2_0(decodeBufTS_PTQ2_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_LM9:    return dequantFuncTS_LM9   (decodeBufTS_LM9   (bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_LM16:   return dequantFuncTS_LM16  (decodeBufTS_LM16  (bl_in), blockCoords, coordInBlock);
+     default:              return float16_t(0);
+     }
+ }
+@@ -171,6 +176,11 @@ f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], con
+     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K_v (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
+     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0_v(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
+     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0_v(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_TQ2_0:  return dequantFuncTS_TQ2_0_v (decodeBufTS_TQ2_0 (bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_PTQ1_0: return dequantFuncTS_PTQ1_0_v(decodeBufTS_PTQ1_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_PTQ2_0: return dequantFuncTS_PTQ2_0_v(decodeBufTS_PTQ2_0(bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_LM9:    return dequantFuncTS_LM9_v   (decodeBufTS_LM9   (bl_in), blockCoords, coordInBlock);
++    case GGML_TYPE_TS_LM16:   return dequantFuncTS_LM16_v  (decodeBufTS_LM16  (bl_in), blockCoords, coordInBlock);
+     default:              return f16vec4(0);
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+index f373bd2..355d8f0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+@@ -652,6 +652,110 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
+ 
+         const vec2 v = d * (vec2((qs >> shift) & 3) - 1.0);
+ 
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TS_TQ2_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 128u;
++        const uint iqs = (idx % 128u) * 2u;
++
++        const float d1 = float(a_ts_tq2_0.data[ib].d1);
++        const float d2 = float(a_ts_tq2_0.data[ib].d2);
++        vec2 v;
++        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
++            const uint e    = iqs + kk;
++            const uint bidx = tq1_0_byte_of(e);
++            const uint dig  = tq1_0_digit_of(e);
++            const uint qb1  = uint(bidx < 48u ? a_ts_tq2_0.data[ib].qs1[bidx] : a_ts_tq2_0.data[ib].qh1[bidx - 48u]);
++            const uint qb2  = uint(bidx < 48u ? a_ts_tq2_0.data[ib].qs2[bidx] : a_ts_tq2_0.data[ib].qh2[bidx - 48u]);
++            const float t1  = float(tq1_0_trit(qb1, dig)) - 1.0;
++            const float t2  = float(tq1_0_trit(qb2, dig)) - 1.0;
++            v[kk] = fma(t2, d2, t1 * d1);
++        }
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TS_PTQ1_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 64u;                        // 128 weights / block, 2 values per idx
++        const uint iqs = (idx % 64u) * 2u;
++
++        const float d = float(a_ts_ptq1_0.data[ib].d);
++        vec2 v;
++        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
++            const uint e     = iqs + kk;
++            const uint qbyte = uint(a_ts_ptq1_0.data[ib].qs[ts_ptq1_0_byte_of(e)]);
++            v[kk] = d * (float(tq1_0_trit(qbyte, ts_ptq1_0_digit_of(e))) - 1.0);
++        }
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TS_PTQ2_0) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 64u;
++        const uint iqs = (idx % 64u) * 2u;
++
++        const float d1 = float(a_ts_ptq2_0.data[ib].p1.d);
++        const float d2 = float(a_ts_ptq2_0.data[ib].p2.d);
++        vec2 v;
++        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
++            const uint e    = iqs + kk;
++            const uint bidx = ts_ptq1_0_byte_of(e);
++            const uint dig  = ts_ptq1_0_digit_of(e);
++            const float t1  = float(tq1_0_trit(uint(a_ts_ptq2_0.data[ib].p1.qs[bidx]), dig)) - 1.0;
++            const float t2  = float(tq1_0_trit(uint(a_ts_ptq2_0.data[ib].p2.qs[bidx]), dig)) - 1.0;
++            v[kk] = fma(t2, d2, t1 * d1);
++        }
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TS_LM9) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 128u;
++        const uint iqs = (idx % 128u) * 2u;
++
++        const float d = float(a_ts_lm9.data[ib].d);
++        vec2 v;
++        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
++            const uint e = iqs + kk;
++            uint dig = 4u;
++            if (e < 160u) {
++                dig = ts_lm9_digit_at(uint(a_ts_lm9.data[ib].qs[e % 32u]), e / 32u);
++            } else if (e < 240u) {
++                const uint rem = e - 160u;
++                dig = ts_lm9_digit_at(uint(a_ts_lm9.data[ib].qs[32u + (rem % 16u)]), rem / 16u);
++            } else {
++                const uint rem = e - 240u;
++                const uint qb  = uint(a_ts_lm9.data[ib].qh[rem & 7u]);
++                const uint nib = (rem < 8u) ? (qb & 0x0Fu) : (qb >> 4u);
++                dig = (nib < 9u) ? nib : 4u;
++            }
++            v[kk] = d * TS_LM9_CB_DEFAULT[dig];
++        }
++
++        const uint k_pair = row * mm_load_vec_a() / 2;
++        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
++    } else if (MmTypeA == GGML_TYPE_TS_LM16) {
++        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
++
++        const uint ib  = idx / 128u;
++        const uint iqs = (idx % 128u) * 2u;
++
++        const float d = float(a_ts_lm16.data[ib].d);
++        const uint g   = iqs / 32u;
++        const uint rem = iqs % 32u;
++        const uint j   = rem & 15u;
++        const bool hi  = (rem >= 16u);
++        const uint b0  = uint(a_ts_lm16.data[ib].qs[16u * g + j]);
++        const uint b1  = uint(a_ts_lm16.data[ib].qs[16u * g + j + 1u]);
++        const vec2 v   = d * vec2(
++            TS_LM16_CB_DEFAULT[hi ? (b0 >> 4u) : (b0 & 0x0Fu)],
++            TS_LM16_CB_DEFAULT[hi ? (b1 >> 4u) : (b1 & 0x0Fu)]);
++
+         const uint k_pair = row * mm_load_vec_a() / 2;
+         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_hadamard.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_hadamard.comp
+index e5c606e..dace22b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/ts_hadamard.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_hadamard.comp
+@@ -46,7 +46,7 @@ void run_r256(uint row) {
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+             const uint idx = i * 32u + lane32;
+-            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            const float sgn = (p.has_signs == 1u) ? data_s[idx] : 1.0;
+             reg[i] = data_a[base_a + idx] * sgn * p.scale;
+         }
+     } else {
+@@ -96,7 +96,9 @@ void run_r256(uint row) {
+ 
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+-            data_d[base_d + i * 32u + lane32] = reg[i];
++            const uint idx = i * 32u + lane32;
++            const float post_sgn = (p.has_signs == 2u) ? data_s[idx] : 1.0;
++            data_d[base_d + idx] = reg[i] * post_sgn;
+         }
+     }
+ }
+@@ -111,7 +113,7 @@ void run_r2048(uint row) {
+     float reg[8];
+     [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+         const uint idx = e * 256u + tid;
+-        const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++        const float sgn = (p.has_signs == 1u) ? data_s[idx] : 1.0;
+         reg[e] = data_a[base_a + idx] * sgn * p.scale;
+     }
+ 
+@@ -180,7 +182,9 @@ void run_r2048(uint row) {
+     const uint e_out = tid >> 5u;
+     const uint l_out = tid & 31u;
+     [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+-        data_d[base_d + e_out * 256u + w * 32u + l_out] = treg[w];
++        const uint idx = e_out * 256u + w * 32u + l_out;
++        const float post_sgn = (p.has_signs == 2u) ? data_s[idx] : 1.0;
++        data_d[base_d + idx] = treg[w] * post_sgn;
+     }
+ }
+ 
+@@ -195,7 +199,7 @@ void run_r64(uint row) {
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+             const uint idx = i * 32u + lane32;
+-            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            const float sgn = (p.has_signs == 1u) ? data_s[idx] : 1.0;
+             reg[i] = data_a[base_a + idx] * sgn * p.scale;
+         }
+     } else {
+@@ -233,8 +237,10 @@ void run_r64(uint row) {
+     reg[1] = a - b;
+ 
+     if (valid) {
+-        data_d[base_d + lane32]       = reg[0];
+-        data_d[base_d + 32u + lane32] = reg[1];
++        const float ps0 = (p.has_signs == 2u) ? data_s[lane32]       : 1.0;
++        const float ps1 = (p.has_signs == 2u) ? data_s[32u + lane32] : 1.0;
++        data_d[base_d + lane32]       = reg[0] * ps0;
++        data_d[base_d + 32u + lane32] = reg[1] * ps1;
+     }
+ }
+ 
+@@ -249,7 +255,7 @@ void run_r128(uint row) {
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+             const uint idx = i * 32u + lane32;
+-            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            const float sgn = (p.has_signs == 1u) ? data_s[idx] : 1.0;
+             reg[i] = data_a[base_a + idx] * sgn * p.scale;
+         }
+     } else {
+@@ -293,7 +299,9 @@ void run_r128(uint row) {
+ 
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+-            data_d[base_d + i * 32u + lane32] = reg[i];
++            const uint idx = i * 32u + lane32;
++            const float post_sgn = (p.has_signs == 2u) ? data_s[idx] : 1.0;
++            data_d[base_d + idx] = reg[i] * post_sgn;
+         }
+     }
+ }
+@@ -309,7 +317,7 @@ void run_r512(uint row) {
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+             const uint idx = i * 32u + lane32;
+-            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            const float sgn = (p.has_signs == 1u) ? data_s[idx] : 1.0;
+             reg[i] = data_a[base_a + idx] * sgn * p.scale;
+         }
+     } else {
+@@ -357,7 +365,9 @@ void run_r512(uint row) {
+ 
+     if (valid) {
+         [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+-            data_d[base_d + i * 32u + lane32] = reg[i];
++            const uint idx = i * 32u + lane32;
++            const float post_sgn = (p.has_signs == 2u) ? data_s[idx] : 1.0;
++            data_d[base_d + idx] = reg[i] * post_sgn;
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_down_reduce.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_down_reduce.comp
+new file mode 100644
+index 0000000..ff47574
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_down_reduce.comp
+@@ -0,0 +1,357 @@
++#version 450
++
++#extension GL_GOOGLE_include_directive : enable
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types : require
++#extension GL_EXT_shader_16bit_storage : require
++
++#include "ggml_type_ids.glsl"
++#include "types.glsl"
++
++// TritSpeed v2 Native GGML_OP_TS_MOE_3GEAR Mode 1 (DOWN_REDUCE) on Vulkan:
++//   - 11 storage bindings (<= MAX_PARAMETER_COUNT = 12):
++//       0: w0 (TQ1_0 / TS_PTQ1_0)   3: a0 (arena)
++//       1: w1 (TS_LM9 / TS_TQ2_0 / TS_PTQ2_0)   4: a1 (arena)
++//       2: w2 (TS_LM16)             5: a2 (arena)
++//       6: exp_map (I16 or I32)     7: x_in (F32)
++//       8: sel_exps (I32)           9: weights (F32)
++//      10: dst (F32)
++//   - Strict deterministic k=0..k_used-1 weighted reduction in FP32
++//   - 4 rows/workgroup (128 threads = 4 x 32-lane sub-groups, Wave32 & Wave64 safe!)
++
++layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly buffer W0_TQ1  { block_tq1_0     data[]; } w0_tq1;
++layout(binding = 0, std430) readonly buffer W0_PTQ1 { block_ts_ptq1_0 data[]; } w0_ptq1;
++layout(binding = 1, std430) readonly buffer W1_LM9  { block_ts_lm9    data[]; } w1_lm9;
++layout(binding = 1, std430) readonly buffer W1_TQ2  { block_ts_tq2_0  data[]; } w1_tq2;
++layout(binding = 1, std430) readonly buffer W1_PTQ2 { block_ts_ptq2_0 data[]; } w1_ptq2;
++layout(binding = 2, std430) readonly buffer W2_LM16 { block_ts_lm16   data[]; } w2_lm16;
++
++layout(binding = 3, std430) readonly buffer A0_TQ1  { block_tq1_0     data[]; } a0_tq1;
++layout(binding = 3, std430) readonly buffer A0_PTQ1 { block_ts_ptq1_0 data[]; } a0_ptq1;
++layout(binding = 4, std430) readonly buffer A1_LM9  { block_ts_lm9    data[]; } a1_lm9;
++layout(binding = 4, std430) readonly buffer A1_TQ2  { block_ts_tq2_0  data[]; } a1_tq2;
++layout(binding = 4, std430) readonly buffer A1_PTQ2 { block_ts_ptq2_0 data[]; } a1_ptq2;
++layout(binding = 5, std430) readonly buffer A2_LM16 { block_ts_lm16   data[]; } a2_lm16;
++
++layout(binding = 6, std430) readonly buffer MAP_I16 { int16_t data[]; } exp_map_i16;
++layout(binding = 6, std430) readonly buffer MAP_I32 { int32_t data[]; } exp_map_i32;
++
++layout(binding = 7,  std430) readonly  buffer X   { float   data_x[];   };
++layout(binding = 8,  std430) readonly  buffer SEL { int32_t data_sel[]; };
++layout(binding = 9,  std430) readonly  buffer WGT { float   data_w[];   };
++layout(binding = 10, std430) writeonly buffer DST { float   data_d[];   };
++
++layout(push_constant) uniform parameter
++{
++    uint k_in;
++    uint n_out;
++    uint dn_map_off;
++    uint n_exp;
++    uint k_used;
++    uint n_tok;
++    uint sx1;
++    uint sx2;
++    uint si0;
++    uint si1;
++    uint sw_slot;
++    uint sw_tok;
++    uint sd1;
++    uint gids_packed;      // [0..3]=gid0, [4..7]=gid1, [8..11]=gid2, [12..14]=present_mask, [16..18]=arena_mask, [20]=exp_map_is_i32
++    uint types_packed;     // [0..7]=slot0_kind (0=TQ1,1=PTQ1), [8..15]=slot1_kind (0=LM9,1=TQ2,2=PTQ2)
++    uint np0;
++    uint np1;
++    uint np2;
++    uint ne0;
++    uint ne1;
++    uint ne2;
++    uint na0;
++    uint na1;
++    uint na2;
++    uint x_off;
++    uint sel_off;
++    uint w_off;
++    uint d_off;
++    uint map_off;
++} p; // 29 * 4 = 116 bytes <= 128 B
++
++shared float s_red[4][32];
++
++float reduce32(uint wid, uint lane, float v) {
++    s_red[wid][lane] = v;
++    barrier();
++    for (uint s = 16u; s > 0u; s >>= 1u) {
++        if (lane < s) {
++            s_red[wid][lane] += s_red[wid][lane + s];
++        }
++        barrier();
++    }
++    return s_red[wid][0];
++}
++
++float dot_tq1_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a0_tq1.data[bi].d : w0_tq1.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qs[lane] : w0_tq1.data[bi].qs[lane]);
++            if (q != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + n * 32u + lane], s);
++                }
++            }
++        }
++        if (lane < 16u) {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qs[32u + lane] : w0_tq1.data[bi].qs[32u + lane]);
++            if (q != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + 160u + n * 16u + lane], s);
++                }
++            }
++        }
++        if (lane < 4u) {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qh[lane] : w0_tq1.data[bi].qh[lane]);
++            if (q != 0x80u && q != 0x7Fu) {
++                [[unroll]] for (uint n = 0u; n < 4u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + 240u + n * 4u + lane], s);
++                }
++            }
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_ptq1_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    if (lane >= 26u) { return 0.0; }
++    const uint base = lane < 16u ? lane : (lane < 24u ? 80u + (lane - 16u) : 120u + (lane - 24u));
++    const uint strd = lane < 16u ? 16u  : (lane < 24u ? 8u : 2u);
++    const uint ntr  = lane < 24u ? 5u   : 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a0_ptq1.data[bi].d : w0_ptq1.data[bi].d);
++        if (d == 0.0) { continue; }
++        uint q = uint(use_arena ? a0_ptq1.data[bi].qs[lane] : w0_ptq1.data[bi].qs[lane]);
++        if (q == 0x80u) { continue; }
++        const uint xb = x_base + ib * 128u + base;
++        float s = 0.0;
++        for (uint n = 0u; n < ntr; ++n) {
++            s = fma(ts_tq1_trit_step(q), data_x[xb + n * strd], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_tq2_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d1 = float(use_arena ? a1_tq2.data[bi].d1 : w1_tq2.data[bi].d1);
++        const float d2 = float(use_arena ? a1_tq2.data[bi].d2 : w1_tq2.data[bi].d2);
++        if (d1 == 0.0 && d2 == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s1 = 0.0, s2 = 0.0;
++        {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qs1[lane] : w1_tq2.data[bi].qs1[lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qs2[lane] : w1_tq2.data[bi].qs2[lane]);
++            if (q1 != 0x80u || q2 != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const float xv = data_x[xb + n * 32u + lane];
++                    s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                    s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++                }
++            }
++        }
++        if (lane < 16u) {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qs1[32u + lane] : w1_tq2.data[bi].qs1[32u + lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qs2[32u + lane] : w1_tq2.data[bi].qs2[32u + lane]);
++            if (q1 != 0x80u || q2 != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const float xv = data_x[xb + 160u + n * 16u + lane];
++                    s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                    s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++                }
++            }
++        }
++        if (lane < 4u) {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qh1[lane] : w1_tq2.data[bi].qh1[lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qh2[lane] : w1_tq2.data[bi].qh2[lane]);
++            [[unroll]] for (uint n = 0u; n < 4u; ++n) {
++                const float xv = data_x[xb + 240u + n * 4u + lane];
++                s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++            }
++        }
++        acc = fma(s1, d1, fma(s2, d2, acc));
++    }
++    return acc;
++}
++
++float dot_ptq2_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    if (lane >= 26u) { return 0.0; }
++    const uint base = lane < 16u ? lane : (lane < 24u ? 80u + (lane - 16u) : 120u + (lane - 24u));
++    const uint strd = lane < 16u ? 16u  : (lane < 24u ? 8u : 2u);
++    const uint ntr  = lane < 24u ? 5u   : 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d1 = float(use_arena ? a1_ptq2.data[bi].p1.d : w1_ptq2.data[bi].p1.d);
++        const float d2 = float(use_arena ? a1_ptq2.data[bi].p2.d : w1_ptq2.data[bi].p2.d);
++        if (d1 == 0.0 && d2 == 0.0) { continue; }
++        uint q1 = uint(use_arena ? a1_ptq2.data[bi].p1.qs[lane] : w1_ptq2.data[bi].p1.qs[lane]);
++        uint q2 = uint(use_arena ? a1_ptq2.data[bi].p2.qs[lane] : w1_ptq2.data[bi].p2.qs[lane]);
++        if (q1 == 0x80u && q2 == 0x80u) { continue; }
++        const uint xb = x_base + ib * 128u + base;
++        float s1 = 0.0, s2 = 0.0;
++        for (uint n = 0u; n < ntr; ++n) {
++            const float xv = data_x[xb + n * strd];
++            s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++            s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++        }
++        acc = fma(s1, d1, fma(s2, d2, acc));
++    }
++    return acc;
++}
++
++float dot_lm9_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a1_lm9.data[bi].d : w1_lm9.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        {
++            uint w = uint(use_arena ? a1_lm9.data[bi].qs[lane] : w1_lm9.data[bi].qs[lane]);
++            [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                s = fma(TS_LM9_CB_DEFAULT[ts_lm9_step(w)], data_x[xb + n * 32u + lane], s);
++            }
++        }
++        if (lane < 16u) {
++            uint w = uint(use_arena ? a1_lm9.data[bi].qs[32u + lane] : w1_lm9.data[bi].qs[32u + lane]);
++            [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                s = fma(TS_LM9_CB_DEFAULT[ts_lm9_step(w)], data_x[xb + 160u + n * 16u + lane], s);
++            }
++        }
++        if (lane < 8u) {
++            const uint qb = uint(use_arena ? a1_lm9.data[bi].qh[lane] : w1_lm9.data[bi].qh[lane]);
++            const uint lo = qb & 0x0Fu;
++            const uint hi = qb >> 4u;
++            s = fma(TS_LM9_CB_DEFAULT[lo < 9u ? lo : 4u], data_x[xb + 240u + lane], s);
++            s = fma(TS_LM9_CB_DEFAULT[hi < 9u ? hi : 4u], data_x[xb + 248u + lane], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_lm16_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    const uint j  = lane & 15u;
++    const uint g0 = lane >> 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a2_lm16.data[bi].d : w2_lm16.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
++            const uint g = q * 2u + g0;
++            const uint b = uint(use_arena ? a2_lm16.data[bi].qs[16u * g + j] : w2_lm16.data[bi].qs[16u * g + j]);
++            s = fma(TS_LM16_CB_DEFAULT[b & 0x0Fu], data_x[xb + 32u * g + j], s);
++            s = fma(TS_LM16_CB_DEFAULT[b >> 4u],   data_x[xb + 32u * g + 16u + j], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x; // 0..31
++    const uint wid  = gl_LocalInvocationID.y; // 0..3
++    const uint row  = gl_WorkGroupID.x * 4u + wid;
++    const uint tok  = gl_WorkGroupID.y;
++
++    const bool active_row = (row < p.n_out && tok < p.n_tok);
++    const bool map_is_i32   = ((p.gids_packed >> 20u) & 1u) != 0u;
++    const uint gid0         = (p.gids_packed >>  0u) & 0xFu;
++    const uint gid1         = (p.gids_packed >>  4u) & 0xFu;
++    const uint gid2         = (p.gids_packed >>  8u) & 0xFu;
++    const uint present_mask = (p.gids_packed >> 12u) & 0x7u;
++    const uint arena_mask   = (p.gids_packed >> 16u) & 0x7u;
++    const uint slot0_kind   = (p.types_packed >> 0u) & 0xFFu;
++    const uint slot1_kind   = (p.types_packed >> 8u) & 0xFFu;
++
++    float total = 0.0;
++    for (uint k = 0u; k < p.k_used; ++k) {
++        float partial = 0.0;
++        float rw = 0.0;
++        if (active_row) {
++            const int exp_id = data_sel[p.sel_off + k * p.si0 + tok * p.si1];
++            if (exp_id >= 0 && uint(exp_id) < p.n_exp) {
++                rw = data_w[p.w_off + k * p.sw_slot + tok * p.sw_tok];
++                const uint map_idx = p.map_off + p.dn_map_off + uint(exp_id);
++                const int code = map_is_i32 ? exp_map_i32.data[map_idx] : int(exp_map_i16.data[map_idx]);
++                if (code >= 0) {
++                    const uint gid = map_is_i32 ? (uint(code) >> 24u) & 0x7u : (uint(code) >> 12u) & 0x7u;
++                    const uint loc = map_is_i32 ? (uint(code) & 0xFFFFFFu)   : (uint(code) & 0xFFFu);
++                    const bool valid_loc = map_is_i32 ? (loc != 0xFFFFFFu) : (loc != 0xFFFu);
++                    if (valid_loc) {
++                        const uint x_base = p.x_off + k * p.sx1 + tok * p.sx2;
++                        if (gid == gid0) {
++                            const uint nb = p.k_in / (slot0_kind == 1u ? 128u : 256u);
++                            const bool use_a = ((arena_mask & 1u) != 0u) && (loc >= p.np0);
++                            const uint eff_loc = use_a ? (loc - p.np0) : loc;
++                            const bool ok = use_a ? (eff_loc < p.na0) : (((present_mask & 1u) != 0u) && (eff_loc < p.ne0));
++                            if (ok) {
++                                const uint blk_base = (eff_loc * p.n_out + row) * nb;
++                                partial = (slot0_kind == 1u)
++                                    ? dot_ptq1_row(use_a, blk_base, x_base, nb, lane)
++                                    : dot_tq1_row (use_a, blk_base, x_base, nb, lane);
++                            }
++                        } else if (gid == gid1) {
++                            const uint nb = p.k_in / (slot1_kind == 2u ? 128u : 256u);
++                            const bool use_a = ((arena_mask & 2u) != 0u) && (loc >= p.np1);
++                            const uint eff_loc = use_a ? (loc - p.np1) : loc;
++                            const bool ok = use_a ? (eff_loc < p.na1) : (((present_mask & 2u) != 0u) && (eff_loc < p.ne1));
++                            if (ok) {
++                                const uint blk_base = (eff_loc * p.n_out + row) * nb;
++                                if (slot1_kind == 1u) {
++                                    partial = dot_tq2_row(use_a, blk_base, x_base, nb, lane);
++                                } else if (slot1_kind == 2u) {
++                                    partial = dot_ptq2_row(use_a, blk_base, x_base, nb, lane);
++                                } else {
++                                    partial = dot_lm9_row(use_a, blk_base, x_base, nb, lane);
++                                }
++                            }
++                        } else if (gid == gid2) {
++                            const uint nb = p.k_in / 256u;
++                            const bool use_a = ((arena_mask & 4u) != 0u) && (loc >= p.np2);
++                            const uint eff_loc = use_a ? (loc - p.np2) : loc;
++                            const bool ok = use_a ? (eff_loc < p.na2) : (((present_mask & 4u) != 0u) && (eff_loc < p.ne2));
++                            if (ok) {
++                                const uint blk_base = (eff_loc * p.n_out + row) * nb;
++                                partial = dot_lm16_row(use_a, blk_base, x_base, nb, lane);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        const float dot_val = reduce32(wid, lane, partial);
++        if (active_row && lane == 0u) {
++            total = fma(dot_val, rw, total);
++        }
++    }
++
++    if (active_row && lane == 0u) {
++        data_d[p.d_off + tok * p.sd1 + row] = total;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_gate_up.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_gate_up.comp
+new file mode 100644
+index 0000000..ccbeeaf
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_gate_up.comp
+@@ -0,0 +1,353 @@
++#version 450
++
++#extension GL_GOOGLE_include_directive : enable
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types : require
++#extension GL_EXT_shader_16bit_storage : require
++
++#include "ggml_type_ids.glsl"
++#include "types.glsl"
++
++// TritSpeed v2 Native GGML_OP_TS_MOE_3GEAR Mode 0 (GATE_UP) on Vulkan:
++//   - 10 storage bindings (<= MAX_PARAMETER_COUNT = 12):
++//       0: w0 (TQ1_0 / TS_PTQ1_0)   3: a0 (arena)
++//       1: w1 (TS_LM9 / TS_TQ2_0 / TS_PTQ2_0)   4: a1 (arena)
++//       2: w2 (TS_LM16)             5: a2 (arena)
++//       6: exp_map (I16 or I32)     7: x_in (F32)
++//       8: sel_exps (I32)           9: dst (F32)
++//   - All 6 TritSpeed weight types + dual-source pinned/arena + I16/I32 exp_map
++//   - 4 rows/workgroup (128 threads = 4 x 32-lane sub-groups, Wave32 & Wave64 safe!)
++
++layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly buffer W0_TQ1  { block_tq1_0     data[]; } w0_tq1;
++layout(binding = 0, std430) readonly buffer W0_PTQ1 { block_ts_ptq1_0 data[]; } w0_ptq1;
++layout(binding = 1, std430) readonly buffer W1_LM9  { block_ts_lm9    data[]; } w1_lm9;
++layout(binding = 1, std430) readonly buffer W1_TQ2  { block_ts_tq2_0  data[]; } w1_tq2;
++layout(binding = 1, std430) readonly buffer W1_PTQ2 { block_ts_ptq2_0 data[]; } w1_ptq2;
++layout(binding = 2, std430) readonly buffer W2_LM16 { block_ts_lm16   data[]; } w2_lm16;
++
++layout(binding = 3, std430) readonly buffer A0_TQ1  { block_tq1_0     data[]; } a0_tq1;
++layout(binding = 3, std430) readonly buffer A0_PTQ1 { block_ts_ptq1_0 data[]; } a0_ptq1;
++layout(binding = 4, std430) readonly buffer A1_LM9  { block_ts_lm9    data[]; } a1_lm9;
++layout(binding = 4, std430) readonly buffer A1_TQ2  { block_ts_tq2_0  data[]; } a1_tq2;
++layout(binding = 4, std430) readonly buffer A1_PTQ2 { block_ts_ptq2_0 data[]; } a1_ptq2;
++layout(binding = 5, std430) readonly buffer A2_LM16 { block_ts_lm16   data[]; } a2_lm16;
++
++layout(binding = 6, std430) readonly buffer MAP_I16 { int16_t data[]; } exp_map_i16;
++layout(binding = 6, std430) readonly buffer MAP_I32 { int32_t data[]; } exp_map_i32;
++
++layout(binding = 7, std430) readonly  buffer X   { float   data_x[];   };
++layout(binding = 8, std430) readonly  buffer SEL { int32_t data_sel[]; };
++layout(binding = 9, std430) writeonly buffer DST { float   data_d[];   };
++
++layout(push_constant) uniform parameter
++{
++    uint k_in;
++    uint n_out;
++    uint slice_rows;
++    uint n_exp;
++    uint k_used;
++    uint n_tok;
++    uint x_ne1;
++    uint x_is_3d;
++    uint sx1;
++    uint sx2;
++    uint si0;
++    uint si1;
++    uint sd1;
++    uint sd2;
++    uint gids_packed;      // [0..3]=gid0, [4..7]=gid1, [8..11]=gid2, [12..14]=present_mask, [16..18]=arena_mask, [20]=exp_map_is_i32
++    uint types_packed;     // [0..7]=slot0_kind (0=TQ1,1=PTQ1), [8..15]=slot1_kind (0=LM9,1=TQ2,2=PTQ2)
++    uint np0;
++    uint np1;
++    uint np2;
++    uint ne0;
++    uint ne1;
++    uint ne2;
++    uint na0;
++    uint na1;
++    uint na2;
++    uint x_off;
++    uint sel_off;
++    uint d_off;
++    uint map_off;
++} p; // 29 * 4 = 116 bytes <= 128 B
++
++shared float s_red[4][32];
++
++float reduce32(uint wid, uint lane, float v) {
++    s_red[wid][lane] = v;
++    barrier();
++    for (uint s = 16u; s > 0u; s >>= 1u) {
++        if (lane < s) {
++            s_red[wid][lane] += s_red[wid][lane + s];
++        }
++        barrier();
++    }
++    return s_red[wid][0];
++}
++
++float dot_tq1_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a0_tq1.data[bi].d : w0_tq1.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qs[lane] : w0_tq1.data[bi].qs[lane]);
++            if (q != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + n * 32u + lane], s);
++                }
++            }
++        }
++        if (lane < 16u) {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qs[32u + lane] : w0_tq1.data[bi].qs[32u + lane]);
++            if (q != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + 160u + n * 16u + lane], s);
++                }
++            }
++        }
++        if (lane < 4u) {
++            uint q = uint(use_arena ? a0_tq1.data[bi].qh[lane] : w0_tq1.data[bi].qh[lane]);
++            if (q != 0x80u && q != 0x7Fu) {
++                [[unroll]] for (uint n = 0u; n < 4u; ++n) {
++                    s = fma(ts_tq1_trit_step(q), data_x[xb + 240u + n * 4u + lane], s);
++                }
++            }
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_ptq1_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    if (lane >= 26u) { return 0.0; }
++    const uint base = lane < 16u ? lane : (lane < 24u ? 80u + (lane - 16u) : 120u + (lane - 24u));
++    const uint strd = lane < 16u ? 16u  : (lane < 24u ? 8u : 2u);
++    const uint ntr  = lane < 24u ? 5u   : 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a0_ptq1.data[bi].d : w0_ptq1.data[bi].d);
++        if (d == 0.0) { continue; }
++        uint q = uint(use_arena ? a0_ptq1.data[bi].qs[lane] : w0_ptq1.data[bi].qs[lane]);
++        if (q == 0x80u) { continue; }
++        const uint xb = x_base + ib * 128u + base;
++        float s = 0.0;
++        for (uint n = 0u; n < ntr; ++n) {
++            s = fma(ts_tq1_trit_step(q), data_x[xb + n * strd], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_tq2_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d1 = float(use_arena ? a1_tq2.data[bi].d1 : w1_tq2.data[bi].d1);
++        const float d2 = float(use_arena ? a1_tq2.data[bi].d2 : w1_tq2.data[bi].d2);
++        if (d1 == 0.0 && d2 == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s1 = 0.0, s2 = 0.0;
++        {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qs1[lane] : w1_tq2.data[bi].qs1[lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qs2[lane] : w1_tq2.data[bi].qs2[lane]);
++            if (q1 != 0x80u || q2 != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const float xv = data_x[xb + n * 32u + lane];
++                    s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                    s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++                }
++            }
++        }
++        if (lane < 16u) {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qs1[32u + lane] : w1_tq2.data[bi].qs1[32u + lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qs2[32u + lane] : w1_tq2.data[bi].qs2[32u + lane]);
++            if (q1 != 0x80u || q2 != 0x80u) {
++                [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                    const float xv = data_x[xb + 160u + n * 16u + lane];
++                    s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                    s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++                }
++            }
++        }
++        if (lane < 4u) {
++            uint q1 = uint(use_arena ? a1_tq2.data[bi].qh1[lane] : w1_tq2.data[bi].qh1[lane]);
++            uint q2 = uint(use_arena ? a1_tq2.data[bi].qh2[lane] : w1_tq2.data[bi].qh2[lane]);
++            [[unroll]] for (uint n = 0u; n < 4u; ++n) {
++                const float xv = data_x[xb + 240u + n * 4u + lane];
++                s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++                s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++            }
++        }
++        acc = fma(s1, d1, fma(s2, d2, acc));
++    }
++    return acc;
++}
++
++float dot_ptq2_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    if (lane >= 26u) { return 0.0; }
++    const uint base = lane < 16u ? lane : (lane < 24u ? 80u + (lane - 16u) : 120u + (lane - 24u));
++    const uint strd = lane < 16u ? 16u  : (lane < 24u ? 8u : 2u);
++    const uint ntr  = lane < 24u ? 5u   : 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d1 = float(use_arena ? a1_ptq2.data[bi].p1.d : w1_ptq2.data[bi].p1.d);
++        const float d2 = float(use_arena ? a1_ptq2.data[bi].p2.d : w1_ptq2.data[bi].p2.d);
++        if (d1 == 0.0 && d2 == 0.0) { continue; }
++        uint q1 = uint(use_arena ? a1_ptq2.data[bi].p1.qs[lane] : w1_ptq2.data[bi].p1.qs[lane]);
++        uint q2 = uint(use_arena ? a1_ptq2.data[bi].p2.qs[lane] : w1_ptq2.data[bi].p2.qs[lane]);
++        if (q1 == 0x80u && q2 == 0x80u) { continue; }
++        const uint xb = x_base + ib * 128u + base;
++        float s1 = 0.0, s2 = 0.0;
++        for (uint n = 0u; n < ntr; ++n) {
++            const float xv = data_x[xb + n * strd];
++            s1 = fma(ts_tq1_trit_step(q1), xv, s1);
++            s2 = fma(ts_tq1_trit_step(q2), xv, s2);
++        }
++        acc = fma(s1, d1, fma(s2, d2, acc));
++    }
++    return acc;
++}
++
++float dot_lm9_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a1_lm9.data[bi].d : w1_lm9.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        {
++            uint w = uint(use_arena ? a1_lm9.data[bi].qs[lane] : w1_lm9.data[bi].qs[lane]);
++            [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                s = fma(TS_LM9_CB_DEFAULT[ts_lm9_step(w)], data_x[xb + n * 32u + lane], s);
++            }
++        }
++        if (lane < 16u) {
++            uint w = uint(use_arena ? a1_lm9.data[bi].qs[32u + lane] : w1_lm9.data[bi].qs[32u + lane]);
++            [[unroll]] for (uint n = 0u; n < 5u; ++n) {
++                s = fma(TS_LM9_CB_DEFAULT[ts_lm9_step(w)], data_x[xb + 160u + n * 16u + lane], s);
++            }
++        }
++        if (lane < 8u) {
++            const uint qb = uint(use_arena ? a1_lm9.data[bi].qh[lane] : w1_lm9.data[bi].qh[lane]);
++            const uint lo = qb & 0x0Fu;
++            const uint hi = qb >> 4u;
++            s = fma(TS_LM9_CB_DEFAULT[lo < 9u ? lo : 4u], data_x[xb + 240u + lane], s);
++            s = fma(TS_LM9_CB_DEFAULT[hi < 9u ? hi : 4u], data_x[xb + 248u + lane], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++float dot_lm16_row(bool use_arena, uint blk_base, uint x_base, uint nb, uint lane) {
++    const uint j  = lane & 15u;
++    const uint g0 = lane >> 4u;
++    float acc = 0.0;
++    for (uint ib = 0u; ib < nb; ++ib) {
++        const uint bi = blk_base + ib;
++        const float d = float(use_arena ? a2_lm16.data[bi].d : w2_lm16.data[bi].d);
++        if (d == 0.0) { continue; }
++        const uint xb = x_base + ib * 256u;
++        float s = 0.0;
++        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
++            const uint g = q * 2u + g0;
++            const uint b = uint(use_arena ? a2_lm16.data[bi].qs[16u * g + j] : w2_lm16.data[bi].qs[16u * g + j]);
++            s = fma(TS_LM16_CB_DEFAULT[b & 0x0Fu], data_x[xb + 32u * g + j], s);
++            s = fma(TS_LM16_CB_DEFAULT[b >> 4u],   data_x[xb + 32u * g + 16u + j], s);
++        }
++        acc = fma(s, d, acc);
++    }
++    return acc;
++}
++
++void main() {
++    const uint lane = gl_LocalInvocationID.x; // 0..31
++    const uint wid  = gl_LocalInvocationID.y; // 0..3
++    const uint row  = gl_WorkGroupID.x * 4u + wid;
++    const uint slot = gl_WorkGroupID.y;
++    const uint tok  = gl_WorkGroupID.z;
++
++    const bool active_row = (row < p.n_out && slot < p.k_used && tok < p.n_tok);
++    const uint slice_id  = active_row ? (row / p.slice_rows) : 0u;
++    const uint slice_row = active_row ? (row % p.slice_rows) : 0u;
++
++    const int exp_id = active_row ? data_sel[p.sel_off + slot * p.si0 + tok * p.si1] : -1;
++
++    float partial = 0.0;
++    if (active_row && exp_id >= 0 && uint(exp_id) < p.n_exp) {
++        const bool map_is_i32 = ((p.gids_packed >> 20u) & 1u) != 0u;
++        const uint map_idx = p.map_off + slice_id * p.n_exp + uint(exp_id);
++        int code = map_is_i32 ? exp_map_i32.data[map_idx] : int(exp_map_i16.data[map_idx]);
++        if (code >= 0) {
++            const uint gid = map_is_i32 ? (uint(code) >> 24u) & 0x7u : (uint(code) >> 12u) & 0x7u;
++            const uint loc = map_is_i32 ? (uint(code) & 0xFFFFFFu)   : (uint(code) & 0xFFFu);
++            const bool valid_loc = map_is_i32 ? (loc != 0xFFFFFFu) : (loc != 0xFFFu);
++            if (valid_loc) {
++                const uint gid0         = (p.gids_packed >>  0u) & 0xFu;
++                const uint gid1         = (p.gids_packed >>  4u) & 0xFu;
++                const uint gid2         = (p.gids_packed >>  8u) & 0xFu;
++                const uint present_mask = (p.gids_packed >> 12u) & 0x7u;
++                const uint arena_mask   = (p.gids_packed >> 16u) & 0x7u;
++                const uint slot0_kind   = (p.types_packed >> 0u) & 0xFFu;
++                const uint slot1_kind   = (p.types_packed >> 8u) & 0xFFu;
++
++                const uint x_base = p.x_off + ((p.x_is_3d != 0u)
++                    ? ((slot % p.x_ne1) * p.sx1 + tok * p.sx2)
++                    : (tok * p.sx1));
++
++                if (gid == gid0) {
++                    const uint nb = p.k_in / (slot0_kind == 1u ? 128u : 256u);
++                    const bool use_a = ((arena_mask & 1u) != 0u) && (loc >= p.np0);
++                    const uint eff_loc = use_a ? (loc - p.np0) : loc;
++                    const bool ok = use_a ? (eff_loc < p.na0) : (((present_mask & 1u) != 0u) && (eff_loc < p.ne0));
++                    if (ok) {
++                        const uint blk_base = (eff_loc * p.slice_rows + slice_row) * nb;
++                        partial = (slot0_kind == 1u)
++                            ? dot_ptq1_row(use_a, blk_base, x_base, nb, lane)
++                            : dot_tq1_row (use_a, blk_base, x_base, nb, lane);
++                    }
++                } else if (gid == gid1) {
++                    const uint nb = p.k_in / (slot1_kind == 2u ? 128u : 256u);
++                    const bool use_a = ((arena_mask & 2u) != 0u) && (loc >= p.np1);
++                    const uint eff_loc = use_a ? (loc - p.np1) : loc;
++                    const bool ok = use_a ? (eff_loc < p.na1) : (((present_mask & 2u) != 0u) && (eff_loc < p.ne1));
++                    if (ok) {
++                        const uint blk_base = (eff_loc * p.slice_rows + slice_row) * nb;
++                        if (slot1_kind == 1u) {
++                            partial = dot_tq2_row(use_a, blk_base, x_base, nb, lane);
++                        } else if (slot1_kind == 2u) {
++                            partial = dot_ptq2_row(use_a, blk_base, x_base, nb, lane);
++                        } else {
++                            partial = dot_lm9_row(use_a, blk_base, x_base, nb, lane);
++                        }
++                    }
++                } else if (gid == gid2) {
++                    const uint nb = p.k_in / 256u;
++                    const bool use_a = ((arena_mask & 4u) != 0u) && (loc >= p.np2);
++                    const uint eff_loc = use_a ? (loc - p.np2) : loc;
++                    const bool ok = use_a ? (eff_loc < p.na2) : (((present_mask & 4u) != 0u) && (eff_loc < p.ne2));
++                    if (ok) {
++                        const uint blk_base = (eff_loc * p.slice_rows + slice_row) * nb;
++                        partial = dot_lm16_row(use_a, blk_base, x_base, nb, lane);
++                    }
++                }
++            }
++        }
++    }
++
++    const float sum = reduce32(wid, lane, partial);
++    if (active_row && lane == 0u) {
++        data_d[p.d_off + slot * p.sd1 + tok * p.sd2 + row] = sum;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_swiglu_r256.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_swiglu_r256.comp
+new file mode 100644
+index 0000000..c43fe52
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_moe_3gear_swiglu_r256.comp
+@@ -0,0 +1,259 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++#ifndef TS_FWHT_NO_SUBGROUP
++#extension GL_KHR_shader_subgroup_basic : enable
++#extension GL_KHR_shader_subgroup_shuffle : enable
++#endif
++
++// TritSpeed v2 Native GGML_OP_TS_MOE_3GEAR Mode 2 (SWIGLU_R256):
++//   y[i] = silu(g[i]) * u[i]  (with optional swiglu_limit clamp)
++//   optional sign flip * signs[i % rdim]
++//   FWHT_{rdim} / sqrt(rdim) for rdim in {128, 256, 512}
++// Wave32 & Wave64 safe (subgroupShuffleXor masks 1..16 only, + shmem fallback).
++
++layout(constant_id = 0) const uint RDIM = 256u;
++layout(constant_id = 1) const uint WG_X = 256u;
++
++layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint  n_ff_e;
++    uint  blocks_per_exp;
++    uint  total_blocks;
++    uint  has_signs;
++    uint  gu_off;
++    uint  dst_off;
++    float swiglu_limit;
++    float scale;
++} p;
++
++layout(binding = 0, std430) readonly  buffer GU { float data_gu[]; };
++layout(binding = 1, std430) readonly  buffer S  { float data_s[];  };
++layout(binding = 2, std430) writeonly buffer D  { float data_d[];  };
++
++shared float smem[8][260];
++
++float ts_swiglu_elem(float g, float u) {
++    if (p.swiglu_limit > 0.0) {
++        g = min(g, p.swiglu_limit);
++        u = clamp(u, -p.swiglu_limit, p.swiglu_limit);
++    }
++    const float sg = g / (1.0 + exp(-g));
++    return sg * u;
++}
++
++void run_block_r128(uint blk_idx) {
++    const uint lane32 = gl_LocalInvocationID.x & 31u;
++    const uint w32    = gl_LocalInvocationID.x >> 5u;
++    const bool valid  = (blk_idx < p.total_blocks);
++
++    const uint exp_idx = valid ? (blk_idx / p.blocks_per_exp) : 0u;
++    const uint blk_in  = valid ? (blk_idx % p.blocks_per_exp) : 0u;
++    const uint g_base  = p.gu_off  + exp_idx * (2u * p.n_ff_e) + blk_in * 128u;
++    const uint u_base  = g_base + p.n_ff_e;
++    const uint d_base  = p.dst_off + exp_idx * p.n_ff_e + blk_in * 128u;
++
++    float reg[4];
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            const uint idx = i * 32u + lane32;
++            const float v = ts_swiglu_elem(data_gu[g_base + idx], data_gu[u_base + idx]);
++            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            reg[i] = v * sgn * p.scale;
++        }
++    } else {
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) { reg[i] = 0.0; }
++    }
++
++#ifndef TS_FWHT_NO_SUBGROUP
++    if (gl_SubgroupSize >= 32u) {
++        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++                const float v  = reg[i];
++                const float v2 = subgroupShuffleXor(v, h);
++                reg[i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++            }
++        }
++    } else
++#endif
++    {
++        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++            [[unroll]] for (uint i = 0u; i < 4u; ++i) { smem[w32][i * 32u + lane32] = reg[i]; }
++            barrier();
++            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++                const float v  = reg[i];
++                const float v2 = smem[w32][i * 32u + (lane32 ^ h)];
++                reg[i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++            }
++            barrier();
++        }
++    }
++
++    [[unroll]] for (uint step = 1u; step < 4u; step <<= 1u) {
++        [[unroll]] for (uint j = 0u; j < 4u; j += 2u * step) {
++            [[unroll]] for (uint k = 0u; k < step; ++k) {
++                const float a = reg[j + k];
++                const float b = reg[j + k + step];
++                reg[j + k]        = a + b;
++                reg[j + k + step] = a - b;
++            }
++        }
++    }
++
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
++            data_d[d_base + i * 32u + lane32] = reg[i];
++        }
++    }
++}
++
++void run_block_r256(uint blk_idx) {
++    const uint lane32 = gl_LocalInvocationID.x & 31u;
++    const uint w32    = gl_LocalInvocationID.x >> 5u;
++    const bool valid  = (blk_idx < p.total_blocks);
++
++    const uint exp_idx = valid ? (blk_idx / p.blocks_per_exp) : 0u;
++    const uint blk_in  = valid ? (blk_idx % p.blocks_per_exp) : 0u;
++    const uint g_base  = p.gu_off  + exp_idx * (2u * p.n_ff_e) + blk_in * 256u;
++    const uint u_base  = g_base + p.n_ff_e;
++    const uint d_base  = p.dst_off + exp_idx * p.n_ff_e + blk_in * 256u;
++
++    float reg[8];
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
++            const uint idx = i * 32u + lane32;
++            const float v = ts_swiglu_elem(data_gu[g_base + idx], data_gu[u_base + idx]);
++            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            reg[i] = v * sgn * p.scale;
++        }
++    } else {
++        [[unroll]] for (uint i = 0u; i < 8u; ++i) { reg[i] = 0.0; }
++    }
++
++#ifndef TS_FWHT_NO_SUBGROUP
++    if (gl_SubgroupSize >= 32u) {
++        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
++                const float v  = reg[i];
++                const float v2 = subgroupShuffleXor(v, h);
++                reg[i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++            }
++        }
++    } else
++#endif
++    {
++        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++            [[unroll]] for (uint i = 0u; i < 8u; ++i) { smem[w32][i * 32u + lane32] = reg[i]; }
++            barrier();
++            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
++                const float v  = reg[i];
++                const float v2 = smem[w32][i * 32u + (lane32 ^ h)];
++                reg[i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++            }
++            barrier();
++        }
++    }
++
++    [[unroll]] for (uint step = 1u; step < 8u; step <<= 1u) {
++        [[unroll]] for (uint j = 0u; j < 8u; j += 2u * step) {
++            [[unroll]] for (uint k = 0u; k < step; ++k) {
++                const float a = reg[j + k];
++                const float b = reg[j + k + step];
++                reg[j + k]        = a + b;
++                reg[j + k + step] = a - b;
++            }
++        }
++    }
++
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
++            data_d[d_base + i * 32u + lane32] = reg[i];
++        }
++    }
++}
++
++void run_block_r512(uint blk_idx) {
++    const uint lane32 = gl_LocalInvocationID.x & 31u;
++    const uint w32    = gl_LocalInvocationID.x >> 5u;
++    const bool valid  = (blk_idx < p.total_blocks);
++
++    const uint exp_idx = valid ? (blk_idx / p.blocks_per_exp) : 0u;
++    const uint blk_in  = valid ? (blk_idx % p.blocks_per_exp) : 0u;
++    const uint g_base  = p.gu_off  + exp_idx * (2u * p.n_ff_e) + blk_in * 512u;
++    const uint u_base  = g_base + p.n_ff_e;
++    const uint d_base  = p.dst_off + exp_idx * p.n_ff_e + blk_in * 512u;
++
++    float reg[16];
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
++            const uint idx = i * 32u + lane32;
++            const float v = ts_swiglu_elem(data_gu[g_base + idx], data_gu[u_base + idx]);
++            const float sgn = (p.has_signs != 0u) ? data_s[idx] : 1.0;
++            reg[i] = v * sgn * p.scale;
++        }
++    } else {
++        [[unroll]] for (uint i = 0u; i < 16u; ++i) { reg[i] = 0.0; }
++    }
++
++#ifndef TS_FWHT_NO_SUBGROUP
++    if (gl_SubgroupSize >= 32u) {
++        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
++                const float v  = reg[i];
++                const float v2 = subgroupShuffleXor(v, h);
++                reg[i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++            }
++        }
++    } else
++#endif
++    {
++        [[unroll]] for (uint half_i = 0u; half_i < 2u; ++half_i) {
++            const uint base_r = half_i * 8u;
++            [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
++                [[unroll]] for (uint i = 0u; i < 8u; ++i) { smem[w32][i * 32u + lane32] = reg[base_r + i]; }
++                barrier();
++                [[unroll]] for (uint i = 0u; i < 8u; ++i) {
++                    const float v  = reg[base_r + i];
++                    const float v2 = smem[w32][i * 32u + (lane32 ^ h)];
++                    reg[base_r + i] = ((lane32 & h) == 0u) ? (v + v2) : (v2 - v);
++                }
++                barrier();
++            }
++        }
++    }
++
++    [[unroll]] for (uint step = 1u; step < 16u; step <<= 1u) {
++        [[unroll]] for (uint j = 0u; j < 16u; j += 2u * step) {
++            [[unroll]] for (uint k = 0u; k < step; ++k) {
++                const float a = reg[j + k];
++                const float b = reg[j + k + step];
++                reg[j + k]        = a + b;
++                reg[j + k + step] = a - b;
++            }
++        }
++    }
++
++    if (valid) {
++        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
++            data_d[d_base + i * 32u + lane32] = reg[i];
++        }
++    }
++}
++
++void main() {
++    const uint blocks_per_wg = WG_X / 32u;
++    const uint w32 = gl_LocalInvocationID.x >> 5u;
++    for (uint base_blk = gl_WorkGroupID.x * blocks_per_wg;
++              base_blk < p.total_blocks;
++              base_blk += gl_NumWorkGroups.x * blocks_per_wg) {
++        if (RDIM == 128u) {
++            run_block_r128(base_blk + w32);
++        } else if (RDIM == 512u) {
++            run_block_r512(base_blk + w32);
++        } else {
++            run_block_r256(base_blk + w32);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_ple_eigen128.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_ple_eigen128.comp
+new file mode 100644
+index 0000000..1e10095
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_ple_eigen128.comp
+@@ -0,0 +1,47 @@
++#version 450
++
++#extension GL_EXT_control_flow_attributes : require
++
++// TritSpeed v2 PLE Eigen128 specialized F32[128,128] x F32[128,N] fast path:
++//   - 128 threads/workgroup (1 thread per output row 0..127), 1 workgroup per batch column
++//   - Caches x[0..127] ONCE in shared float s_x[128] (512 B)
++//   - 32 x vec4 dot products per row -> eliminates generic mul_mat overhead for Qwen4 PLE unrotation!
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter
++{
++    uint n_cols;
++    uint a_off_v4;
++    uint b_off;
++    uint d_off;
++    uint stride_b;
++    uint stride_d;
++} p;
++
++layout(binding = 0, std430) readonly  buffer A { vec4  data_a_v4[]; };
++layout(binding = 1, std430) readonly  buffer B { float data_b[];    };
++layout(binding = 2, std430) writeonly buffer D { float data_d[];    };
++
++shared float s_x[128];
++
++void main() {
++    const uint col = gl_WorkGroupID.x;
++    if (col >= p.n_cols) {
++        return;
++    }
++
++    const uint row = gl_LocalInvocationID.x; // 0..127
++    s_x[row] = data_b[p.b_off + col * p.stride_b + row];
++    barrier();
++
++    const uint a_row_v4 = p.a_off_v4 + row * 32u;
++    float acc = 0.0;
++    [[unroll]] for (uint k = 0u; k < 32u; ++k) {
++        const uint k4 = k * 4u;
++        const vec4 xv = vec4(s_x[k4 + 0u], s_x[k4 + 1u], s_x[k4 + 2u], s_x[k4 + 3u]);
++        acc += dot(data_a_v4[a_row_v4 + k], xv);
++    }
++
++    data_d[p.d_off + col * p.stride_d + row] = acc;
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ts_svd_lmhead.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ts_svd_lmhead.comp
+new file mode 100644
+index 0000000..2a932a2
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ts_svd_lmhead.comp
+@@ -0,0 +1,540 @@
++#version 450
++
++#extension GL_GOOGLE_include_directive : enable
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_explicit_arithmetic_types : require
++#extension GL_EXT_shader_16bit_storage : require
++
++#include "ggml_type_ids.glsl"
++#include "types.glsl"
++
++// TritSpeed v2 Native GGML_OP_TS_SVD_LMHEAD on Vulkan (Zero Host Sync):
++//   STAGE 0: proj_z            (V_r @ h -> z_buf)
++//   STAGE 1: norm_perp         (||z||, ||h||, ||h_perp|| + margin, surv_count = 0)
++//   STAGE 2: scan_u            (U_packed @ z -> ub_buf or direct approx out_row + top-256 dynamic seed_ids)
++//   STAGE 3: eval_seeds        (exact w_exact @ h for 256 dynamic + up to 64 static c0 seeds)
++//   STAGE 4: compute_tau       (dedup + 512-elem bitonic sort -> exact tau = norms[2])
++//   STAGE 5: compact_survivors (fill logits = -INF + atomic compact survivors with ub[v] >= tau)
++//   STAGE 6: eval_survivors    (exact sparse eval of surv_ids[0..cnt-1] OR exact dense fallback)
++//
++// Bindings (max 7 <= MAX_PARAMETER_COUNT = 12):
++//   0: w_exact (Q6_K / Q4_K / Q5_K / Q8_0 / F16 / BF16 / F32)
++//   1: h_in (F32, indexed via p.h_elem_off — alignment-safe for n_out > 1!)
++//   2: vr (F32)
++//   3: u_packed (Q4_0 / Q8_0 / F16 / F32)
++//   4: rho_par (F16)
++//   5: rho_perp (F16)
++//   6: c0 (I32)
++//   7: dst_logits (F32, indexed via p.d_elem_off — alignment-safe for n_out > 1!)
++//   8: scratch (uint32 / float / int32 aliased views via byte-aligned u32 offsets in push constants!)
++
++layout(constant_id = 0) const uint STAGE = 0u;
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0, std430) readonly buffer W_Q6K  { block_q6_K data[];  } w_q6k;
++layout(binding = 0, std430) readonly buffer W_Q4K  { block_q4_K data[];  } w_q4k;
++layout(binding = 0, std430) readonly buffer W_Q5K  { block_q5_K data[];  } w_q5k;
++layout(binding = 0, std430) readonly buffer W_Q8_0 { block_q8_0 data[];  } w_q80;
++layout(binding = 0, std430) readonly buffer W_F16  { float16_t  data[];  } w_f16;
++layout(binding = 0, std430) readonly buffer W_BF16 { uint16_t   data[];  } w_bf16;
++layout(binding = 0, std430) readonly buffer W_F32  { float      data[];  } w_f32;
++
++layout(binding = 1, std430) readonly buffer H_IN   { float data_h[];     };
++layout(binding = 2, std430) readonly buffer VR_IN  { float data_vr[];    };
++
++layout(binding = 3, std430) readonly buffer U_Q4_0 { block_q4_0 data[];  } u_q40;
++layout(binding = 3, std430) readonly buffer U_Q8_0 { block_q8_0 data[];  } u_q80;
++layout(binding = 3, std430) readonly buffer U_F16  { float16_t  data[];  } u_f16;
++layout(binding = 3, std430) readonly buffer U_F32  { float      data[];  } u_f32;
++
++layout(binding = 4, std430) readonly buffer RHO_PA { float16_t data_rho_par[];  };
++layout(binding = 5, std430) readonly buffer RHO_PE { float16_t data_rho_perp[]; };
++layout(binding = 6, std430) readonly buffer C0_IN  { int32_t   data_c0[];       };
++layout(binding = 7, std430) writeonly buffer DST   { float     data_dst[];      };
++
++layout(binding = 8, std430) buffer SCR_F32 { float    scr_f32[]; };
++layout(binding = 8, std430) buffer SCR_I32 { int32_t  scr_i32[]; };
++layout(binding = 8, std430) buffer SCR_U32 { uint32_t scr_u32[]; };
++
++layout(push_constant) uniform parameter
++{
++    uint  D;
++    uint  V;
++    uint  r;
++    uint  vr_s1;
++    uint  w_type;
++    uint  u_type;
++    uint  h_elem_off;
++    uint  d_elem_off;
++    uint  top_k;
++    uint  dense_thresh;
++    uint  k0_eff;
++    uint  approx_mode;
++    float min_p;
++    float temp;
++    float eps_extra;
++    uint  off_z;      // 32-bit word offsets into scratch buffer
++    uint  off_norms;
++    uint  off_scnt;
++    uint  off_sids;
++    uint  off_ssc;
++    uint  off_ub;
++    uint  off_surv;
++} p; // 22 * 4 = 88 bytes <= 128 B
++
++shared float s_red[4][32];
++shared float s_bval[512];
++shared int   s_bid[512];
++shared int   s_valid_cnt;
++
++float bf16_to_f32(uint16_t bits) {
++    return uintBitsToFloat(uint(bits) << 16u);
++}
++
++float reduce32(uint wid, uint lane, float v) {
++    s_red[wid][lane] = v;
++    barrier();
++    for (uint s = 16u; s > 0u; s >>= 1u) {
++        if (lane < s) {
++            s_red[wid][lane] += s_red[wid][lane + s];
++        }
++        barrier();
++    }
++    return s_red[wid][0];
++}
++
++float dot_u_row(uint v, uint lane) {
++    float acc = 0.0;
++    if (p.u_type == GGML_TYPE_Q4_0) {
++        const uint nb = p.r / 32u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d = float(u_q40.data[b0 + ib].d);
++            if (lane < 16u) {
++                const uint q = uint(u_q40.data[b0 + ib].qs[lane]);
++                const float q0 = float(int(q & 0x0Fu) - 8);
++                const float q1 = float(int(q >> 4u)   - 8);
++                acc = fma(q0 * d, scr_f32[p.off_z + ib * 32u + lane], acc);
++                acc = fma(q1 * d, scr_f32[p.off_z + ib * 32u + 16u + lane], acc);
++            }
++        }
++    } else if (p.u_type == GGML_TYPE_Q8_0) {
++        const uint nb = p.r / 32u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d = float(u_q80.data[b0 + ib].d);
++            const float q = float(u_q80.data[b0 + ib].qs[lane]);
++            acc = fma(q * d, scr_f32[p.off_z + ib * 32u + lane], acc);
++        }
++    } else if (p.u_type == GGML_TYPE_F16) {
++        const uint base = v * p.r;
++        for (uint j = lane; j < p.r; j += 32u) {
++            acc = fma(float(u_f16.data[base + j]), scr_f32[p.off_z + j], acc);
++        }
++    } else {
++        const uint base = v * p.r;
++        for (uint j = lane; j < p.r; j += 32u) {
++            acc = fma(u_f32.data[base + j], scr_f32[p.off_z + j], acc);
++        }
++    }
++    return acc;
++}
++
++float dot_w_exact_row(uint v, uint lane) {
++    float acc = 0.0;
++    const uint h0 = p.h_elem_off;
++    if (p.w_type == GGML_TYPE_F32) {
++        const uint base = v * p.D;
++        for (uint j = lane; j < p.D; j += 32u) {
++            acc = fma(w_f32.data[base + j], data_h[h0 + j], acc);
++        }
++    } else if (p.w_type == GGML_TYPE_F16) {
++        const uint base = v * p.D;
++        for (uint j = lane; j < p.D; j += 32u) {
++            acc = fma(float(w_f16.data[base + j]), data_h[h0 + j], acc);
++        }
++    } else if (p.w_type == GGML_TYPE_BF16) {
++        const uint base = v * p.D;
++        for (uint j = lane; j < p.D; j += 32u) {
++            acc = fma(bf16_to_f32(w_bf16.data[base + j]), data_h[h0 + j], acc);
++        }
++    } else if (p.w_type == GGML_TYPE_Q8_0) {
++        const uint nb = p.D / 32u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d = float(w_q80.data[b0 + ib].d);
++            const float q = float(w_q80.data[b0 + ib].qs[lane]);
++            acc = fma(q * d, data_h[h0 + ib * 32u + lane], acc);
++        }
++    } else if (p.w_type == GGML_TYPE_Q6_K) {
++        const uint nb = p.D / 256u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d = float(w_q6k.data[b0 + ib].d);
++            const uint hb = h0 + ib * 256u;
++            [[unroll]] for (uint n = 0u; n < 2u; ++n) {
++                const uint ql_off = n * 64u;
++                const uint qh_off = n * 32u;
++                const uint sc_off = n * 8u;
++                const uint is = lane / 16u;
++                const uint qh_b = uint(w_q6k.data[b0 + ib].qh[qh_off + lane]);
++                const uint ql0  = uint(w_q6k.data[b0 + ib].ql[ql_off + lane]);
++                const uint ql1  = uint(w_q6k.data[b0 + ib].ql[ql_off + 32u + lane]);
++                const float q1 = float(int((ql0 & 0xFu) | (((qh_b >> 0u) & 3u) << 4u)) - 32);
++                const float q2 = float(int((ql1 & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32);
++                const float q3 = float(int((ql0 >> 4u)  | (((qh_b >> 4u) & 3u) << 4u)) - 32);
++                const float q4 = float(int((ql1 >> 4u)  | (((qh_b >> 6u) & 3u) << 4u)) - 32);
++                const float sc0 = d * float(w_q6k.data[b0 + ib].scales[sc_off + is + 0u]);
++                const float sc2 = d * float(w_q6k.data[b0 + ib].scales[sc_off + is + 2u]);
++                const float sc4 = d * float(w_q6k.data[b0 + ib].scales[sc_off + is + 4u]);
++                const float sc6 = d * float(w_q6k.data[b0 + ib].scales[sc_off + is + 6u]);
++                const uint y0 = hb + n * 128u + lane;
++                acc = fma(sc0 * q1, data_h[y0 +  0u], acc);
++                acc = fma(sc2 * q2, data_h[y0 + 32u], acc);
++                acc = fma(sc4 * q3, data_h[y0 + 64u], acc);
++                acc = fma(sc6 * q4, data_h[y0 + 96u], acc);
++            }
++        }
++    } else if (p.w_type == GGML_TYPE_Q4_K) {
++        const uint nb = p.D / 256u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d    = float(w_q4k.data[b0 + ib].dm.x);
++            const float dmin = float(w_q4k.data[b0 + ib].dm.y);
++            const uint hb = h0 + ib * 256u;
++            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
++                const uint is = j * 2u;
++                uint sc0, m0, sc1, m1;
++                if (is < 4u) {
++                    sc0 = uint(w_q4k.data[b0 + ib].scales[is]) & 63u;
++                    m0  = uint(w_q4k.data[b0 + ib].scales[is + 4u]) & 63u;
++                    sc1 = uint(w_q4k.data[b0 + ib].scales[is + 1u]) & 63u;
++                    m1  = uint(w_q4k.data[b0 + ib].scales[is + 5u]) & 63u;
++                } else {
++                    sc0 = (uint(w_q4k.data[b0 + ib].scales[is + 4u]) & 0xFu) | ((uint(w_q4k.data[b0 + ib].scales[is - 4u]) >> 6u) << 4u);
++                    m0  = (uint(w_q4k.data[b0 + ib].scales[is + 4u]) >> 4u)  | ((uint(w_q4k.data[b0 + ib].scales[is])      >> 6u) << 4u);
++                    sc1 = (uint(w_q4k.data[b0 + ib].scales[is + 5u]) & 0xFu) | ((uint(w_q4k.data[b0 + ib].scales[is - 3u]) >> 6u) << 4u);
++                    m1  = (uint(w_q4k.data[b0 + ib].scales[is + 5u]) >> 4u)  | ((uint(w_q4k.data[b0 + ib].scales[is + 1u]) >> 6u) << 4u);
++                }
++                const uint qb = uint(w_q4k.data[b0 + ib].qs[j * 32u + lane]);
++                const float v0 = fma(d * float(sc0), float(qb & 0xFu), -(dmin * float(m0)));
++                const float v1 = fma(d * float(sc1), float(qb >> 4u),  -(dmin * float(m1)));
++                acc = fma(v0, data_h[hb + j * 64u + lane], acc);
++                acc = fma(v1, data_h[hb + j * 64u + 32u + lane], acc);
++            }
++        }
++    } else if (p.w_type == GGML_TYPE_Q5_K) {
++        const uint nb = p.D / 256u;
++        const uint b0 = v * nb;
++        for (uint ib = 0u; ib < nb; ++ib) {
++            const float d    = float(w_q5k.data[b0 + ib].dm.x);
++            const float dmin = float(w_q5k.data[b0 + ib].dm.y);
++            const uint hb = h0 + ib * 256u;
++            const uint qh = uint(w_q5k.data[b0 + ib].qh[lane]);
++            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
++                const uint is = j * 2u;
++                uint sc0, m0, sc1, m1;
++                if (is < 4u) {
++                    sc0 = uint(w_q5k.data[b0 + ib].scales[is]) & 63u;
++                    m0  = uint(w_q5k.data[b0 + ib].scales[is + 4u]) & 63u;
++                    sc1 = uint(w_q5k.data[b0 + ib].scales[is + 1u]) & 63u;
++                    m1  = uint(w_q5k.data[b0 + ib].scales[is + 5u]) & 63u;
++                } else {
++                    sc0 = (uint(w_q5k.data[b0 + ib].scales[is + 4u]) & 0xFu) | ((uint(w_q5k.data[b0 + ib].scales[is - 4u]) >> 6u) << 4u);
++                    m0  = (uint(w_q5k.data[b0 + ib].scales[is + 4u]) >> 4u)  | ((uint(w_q5k.data[b0 + ib].scales[is])      >> 6u) << 4u);
++                    sc1 = (uint(w_q5k.data[b0 + ib].scales[is + 5u]) & 0xFu) | ((uint(w_q5k.data[b0 + ib].scales[is - 3u]) >> 6u) << 4u);
++                    m1  = (uint(w_q5k.data[b0 + ib].scales[is + 5u]) >> 4u)  | ((uint(w_q5k.data[b0 + ib].scales[is + 1u]) >> 6u) << 4u);
++                }
++                const uint qb = uint(w_q5k.data[b0 + ib].qs[j * 32u + lane]);
++                const uint b0_hi = ((qh >> (2u * j))      & 1u) << 4u;
++                const uint b1_hi = ((qh >> (2u * j + 1u)) & 1u) << 4u;
++                const float v0 = fma(d * float(sc0), float((qb & 0xFu) | b0_hi), -(dmin * float(m0)));
++                const float v1 = fma(d * float(sc1), float((qb >> 4u)  | b1_hi), -(dmin * float(m1)));
++                acc = fma(v0, data_h[hb + j * 64u + lane], acc);
++                acc = fma(v1, data_h[hb + j * 64u + 32u + lane], acc);
++            }
++        }
++    }
++    return acc;
++}
++
++void main() {
++    const uint tid  = gl_LocalInvocationID.x; // 0..127
++    const uint wid  = tid >> 5u;              // 0..3
++    const uint lane = tid & 31u;              // 0..31
++
++    if (STAGE == 0u) {
++        // Stage 0: z[k] = V_r[k, :] @ h[:]
++        const uint k = gl_WorkGroupID.x * 4u + wid;
++        float partial = 0.0;
++        if (k < p.r) {
++            const uint vr_base = k * p.vr_s1;
++            for (uint d = lane; d < p.D; d += 32u) {
++                partial = fma(data_vr[vr_base + d], data_h[p.h_elem_off + d], partial);
++            }
++        }
++        const float sum = reduce32(wid, lane, partial);
++        if (k < p.r && lane == 0u) {
++            scr_f32[p.off_z + k] = sum;
++        }
++        return;
++    }
++
++    if (STAGE == 1u) {
++        // Stage 1: norm_z, norm_h, direct residual norm ||h - V_r^T z||_2 + 1e-5*||h||_2, surv_count = 0
++        float z_sq = 0.0;
++        for (uint k = tid; k < p.r; k += 128u) {
++            const float zv = scr_f32[p.off_z + k];
++            z_sq = fma(zv, zv, z_sq);
++        }
++        float h_sq = 0.0;
++        float r_sq = 0.0;
++        for (uint d = tid; d < p.D; d += 128u) {
++            const float hv = data_h[p.h_elem_off + d];
++            h_sq = fma(hv, hv, h_sq);
++            float proj = 0.0;
++            for (uint k = 0u; k < p.r; ++k) {
++                proj = fma(data_vr[k * p.vr_s1 + d], scr_f32[p.off_z + k], proj);
++            }
++            const float diff = hv - proj;
++            r_sq = fma(diff, diff, r_sq);
++        }
++        // Reduce 3 scalars across 128 threads using s_red[4][32]
++        const float z_w = reduce32(wid, lane, z_sq);
++        if (lane == 0u) { s_bval[wid] = z_w; }
++        barrier();
++        const float z_tot = s_bval[0] + s_bval[1] + s_bval[2] + s_bval[3];
++
++        const float h_w = reduce32(wid, lane, h_sq);
++        if (lane == 0u) { s_bval[wid] = h_w; }
++        barrier();
++        const float h_tot = s_bval[0] + s_bval[1] + s_bval[2] + s_bval[3];
++
++        const float r_w = reduce32(wid, lane, r_sq);
++        if (lane == 0u) { s_bval[wid] = r_w; }
++        barrier();
++        const float r_tot = s_bval[0] + s_bval[1] + s_bval[2] + s_bval[3];
++
++        if (tid == 0u) {
++            const float norm_z = sqrt(max(z_tot, 0.0));
++            const float norm_h = sqrt(max(h_tot, 0.0));
++            const float norm_perp = sqrt(max(r_tot, 0.0)) + 1.0e-5 * norm_h;
++            scr_f32[p.off_norms + 0u] = norm_z;
++            scr_f32[p.off_norms + 1u] = norm_perp;
++            scr_f32[p.off_norms + 2u] = -1.0 / 0.0; // -INFINITY
++            scr_f32[p.off_norms + 3u] = norm_h;
++            scr_u32[p.off_scnt] = 0u;
++        }
++        return;
++    }
++
++    if (STAGE == 2u) {
++        // Stage 2: Scan U_packed across 256 WGs x 4 sub-warps = 1024 parallel rows
++        const float norm_z    = (p.approx_mode == 0u) ? scr_f32[p.off_norms + 0u] : 0.0;
++        const float norm_perp = (p.approx_mode == 0u) ? scr_f32[p.off_norms + 1u] : 0.0;
++        const float eps_term  = p.eps_extra * ((p.approx_mode == 0u) ? scr_f32[p.off_norms + 3u] : 0.0);
++
++        const uint gw = gl_WorkGroupID.x * 4u + wid;
++        const uint total_w = gl_NumWorkGroups.x * 4u;
++
++        float best_val = -1.0 / 0.0;
++        int   best_id  = -1;
++
++        // Workgroup-uniform upper bound so all 4 sub-warps reach barrier() in reduce32() identically!
++        const uint v_limit = ((p.V + 3u) / 4u) * 4u;
++        for (uint v = gw; v < v_limit; v += total_w) {
++            const bool valid_v = (v < p.V);
++            const float partial = valid_v ? dot_u_row(v, lane) : 0.0;
++            const float s_hat = reduce32(wid, lane, partial);
++            if (valid_v && lane == 0u) {
++                if (p.approx_mode != 0u) {
++                    data_dst[p.d_elem_off + v] = s_hat;
++                } else {
++                    const float ub = s_hat + float(data_rho_par[v]) * norm_z + float(data_rho_perp[v]) * norm_perp + eps_term;
++                    scr_f32[p.off_ub + v] = ub;
++                    if (s_hat > best_val) {
++                        best_val = s_hat;
++                        best_id  = int(v);
++                    }
++                }
++            }
++        }
++        if (p.approx_mode == 0u) {
++            if (lane == 0u) {
++                s_bval[wid] = best_val;
++                s_bid[wid]  = best_id;
++            }
++            barrier();
++            if (tid == 0u) {
++                float mv = s_bval[0];
++                int   mi = s_bid[0];
++                for (uint w = 1u; w < 4u; ++w) {
++                    if (s_bval[w] > mv) {
++                        mv = s_bval[w];
++                        mi = s_bid[w];
++                    }
++                }
++                if (gl_WorkGroupID.x < 256u) {
++                    scr_i32[p.off_sids + gl_WorkGroupID.x] = mi;
++                }
++            }
++        }
++        return;
++    }
++
++    if (STAGE == 3u) {
++        // Stage 3: Exact eval of 320 seeds (256 dynamic + up to 64 static c0)
++        const uint seed_idx = gl_WorkGroupID.x * 4u + wid;
++        const uint total_seeds = 256u + p.k0_eff;
++        int v = -1;
++        if (seed_idx < 256u) {
++            v = scr_i32[p.off_sids + seed_idx];
++        } else if (seed_idx < total_seeds) {
++            v = data_c0[seed_idx - 256u];
++            if (lane == 0u) {
++                scr_i32[p.off_sids + seed_idx] = v;
++            }
++        }
++        float partial = 0.0;
++        const bool ok = (v >= 0 && uint(v) < p.V);
++        if (ok) {
++            partial = dot_w_exact_row(uint(v), lane);
++        }
++        const float val = reduce32(wid, lane, partial);
++        if (seed_idx < total_seeds && lane == 0u) {
++            scr_f32[p.off_ssc + seed_idx] = ok ? val : (-1.0 / 0.0);
++        }
++        return;
++    }
++
++    if (STAGE == 4u) {
++        // Stage 4: Deduplicate up to 320 seeds + 512-element descending bitonic sort -> exact tau
++        const uint total_seeds = 256u + p.k0_eff;
++        for (uint idx = tid; idx < 512u; idx += 128u) {
++            if (idx < total_seeds) {
++                s_bid[idx]  = scr_i32[p.off_sids + idx];
++                s_bval[idx] = scr_f32[p.off_ssc  + idx];
++            } else {
++                s_bid[idx]  = -1;
++                s_bval[idx] = -1.0 / 0.0;
++            }
++        }
++        if (tid == 0u) { s_valid_cnt = 0; }
++        barrier();
++
++        if (tid == 0u) {
++            int cnt = 0;
++            for (uint i = 0u; i < total_seeds; ++i) {
++                const int id = s_bid[i];
++                if (id < 0 || uint(id) >= p.V || isnan(s_bval[i]) || isinf(s_bval[i])) {
++                    s_bval[i] = -1.0 / 0.0;
++                    continue;
++                }
++                bool dup = false;
++                for (uint j = 0u; j < i; ++j) {
++                    if (s_bid[j] == id && !isinf(s_bval[j])) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (dup) {
++                    s_bval[i] = -1.0 / 0.0;
++                } else {
++                    cnt += 1;
++                }
++            }
++            s_valid_cnt = cnt;
++        }
++        barrier();
++
++        for (uint k = 2u; k <= 512u; k <<= 1u) {
++            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
++                for (uint q = tid; q < 256u; q += 128u) {
++                    const uint lo_mask = j - 1u;
++                    const uint ix  = ((q & ~lo_mask) << 1u) | (q & lo_mask);
++                    const uint ixj = ix | j;
++                    const bool desc = ((ix & k) == 0u);
++                    const float a = s_bval[ix];
++                    const float b = s_bval[ixj];
++                    if (desc ? (a < b) : (a > b)) {
++                        s_bval[ix]  = b;
++                        s_bval[ixj] = a;
++                    }
++                }
++                barrier();
++            }
++        }
++
++        if (tid == 0u) {
++            const int n_valid = s_valid_cnt;
++            float tau = -1.0 / 0.0;
++            if (n_valid > 0 && !isinf(s_bval[0]) && !isnan(s_bval[0])) {
++                const float max_s = s_bval[0];
++                if (p.top_k <= 1u) {
++                    tau = max_s;
++                } else if (int(p.top_k) <= n_valid && p.top_k <= 320u) {
++                    tau = s_bval[p.top_k - 1u];
++                }
++                if (p.min_p > 0.0 && p.min_p < 1.0 && !isinf(tau) && !isnan(tau)) {
++                    const float temp_scale = max(p.temp, 1.0);
++                    const float tau_p = max_s + temp_scale * log(p.min_p);
++                    tau = (p.top_k > 1u) ? min(tau, tau_p) : tau_p;
++                }
++            }
++            scr_f32[p.off_norms + 2u] = tau;
++        }
++        return;
++    }
++
++    if (STAGE == 5u) {
++        // Stage 5: Fill logits = -INFINITY and compact survivors with ub[v] >= tau
++        const float tau = scr_f32[p.off_norms + 2u];
++        const bool tau_finite = !isinf(tau) && !isnan(tau);
++        const uint gtid   = gl_WorkGroupID.x * 128u + tid;
++        const uint stride = gl_NumWorkGroups.x * 128u;
++        for (uint v = gtid; v < p.V; v += stride) {
++            data_dst[p.d_elem_off + v] = -1.0 / 0.0;
++            if (!tau_finite || scr_f32[p.off_ub + v] >= tau) {
++                const uint pos = atomicAdd(scr_u32[p.off_scnt], 1u);
++                if (pos < p.dense_thresh) {
++                    scr_i32[p.off_surv + pos] = int(v);
++                }
++            }
++        }
++        return;
++    }
++
++    if (STAGE == 6u) {
++        // Stage 6: Exact GPU sparse evaluation of surv_ids[0..cnt-1] OR exact GPU dense fallback
++        const uint  cnt = scr_u32[p.off_scnt];
++        const float tau = scr_f32[p.off_norms + 2u];
++        const bool do_dense = (isinf(tau) || isnan(tau) || cnt == 0u || cnt > p.dense_thresh);
++
++        const uint gw = gl_WorkGroupID.x * 4u + wid;
++        const uint total_w = gl_NumWorkGroups.x * 4u;
++
++        if (do_dense) {
++            const uint v_limit = ((p.V + 3u) / 4u) * 4u;
++            for (uint v = gw; v < v_limit; v += total_w) {
++                const bool valid_v = (v < p.V);
++                const float partial = valid_v ? dot_w_exact_row(v, lane) : 0.0;
++                const float val = reduce32(wid, lane, partial);
++                if (valid_v && lane == 0u) {
++                    data_dst[p.d_elem_off + v] = val;
++                }
++            }
++        } else {
++            const uint cnt_limit = ((cnt + 3u) / 4u) * 4u;
++            for (uint idx = gw; idx < cnt_limit; idx += total_w) {
++                const int v = (idx < cnt) ? scr_i32[p.off_surv + idx] : -1;
++                const bool ok = (idx < cnt && v >= 0 && uint(v) < p.V);
++                const float partial = ok ? dot_w_exact_row(uint(v), lane) : 0.0;
++                const float val = reduce32(wid, lane, partial);
++                if (ok && lane == 0u) {
++                    data_dst[p.d_elem_off + uint(v)] = val;
++                }
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 0331d94..dd32633 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1137,6 +1137,12 @@ void process_shaders() {
+     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
+     string_to_spv("ts_hadamard_f32", "ts_hadamard.comp", {});
+     string_to_spv("ts_hadamard_shmem_f32", "ts_hadamard.comp", {{"TS_FWHT_NO_SUBGROUP", "1"}});
++    string_to_spv("ts_ple_eigen128_f32", "ts_ple_eigen128.comp", {});
++    string_to_spv("ts_moe_3gear_swiglu_r256_f32", "ts_moe_3gear_swiglu_r256.comp", {});
++    string_to_spv("ts_moe_3gear_swiglu_r256_shmem_f32", "ts_moe_3gear_swiglu_r256.comp", {{"TS_FWHT_NO_SUBGROUP", "1"}});
++    string_to_spv("ts_moe_3gear_gate_up_f32", "ts_moe_3gear_gate_up.comp", {});
++    string_to_spv("ts_moe_3gear_down_reduce_f32", "ts_moe_3gear_down_reduce.comp", {});
++    string_to_spv("ts_svd_lmhead_f32", "ts_svd_lmhead.comp", {});
+     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+-- 
+2.56.0
+
