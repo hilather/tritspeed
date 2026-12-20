@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -35,8 +36,9 @@
 
 namespace {
 
-constexpr uint32_t  kWinDirectAlign = 4096u;
-constexpr ULONG_PTR kIocpKey        = 0x5453494Fu; /* "TSIO" */
+constexpr uint32_t  kWinDirectAlign    = 4096u;
+constexpr uint32_t  kDefaultQueueDepth = 128u;
+constexpr ULONG_PTR kIocpKey           = 0x5453494Fu; /* "TSIO" */
 
 struct WinOverlappedReq {
     OVERLAPPED ov{};
@@ -64,8 +66,10 @@ struct ts_io_ctx {
     int                 is_direct{0};
     uint64_t            file_size{0};
     uint32_t            align_bytes{kWinDirectAlign};
+    uint32_t            queue_depth{kDefaultQueueDepth};
     std::atomic<size_t> inflight{0};
     std::vector<ts_io_slab_t> slabs;
+    std::mutex                immediate_mu;
     std::deque<ts_io_cqe_t>   immediate_cqes;
 };
 
@@ -182,6 +186,7 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
                         (cfg.align_bytes & (cfg.align_bytes - 1u)) == 0u)
                            ? cfg.align_bytes
                            : kWinDirectAlign;
+    ctx->queue_depth = (cfg.queue_depth > 0u) ? cfg.queue_depth : kDefaultQueueDepth;
     return ctx;
 }
 
@@ -201,7 +206,11 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
     if (count == 0) return TS_IO_OK;
     if (!reqs) return TS_IO_ERR_INVALID_ARG;
 
-    const uint64_t mask = static_cast<uint64_t>(kWinDirectAlign - 1u);
+    const uint64_t eff_align =
+        (ctx->align_bytes >= kWinDirectAlign && (ctx->align_bytes & (ctx->align_bytes - 1u)) == 0u)
+            ? static_cast<uint64_t>(ctx->align_bytes)
+            : static_cast<uint64_t>(kWinDirectAlign);
+    const uint64_t mask = eff_align - 1u;
     for (size_t i = 0; i < count; ++i) {
         if (!reqs[i].dst || reqs[i].length == 0) return TS_IO_ERR_INVALID_ARG;
         if (ctx->is_direct) {
@@ -213,14 +222,29 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
         }
     }
 
+    /* Pre-allocate all WinOverlappedReq objects up front so OOM leaves zero partial submits */
+    std::vector<WinOverlappedReq*> ovs;
+    ovs.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         auto* ov = new (std::nothrow) WinOverlappedReq();
-        if (!ov) return TS_IO_ERR_OOM;
+        if (!ov) {
+            for (WinOverlappedReq* p : ovs) {
+                delete p;
+            }
+            return TS_IO_ERR_OOM;
+        }
         ov->ov.Offset     = static_cast<DWORD>(reqs[i].file_offset & 0xFFFFFFFFULL);
         ov->ov.OffsetHigh = static_cast<DWORD>(reqs[i].file_offset >> 32);
         ov->user_data     = reqs[i].user_data;
         ov->file_offset   = reqs[i].file_offset;
         ov->req_length    = reqs[i].length;
+        ovs.push_back(ov);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        WinOverlappedReq* ov = ovs[i];
+        /* Increment inflight BEFORE ReadFile so an immediate IOCP completion cannot race ahead of it. */
+        ctx->inflight.fetch_add(1, std::memory_order_release);
 
         /* P0-4: MUST pass nullptr (NOT &nread) for lpNumberOfBytesRead on FILE_FLAG_OVERLAPPED handles! */
         BOOL ok = ::ReadFile(ctx->file_handle, reqs[i].dst, reqs[i].length, nullptr, &ov->ov);
@@ -232,12 +256,15 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
                 cqe.user_data  = reqs[i].user_data;
                 cqe.status     = (err == ERROR_HANDLE_EOF) ? TS_IO_OK : TS_IO_ERR_IO;
                 cqe.bytes_read = 0;
-                ctx->immediate_cqes.push_back(cqe);
-                ctx->inflight.fetch_add(1, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(ctx->immediate_mu);
+                    ctx->immediate_cqes.push_back(cqe);
+                }
+                /* Keep inflight incremented by 1 for the synthetic CQE queued in immediate_cqes;
+                 * ts_io_poll / ts_io_wait_one will decrement it when draining immediate_cqes. */
                 continue;
             }
         }
-        ctx->inflight.fetch_add(1, std::memory_order_release);
     }
     return TS_IO_OK;
 }
@@ -266,10 +293,16 @@ void decode_win_iocp_cqe(const ts_io_ctx_t* ctx, BOOL ok, DWORD err, DWORD bytes
 int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     if (!ctx || (!out_cqes && max_cqes > 0)) return TS_IO_ERR_INVALID_ARG;
     size_t got = 0;
-    while (got < max_cqes && !ctx->immediate_cqes.empty()) {
-        out_cqes[got++] = ctx->immediate_cqes.front();
-        ctx->immediate_cqes.pop_front();
-        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(ctx->immediate_mu);
+        while (got < max_cqes && !ctx->immediate_cqes.empty()) {
+            out_cqes[got++] = ctx->immediate_cqes.front();
+            ctx->immediate_cqes.pop_front();
+            ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    for (size_t i = 0; i < got; ++i) {
+        ts_io_apply_completion_hooks(&out_cqes[i]);
     }
     while (got < max_cqes && ctx->inflight.load(std::memory_order_acquire) > 0) {
         DWORD bytes = 0;
@@ -284,6 +317,7 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
         decode_win_iocp_cqe(ctx, ok, err, bytes, wov, &out_cqes[got]);
         delete wov;
         ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        ts_io_apply_completion_hooks(&out_cqes[got]);
         ++got;
     }
     return static_cast<int>(got);
@@ -292,10 +326,18 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
 int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     if (!ctx || !out_cqe) return TS_IO_ERR_INVALID_ARG;
     if (ctx->inflight.load(std::memory_order_acquire) == 0) return TS_IO_ERR_NOT_FOUND;
-    if (!ctx->immediate_cqes.empty()) {
-        *out_cqe = ctx->immediate_cqes.front();
-        ctx->immediate_cqes.pop_front();
-        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    bool got_immediate = false;
+    {
+        std::lock_guard<std::mutex> lk(ctx->immediate_mu);
+        if (!ctx->immediate_cqes.empty()) {
+            *out_cqe = ctx->immediate_cqes.front();
+            ctx->immediate_cqes.pop_front();
+            ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+            got_immediate = true;
+        }
+    }
+    if (got_immediate) {
+        ts_io_apply_completion_hooks(out_cqe);
         return TS_IO_OK;
     }
     DWORD bytes = 0;
@@ -310,6 +352,7 @@ int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     decode_win_iocp_cqe(ctx, ok, err, bytes, wov, out_cqe);
     delete wov;
     ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    ts_io_apply_completion_hooks(out_cqe);
     return TS_IO_OK;
 }
 
@@ -362,6 +405,7 @@ ts_io_backend_t ts_io_backend_active(const ts_io_ctx_t* ctx) {
 int ts_io_is_direct(const ts_io_ctx_t* ctx) { return ctx ? ctx->is_direct : 0; }
 uint64_t ts_io_file_size(const ts_io_ctx_t* ctx) { return ctx ? ctx->file_size : 0u; }
 uint32_t ts_io_align_bytes(const ts_io_ctx_t* ctx) { return ctx ? ctx->align_bytes : kWinDirectAlign; }
+uint32_t ts_io_queue_depth(const ts_io_ctx_t* ctx) { return ctx ? ctx->queue_depth : kDefaultQueueDepth; }
 size_t ts_io_inflight_count(const ts_io_ctx_t* ctx) {
     return ctx ? ctx->inflight.load(std::memory_order_acquire) : 0u;
 }

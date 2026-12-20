@@ -48,7 +48,7 @@ if [ -f "$root/CMakePresets.json" ]; then
 fi
 if [ -d "$root/kernels/include" ] && [ -d "$root/kernels/csrc" ]; then
     mkdir -p "$PWD/src/tritspeed" "$PWD/.git/info"
-    for f in tritspeed_common.h tritspeed_direct_io.h tritspeed_tsv5_ple2.h; do
+    for f in tritspeed_common.h tritspeed_direct_io.h tritspeed_usage_profile.h tritspeed_tsv5_ple2.h; do
         [ -f "$root/kernels/include/$f" ] && cp "$root/kernels/include/$f" "$PWD/src/tritspeed/$f"
     done
     for f in ts_direct_io_common.cpp ts_direct_io_linux_uring.cpp ts_direct_io_apple_mtlio.mm ts_direct_io_win_iocp.cpp tsv5_ple2_reader.cpp; do

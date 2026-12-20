@@ -1,0 +1,2289 @@
+From 1d315db01049a379e707910426a7d4f90ef991fd Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:42:35 -0500
+Subject: [PATCH] V2-34: Unify PR8 SSD dual-source arena, I32 exp_map,
+ swiglu_limit, CUDA_Mapped & CPU repack slice onto PR15 ABI
+
+---
+ ggml/include/ggml-cpu.h                     |  10 +
+ ggml/include/ggml.h                         |  15 +-
+ ggml/src/ggml-cpu/ggml-cpu.cpp              |   5 +-
+ ggml/src/ggml-cpu/ops.cpp                   | 137 ++++--
+ ggml/src/ggml-cpu/repack.cpp                |  84 +++-
+ ggml/src/ggml-cuda/common.cuh               |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu             | 128 +++++-
+ ggml/src/ggml-cuda/ts-cuda.cu               | 415 ++++++++++++-----
+ ggml/src/ggml-cuda/ts-cuda.cuh              |   2 +-
+ ggml/src/ggml-metal/ggml-metal-device.m     |   6 +-
+ ggml/src/ggml-metal/ggml-metal-impl.h       |   2 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      |   8 +-
+ ggml/src/ggml-metal/kernels/tritspeed.metal |  83 +++-
+ ggml/src/ggml.c                             |  17 +-
+ tests/test-tritspeed-v2-gpu.cpp             | 468 ++++++++++++++++++++
+ 15 files changed, 1175 insertions(+), 206 deletions(-)
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index dc6453c..ebbcbc4 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -147,6 +147,16 @@ extern "C" {
+     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
+     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
+ 
++    // Deterministic single-slice CPU repack for TritSpeed TS_LM9 / TS_LM16 arena slots.
++    // Returns true if repacked into dst_repacked using the exact same layout as CPU_REPACK load-time repack;
++    // returns false if the current CPU/type/shape does not use CPU_REPACK (caller keeps raw bytes).
++    GGML_BACKEND_API bool ggml_cpu_ts_repack_slice(
++            enum ggml_type type,
++            const void   * src_raw,
++            void         * dst_repacked,
++            int64_t        ne0,
++            int64_t        ne1);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 48ee5ab..69e8e88 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2598,7 +2598,7 @@ extern "C" {
+ 
+     // Mode 0: Single-launch 3-gear MoE gate_up projection (TQ1_0 / TS_LM9 / TS_LM16)
+     //   w_tq1, w_lm9, w_lm16: [K_in, slice_rows, E_gear] (any absent gear may be NULL)
+-    //   exp_map:  I16 [n_expert, n_gu_slices + 1], rows 0..n_gu_slices-1 = (gear_id << 12) | local_idx (-1 = zero slice)
++    //   exp_map:  I16 or I32 [n_expert, n_gu_slices + 1], rows 0..n_gu_slices-1 = (gear_id << 12)|loc (I16) or (gear_id << 24)|loc (I32) (-1 = zero slice)
+     //   x_in:     F32 [K_in, 1, T] or [K_in, T] or [K_in, K_used, T]
+     //   sel_exps: I32 [K_used, T]
+     //   returns:  F32 [n_gu_slices * slice_rows, K_used, T]
+@@ -2674,15 +2674,24 @@ extern "C" {
+             int32_t               n_pinned_lm9,
+             int32_t               n_pinned_lm16);
+ 
+-    // Mode 2: Zero-barrier fused SwiGLU (half-split gate|up) + optional signs + FWHT_d / sqrt(d) (d in {256, 512})
++    // Mode 2: Zero-barrier fused SwiGLU (half-split gate|up) + optional signs + FWHT_d / sqrt(d) (d in {128, 256, 512})
+     //   gate_up:       F32 [2*I, K_used, T] (I % d == 0)
+-    //   rot_mid_signs: F32 [256] or F32 [512] or NULL
++    //   rot_mid_signs: F32 [128] or F32 [256] or F32 [512] or NULL
+     //   returns:       F32 [I, K_used, T]
+     GGML_API struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * gate_up,
+             struct ggml_tensor  * rot_mid_signs);
+ 
++    // Mode 2 (with optional SwiGLU clamp, matching ggml_swiglu_clamp when swiglu_limit > 0.0f):
++    //   gate = min(gate, swiglu_limit); up = clamp(up, -swiglu_limit, swiglu_limit);
++    //   swiglu_limit <= 0.0f disables clamping.
++    GGML_API struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256_clamp(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * gate_up,
++            struct ggml_tensor  * rot_mid_signs,
++            float                 swiglu_limit);
++
+     // GPU-native provably exact Cauchy-Schwarz SVD lm_head (TSSVDLH2)
+     //   w_exact:  [D, V] (Q6_K, Q8_0, Q4_K, Q5_K, F16, BF16, F32)
+     //   h:        F32 [D, n_outputs] (GPU fast path for n_outputs == 1)
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index f079b5f..9bac654 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -430,9 +430,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         return true;
+     }
+ 
+-    // check extra buffer types
+-    // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
+-    for (int i = 0; i < 4; i++) {
++    // check extra buffer types across all sources (e.g. CPU_REPACK arena tensors at src[6..9])
++    for (int i = 0; i < GGML_MAX_SRC; i++) {
+         if (op->src[i] && op->src[i]->buffer &&
+             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
+             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index a71698d..26aa073 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12936,15 +12936,44 @@ static inline int ts_moe_3gear_pick_slot(
+     return -1;
+ }
+ 
++static inline bool ts_moe_3gear_decode_map(
++        const ggml_tensor * exp_map,
++        int64_t             row,
++        int64_t             exp_id,
++        int               & gid,
++        int32_t           & loc) {
++    const char * ptr = (const char *) exp_map->data + (size_t) row * exp_map->nb[1] + (size_t) exp_id * exp_map->nb[0];
++    if (exp_map->type == GGML_TYPE_I32) {
++        const int32_t raw = *(const int32_t *) ptr;
++        if (raw < 0) return false;
++        const uint32_t code = (uint32_t) raw;
++        gid = (int) ((code >> 24) & 0x7u);
++        loc = (int32_t) (code & 0x00FFFFFFu);
++        return loc != 0x00FFFFFF;
++    } else {
++        const int16_t raw = *(const int16_t *) ptr;
++        if (raw < 0) return false;
++        const uint16_t code = (uint16_t) raw;
++        gid = (int) ((code >> 12) & 0x7u);
++        loc = (int32_t) (code & 0xFFFu);
++        return loc != 0xFFF;
++    }
++}
++
+ struct ts_moe_3gear_entry {
+-    uint32_t key;  // ((uint32_t) gear_slot << 16) | (uint32_t) loc
+-    int32_t  tok;
+-    int32_t  slot;
++    int32_t exp_id;
++    int32_t tok;
++    int32_t slot;
++    int32_t loc;
++    uint8_t gear_slot;
+ };
+ 
+ static inline bool ts_moe_3gear_entry_less(const ts_moe_3gear_entry & a, const ts_moe_3gear_entry & b) {
+-    if (a.key != b.key) return a.key < b.key;
+-    if (a.tok != b.tok) return a.tok < b.tok;
++    // Residency-invariant ascending (exp_id, tok, slot) order:
++    // preserves full multi-token batching per expert while guaranteeing
++    // bit-exact parity across pinned-vs-arena placement (max |Delta| == 0.0f).
++    if (a.exp_id != b.exp_id) return a.exp_id < b.exp_id;
++    if (a.tok    != b.tok)    return a.tok    < b.tok;
+     return a.slot < b.slot;
+ }
+ 
+@@ -13398,6 +13427,8 @@ void ggml_compute_forward_ts_moe_3gear(
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         const ggml_tensor * gate_up = dst->src[0];
+         const ggml_tensor * signs   = (ggml_get_op_params_i32(dst, 1) != 0) ? dst->src[1] : nullptr;
++        const float swiglu_limit    = ggml_get_op_params_f32(dst, 2);
++        const bool  use_clamp       = (swiglu_limit > 0.0f);
+ 
+         const int64_t rdim           = signs ? signs->ne[0] : 256;
+         GGML_ASSERT(rdim == 128 || rdim == 256 || rdim == 512);
+@@ -13417,6 +13448,13 @@ void ggml_compute_forward_ts_moe_3gear(
+         const int64_t r1 = ((int64_t) (ith + 1) * total_blocks) / nth;
+ 
+         alignas(32) float tmp[512];
++#if defined(__AVX2__)
++        const __m256 vlim_pos = _mm256_set1_ps(swiglu_limit);
++        const __m256 vlim_neg = _mm256_set1_ps(-swiglu_limit);
++#elif !defined(GGML_CPU_GENERIC) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
++        const float32x4_t vlim_pos = vdupq_n_f32(swiglu_limit);
++        const float32x4_t vlim_neg = vdupq_n_f32(-swiglu_limit);
++#endif
+         for (int64_t r = r0; r < r1; ++r) {
+             const int64_t exp_idx = r / blocks_per_exp;
+             const int64_t blk     = r % blocks_per_exp;
+@@ -13426,16 +13464,24 @@ void ggml_compute_forward_ts_moe_3gear(
+ #if defined(__AVX2__)
+             if (sgn_ptr) {
+                 for (int64_t j = 0; j < rdim; j += 8) {
+-                    const __m256 vg = _mm256_loadu_ps(grow + j);
+-                    const __m256 vu = _mm256_loadu_ps(urow + j);
++                    __m256 vg = _mm256_loadu_ps(grow + j);
++                    __m256 vu = _mm256_loadu_ps(urow + j);
++                    if (use_clamp) {
++                        vg = _mm256_min_ps(vg, vlim_pos);
++                        vu = _mm256_max_ps(_mm256_min_ps(vu, vlim_pos), vlim_neg);
++                    }
+                     const __m256 vs = _mm256_loadu_ps(sgn_ptr + j);
+                     const __m256 vout = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(vg, ts_ops_sigmoid_avx2(vg)), vu), vs);
+                     _mm256_store_ps(tmp + j, vout);
+                 }
+             } else {
+                 for (int64_t j = 0; j < rdim; j += 8) {
+-                    const __m256 vg = _mm256_loadu_ps(grow + j);
+-                    const __m256 vu = _mm256_loadu_ps(urow + j);
++                    __m256 vg = _mm256_loadu_ps(grow + j);
++                    __m256 vu = _mm256_loadu_ps(urow + j);
++                    if (use_clamp) {
++                        vg = _mm256_min_ps(vg, vlim_pos);
++                        vu = _mm256_max_ps(_mm256_min_ps(vu, vlim_pos), vlim_neg);
++                    }
+                     const __m256 vout = _mm256_mul_ps(_mm256_mul_ps(vg, ts_ops_sigmoid_avx2(vg)), vu);
+                     _mm256_store_ps(tmp + j, vout);
+                 }
+@@ -13444,16 +13490,24 @@ void ggml_compute_forward_ts_moe_3gear(
+ #elif !defined(GGML_CPU_GENERIC) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
+             if (sgn_ptr) {
+                 for (int64_t j = 0; j < rdim; j += 4) {
+-                    const float32x4_t vg = vld1q_f32(grow + j);
+-                    const float32x4_t vu = vld1q_f32(urow + j);
++                    float32x4_t vg = vld1q_f32(grow + j);
++                    float32x4_t vu = vld1q_f32(urow + j);
++                    if (use_clamp) {
++                        vg = vminq_f32(vg, vlim_pos);
++                        vu = vmaxq_f32(vminq_f32(vu, vlim_pos), vlim_neg);
++                    }
+                     const float32x4_t vs = vld1q_f32(sgn_ptr + j);
+                     const float32x4_t vout = vmulq_f32(vmulq_f32(vmulq_f32(vg, ts_ops_sigmoid_neon(vg)), vu), vs);
+                     vst1q_f32(tmp + j, vout);
+                 }
+             } else {
+                 for (int64_t j = 0; j < rdim; j += 4) {
+-                    const float32x4_t vg = vld1q_f32(grow + j);
+-                    const float32x4_t vu = vld1q_f32(urow + j);
++                    float32x4_t vg = vld1q_f32(grow + j);
++                    float32x4_t vu = vld1q_f32(urow + j);
++                    if (use_clamp) {
++                        vg = vminq_f32(vg, vlim_pos);
++                        vu = vmaxq_f32(vminq_f32(vu, vlim_pos), vlim_neg);
++                    }
+                     const float32x4_t vout = vmulq_f32(vmulq_f32(vg, ts_ops_sigmoid_neon(vg)), vu);
+                     vst1q_f32(tmp + j, vout);
+                 }
+@@ -13461,10 +13515,16 @@ void ggml_compute_forward_ts_moe_3gear(
+             ggml_ts_fwht_row_f32(tmp, nullptr, drow, rdim, rscale);
+ #else
+             for (int64_t j = 0; j < rdim; ++j) {
+-                const float g = grow[j];
++                float g = grow[j];
++                float u = urow[j];
++                if (use_clamp) {
++                    if (g >  swiglu_limit) g =  swiglu_limit;
++                    if (u >  swiglu_limit) u =  swiglu_limit;
++                    if (u < -swiglu_limit) u = -swiglu_limit;
++                }
+                 const float silu_g = g / (1.0f + expf(-g));
+                 const float s = sgn_ptr ? sgn_ptr[j] : 1.0f;
+-                tmp[j] = (silu_g * urow[j]) * s;
++                tmp[j] = (silu_g * u) * s;
+             }
+             ggml_ts_fwht_row_f32(tmp, nullptr, drow, rdim, rscale);
+ #endif
+@@ -13534,7 +13594,6 @@ void ggml_compute_forward_ts_moe_3gear(
+     }
+ 
+     const int64_t row_count = r1 - r0;
+-    const int16_t * map_i16 = (const int16_t *) exp_map->data;
+     const bool fast_i8      = (ggml_ts_get_fast_int8() != 0);
+ #if !defined(GGML_CPU_GENERIC) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+     const bool use_q12_lm9  = !fast_i8 && (ggml_ts_lm9_avx2_use_q12()  != 0);
+@@ -13649,13 +13708,11 @@ void ggml_compute_forward_ts_moe_3gear(
+                     const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data +
+                                            (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
+                     int gear_slot = -1;
+-                    int loc = -1;
++                    int32_t loc = -1;
+                     if (exp_id >= 0 && exp_id < n_exp) {
+-                        const int16_t code = map_i16[(size_t) slice_id * (size_t) n_exp + (size_t) exp_id];
+-                        if (code >= 0) {
+-                            const int gid = (code >> 12) & 0x7;
+-                            loc           = code & 0xFFF;
+-                            gear_slot     = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
++                        int gid = -1;
++                        if (ts_moe_3gear_decode_map(exp_map, slice_id, exp_id, gid, loc)) {
++                            gear_slot = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
+                             if (gear_slot >= 0) {
+                                 const ggml_tensor * w_chk = nullptr;
+                                 int loc_chk = -1;
+@@ -13670,23 +13727,23 @@ void ggml_compute_forward_ts_moe_3gear(
+                         memset(d_out, 0, (size_t) loc_count * sizeof(float));
+                         continue;
+                     }
+-                    entries[n_act++] = { ((uint32_t) gear_slot << 16) | (uint32_t) loc, (int32_t) tok, (int32_t) slot };
++                    entries[n_act++] = { exp_id, (int32_t) tok, (int32_t) slot, loc, (uint8_t) gear_slot };
+                 }
+             }
+ 
+             ts_moe_3gear_sort(entries, n_act);
+ 
+             for (size_t idx = 0; idx < n_act; ) {
+-                const uint32_t key       = entries[idx].key;
+-                const int      gear_slot = (int) (key >> 16);
+-                const int      loc       = (int) (key & 0xFFFFu);
++                const int32_t  exp_id    = entries[idx].exp_id;
++                const int      gear_slot = (int) entries[idx].gear_slot;
++                const int      loc       = (int) entries[idx].loc;
+                 const ggml_tensor * w    = nullptr;
+                 int w_loc                = -1;
+                 resolve_weight_source(gear_slot, loc, w, w_loc);
+                 const bool use_q12 = (w->type == GGML_TYPE_TS_LM9) ? use_q12_lm9 : ((w->type == GGML_TYPE_TS_LM16) ? use_q12_lm16 : false);
+ 
+                 size_t end = idx + 1;
+-                while (end < n_act && entries[end].key == key) {
++                while (end < n_act && entries[end].exp_id == exp_id) {
+                     ++end;
+                 }
+ 
+@@ -13858,10 +13915,9 @@ void ggml_compute_forward_ts_moe_3gear(
+             for (int64_t slot = 0; slot < k_used; ++slot) {
+                 const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data + (size_t) slot * sel_exps->nb[0]);
+                 if (exp_id < 0 || exp_id >= n_exp) continue;
+-                const int16_t code = map_i16[(size_t) dn_row * (size_t) n_exp + (size_t) exp_id];
+-                if (code < 0) continue;
+-                const int gid       = (code >> 12) & 0x7;
+-                const int loc       = code & 0xFFF;
++                int gid = -1;
++                int32_t loc = -1;
++                if (!ts_moe_3gear_decode_map(exp_map, dn_row, exp_id, gid, loc)) continue;
+                 const int gear_slot = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
+                 if (gear_slot < 0) continue;
+                 const ggml_tensor * w = nullptr;
+@@ -13960,17 +14016,16 @@ void ggml_compute_forward_ts_moe_3gear(
+                     const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data +
+                                            (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
+                     if (exp_id < 0 || exp_id >= n_exp) continue;
+-                    const int16_t code      = map_i16[(size_t) dn_row * (size_t) n_exp + (size_t) exp_id];
+-                    if (code < 0) continue;
+-                    const int     gid       = (code >> 12) & 0x7;
+-                    const int     loc       = code & 0xFFF;
+-                    const int     gear_slot = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
++                    int gid = -1;
++                    int32_t loc = -1;
++                    if (!ts_moe_3gear_decode_map(exp_map, dn_row, exp_id, gid, loc)) continue;
++                    const int gear_slot = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
+                     if (gear_slot < 0) continue;
+                     const ggml_tensor * w_chk = nullptr;
+                     int loc_chk = -1;
+                     if (!resolve_weight_source(gear_slot, loc, w_chk, loc_chk)) continue;
+                     tile_valid[(size_t) (lt * k_used + slot)] = 1;
+-                    entries[n_act++] = { ((uint32_t) gear_slot << 16) | (uint32_t) loc, (int32_t) lt, (int32_t) slot };
++                    entries[n_act++] = { exp_id, (int32_t) lt, (int32_t) slot, loc, (uint8_t) gear_slot };
+                 }
+             }
+ 
+@@ -14016,16 +14071,16 @@ void ggml_compute_forward_ts_moe_3gear(
+                 tile_y.resize((size_t) (t_cnt * k_used) * (size_t) tlen);
+ 
+                 for (size_t idx = 0; idx < n_act; ) {
+-                    const uint32_t key       = entries[idx].key;
+-                    const int      gear_slot = (int) (key >> 16);
+-                    const int      loc       = (int) (key & 0xFFFFu);
++                    const int32_t  exp_id    = entries[idx].exp_id;
++                    const int      gear_slot = (int) entries[idx].gear_slot;
++                    const int      loc       = (int) entries[idx].loc;
+                     const ggml_tensor * w    = nullptr;
+                     int w_loc                = -1;
+                     resolve_weight_source(gear_slot, loc, w, w_loc);
+                     const bool use_q12 = (w->type == GGML_TYPE_TS_LM9) ? use_q12_lm9 : ((w->type == GGML_TYPE_TS_LM16) ? use_q12_lm16 : false);
+ 
+                     size_t end = idx + 1;
+-                    while (end < n_act && entries[end].key == key) {
++                    while (end < n_act && entries[end].exp_id == exp_id) {
+                         ++end;
+                     }
+ 
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 800415a..bae234f 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -7231,18 +7231,42 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     ((defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)))
+             const int32_t mode = ggml_get_op_params_i32(op, 0);
+             if (mode == GGML_TS_MOE_3GEAR_GATE_UP || mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
+-                for (int s = 0; s < 3; ++s) {
+-                    const struct ggml_tensor * w = op->src[s];
+-                    if (w && w->buffer && w->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+-                        if ((w->type != GGML_TYPE_TS_LM9 && w->type != GGML_TYPE_TS_LM16) ||
+-                            !ggml_repack_get_optimal_repack_type(w)) {
++                const int arena_base = (mode == GGML_TS_MOE_3GEAR_GATE_UP) ? 6 : 7;
++                const int32_t packed_mask        = ggml_get_op_params_i32(op, 4);
++                const int32_t present_mask       = packed_mask & 7;
++                const int32_t arena_present_mask = (packed_mask >> 4) & 7;
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    const struct ggml_tensor * src = op->src[s];
++                    if (!src || !src->buffer) {
++                        continue;
++                    }
++                    const bool is_weight_slot = (s < 3) || (s >= arena_base && s < arena_base + 3);
++                    if (is_weight_slot && src->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
++                        if (src->type == GGML_TYPE_TQ1_0 || src->type == GGML_TYPE_TS_PTQ1_0 ||
++                            src->type == GGML_TYPE_TS_TQ2_0 || src->type == GGML_TYPE_TS_PTQ2_0) {
++                            // Unpacked ternary formats require no repacking and are read raw even if placed in CPU_REPACK
++                            continue;
++                        }
++                        if ((src->type != GGML_TYPE_TS_LM9 && src->type != GGML_TYPE_TS_LM16) ||
++                            !ggml_repack_get_optimal_repack_type(src)) {
+                             return false;
+                         }
++                    } else if (!ggml_backend_buft_is_host(src->buffer->buft)) {
++                        return false;
+                     }
+                 }
+-                for (int s = 3; s < GGML_MAX_SRC; ++s) {
+-                    if (op->src[s] && op->src[s]->buffer && !ggml_backend_buft_is_host(op->src[s]->buffer->buft)) {
+-                        return false;
++                for (int g = 1; g < 3; ++g) {
++                    if ((present_mask & (1 << g)) && (arena_present_mask & (1 << g))) {
++                        const struct ggml_tensor * pinned = op->src[g];
++                        const struct ggml_tensor * arena  = op->src[arena_base + g];
++                        if (pinned && pinned->buffer && arena && arena->buffer &&
++                            (pinned->type == GGML_TYPE_TS_LM9 || pinned->type == GGML_TYPE_TS_LM16)) {
++                            const bool pinned_repack = (pinned->buffer->buft == ggml_backend_cpu_repack_buffer_type());
++                            const bool arena_repack  = (arena->buffer->buft  == ggml_backend_cpu_repack_buffer_type());
++                            if (pinned_repack != arena_repack) {
++                                return false;
++                            }
++                        }
+                     }
+                 }
+                 return true;
+@@ -7287,3 +7311,47 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+ 
+     return &ggml_backend_cpu_buffer_type_repack;
+ }
++
++extern "C" bool ggml_cpu_ts_repack_slice(
++        enum ggml_type type,
++        const void   * src_raw,
++        void         * dst_repacked,
++        int64_t        ne0,
++        int64_t        ne1) {
++    if (!src_raw || !dst_repacked || ne0 <= 0 || ne1 <= 0) {
++        return false;
++    }
++    if (type == GGML_TYPE_TS_LM9) {
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c() &&
++            (ne1 % 8 == 0) && (ne0 % QK_TS_LM9 == 0)) {
++            ggml_ts_lm9_avx2_repack_slice(src_raw, dst_repacked, ne1, ne0);
++            return true;
++        }
++#endif
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
++        if (ggml_cpu_has_neon() && (ne1 % 8 == 0) && (ne0 % QK_TS_LM9 == 0)) {
++            ggml_ts_lm9_arm_repack_slice(src_raw, dst_repacked, ne1, ne0);
++            return true;
++        }
++#endif
++        return false;
++    }
++    if (type == GGML_TYPE_TS_LM16) {
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++        if (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c() &&
++            (ne1 % 8 == 0) && (ne0 % QK_TS_LM16 == 0)) {
++            ggml_ts_lm16_avx2_repack_slice(src_raw, dst_repacked, ne1, ne0);
++            return true;
++        }
++#endif
++#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(__ARM_NEON)
++        if (ggml_cpu_has_neon() && (ne1 % 8 == 0) && (ne0 % QK_TS_LM16 == 0)) {
++            ggml_ts_lm16_arm_repack_slice(src_raw, dst_repacked, ne1, ne0);
++            return true;
++        }
++#endif
++        return false;
++    }
++    return false;
++}
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index cfcf854..953eb42 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1423,6 +1423,7 @@ struct ggml_cuda_device_info {
+         size_t  smpb;                           // max. shared memory per block
+         size_t  smpbo;                          // max. shared memory per block (with opt-in)
+         bool    integrated;                     // Device is integrated as opposed to discrete
++        bool    unified_mapped_host = false;    // NVIDIA integrated GPU with UVA-mapped pinned host memory (e.g. GB10)
+         enum ggml_backend_dev_type type;        // GPU or IGPU, from cudaDeviceProp::integrated
+         bool    vmm;                            // virtual memory support
+         size_t  vmm_granularity;                // granularity of virtual memory
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 80b2ca6..6d7718a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -450,6 +450,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
+         info.devices[id].cc = 100*prop.major + 10*prop.minor;
+         info.devices[id].can_map_host_memory = prop.canMapHostMemory != 0;
++        info.devices[id].unified_mapped_host = GGML_CUDA_CC_IS_NVIDIA(info.devices[id].cc) && prop.integrated && prop.canMapHostMemory;
+ #if defined(CUDART_VERSION) && (CUDART_VERSION >= 11000)
+         info.devices[id].persisting_l2_cache_max_size  = (size_t) prop.persistingL2CacheMaxSize;
+         info.devices[id].access_policy_max_window_size = (size_t) prop.accessPolicyMaxWindowSize;
+@@ -1803,7 +1804,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
+     }
+ 
+     void * ptr = nullptr;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    cudaError_t err = cudaHostAlloc((void **) &ptr, size, cudaHostAllocMapped | cudaHostAllocPortable);
++#else
+     cudaError_t err = cudaMallocHost((void **) &ptr, size);
++#endif
+     if (err != cudaSuccess) {
+         // clear the error
+         (void)cudaGetLastError();
+@@ -1832,8 +1837,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
+ 
+ static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+     GGML_UNUSED(buft);
+-    // very large pinned allocations can fail (e.g. on Windows) and fall back to pageable memory, smaller ones succeed
+-    return 4ull*1024*1024*1024;
++    if constexpr (sizeof(void *) >= 8) {
++        return (size_t) (1ULL << 40);
++    } else {
++        // very large pinned allocations can fail (e.g. on 32-bit platforms) and fall back to pageable memory, smaller ones succeed
++        return (size_t) (4ULL * 1024 * 1024 * 1024);
++    }
+ }
+ 
+ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -1855,6 +1864,37 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+     return &ggml_backend_cuda_buffer_type_host;
+ }
+ 
++// Explicit zero-copy mapped host buffer type for unified-memory NVIDIA GPUs (e.g. GB10).
++// Never hijacks -ngl 0 CUDA_Host weights and never falls back to pageable CPU memory.
++static const char * ggml_backend_cuda_mapped_buffer_type_name(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++    return GGML_CUDA_NAME "_Mapped";
++}
++
++static bool ggml_backend_buft_is_cuda_mapped(ggml_backend_buffer_type_t buft) {
++    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_mapped_buffer_type_name;
++}
++
++static size_t ggml_backend_cuda_mapped_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++    return 16384;
++}
++
++static ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    void * ptr = ggml_cuda_host_malloc(size);
++    if (ptr == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
++    if (!buffer) {
++        CUDA_CHECK(cudaFreeHost(ptr));
++        return nullptr;
++    }
++    buffer->buft = buft;
++    buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
++    return buffer;
++}
++
+ //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
+ //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
+ //}
+@@ -3097,18 +3137,20 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    const bool is_mapped = ggml_backend_buft_is_cuda_mapped(buf->buft);
++    GGML_ASSERT((buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) || is_mapped) && "unsupported buffer type");
+ 
+-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, is_mapped ? cudaMemcpyDefault : cudaMemcpyHostToDevice, cuda_ctx->stream()));
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    const bool is_mapped = ggml_backend_buft_is_cuda_mapped(buf->buft);
++    GGML_ASSERT((buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) || is_mapped) && "unsupported buffer type");
+ 
+-    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, is_mapped ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
+@@ -3116,10 +3158,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    const bool is_mapped = ggml_backend_buft_is_cuda_mapped(buf->buft);
++    GGML_ASSERT((buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) || is_mapped) && "unsupported buffer type");
+ 
+     CUDA_CHECK(cudaMemcpy2DAsync(
+-        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, is_mapped ? cudaMemcpyDefault : cudaMemcpyHostToDevice, cuda_ctx->stream()));
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+@@ -3127,10 +3170,11 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
++    const bool is_mapped = ggml_backend_buft_is_cuda_mapped(buf->buft);
++    GGML_ASSERT((buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) || is_mapped) && "unsupported buffer type");
+ 
+     CUDA_CHECK(cudaMemcpy2DAsync(
+-        data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++        data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, is_mapped ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+@@ -3401,8 +3445,10 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+-    // flag used to determine whether it is an integrated_gpu
+-    const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
++    // flag used to determine whether CUDA_Host / CUDA_Mapped buffers are directly accessible by this device
++    const auto & dev_info            = ggml_cuda_info().devices[cuda_ctx->device];
++    const bool integrated            = dev_info.integrated;
++    const bool allow_cuda_host       = dev_info.integrated || dev_info.unified_mapped_host;
+ 
+     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+     const void * split_key = cgraph->n_nodes > 0 ? (const void *) cgraph->nodes[0] : nullptr;
+@@ -3561,20 +3607,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ #ifndef NDEBUG
+-                // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
+-                // node's output on the host-visible buffer, which the compute path
+-                // handles. Allow that here, mirroring the src-tensor check below.
++                // On integrated GPUs (APUs, e.g. RDNA3.5) or unified mapped-host GPUs (e.g. GB10)
++                // the scheduler may place a node's output or sources on the host-visible buffer,
++                // which the compute path handles. Allow that here, mirroring the src-tensor check below.
+                 assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+-                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
++                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)) ||
++                       (allow_cuda_host && ggml_backend_buft_is_cuda_mapped(node->buffer->buft)));
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     if (node->src[j] != nullptr) {
+                         assert(node->src[j]->buffer);
+                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
++                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
++                               (allow_cuda_host && ggml_backend_buft_is_cuda_mapped(node->src[j]->buffer->buft)));
+                     }
+                 }
+ #else
+                 GGML_UNUSED(integrated);
++                GGML_UNUSED(allow_cuda_host);
+ #endif  // NDEBUG
+ 
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+@@ -4852,7 +4901,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 op->type == GGML_TYPE_F32;
+         case GGML_OP_TS_MOE_3GEAR:
+             return ggml_cuda_info().devices[dev_ctx->device].warp_size == 32 &&
+-                ggml_cuda_supports_ts_moe_3gear(op);
++                ggml_cuda_supports_ts_moe_3gear(dev_ctx->device, op);
+         case GGML_OP_TS_SVD_LMHEAD:
+             return ggml_cuda_info().devices[dev_ctx->device].warp_size == 32 &&
+                 ggml_cuda_supports_ts_svd_lmhead(op);
+@@ -4890,8 +4939,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+ 
+ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+-    const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
+-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
++    const auto & dev_info = ggml_cuda_info().devices[dev_ctx->device];
++    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
++           (dev_info.integrated && ggml_backend_buft_is_cuda_host(buft)) ||
++           (dev_info.unified_mapped_host && ggml_backend_buft_is_cuda_mapped(buft) && buft->device == dev);
+ }
+ 
+ static int64_t get_op_batch_size(const ggml_tensor * op) {
+@@ -5052,6 +5103,40 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+     GGML_UNUSED(reg);
+ }
+ 
++static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_host_buffer_type(ggml_backend_dev_t dev) {
++    if (!dev || !dev->context) {
++        return nullptr;
++    }
++    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
++    const auto & dev_info = ggml_cuda_info().devices[dev_ctx->device];
++    if (!dev_info.unified_mapped_host) {
++        return nullptr;
++    }
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    static struct ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
++    static bool initialized[GGML_CUDA_MAX_DEVICES] = { false };
++    const int d = dev_ctx->device;
++    if (!initialized[d]) {
++        bufts[d] = {
++            /* .iface    = */ {
++                /* .get_name            = */ ggml_backend_cuda_mapped_buffer_type_name,
++                /* .alloc_buffer        = */ ggml_backend_cuda_mapped_buffer_type_alloc_buffer,
++                /* .alloc_buffer_n      = */ NULL,
++                /* .get_alignment       = */ ggml_backend_cuda_mapped_buffer_type_get_alignment,
++                /* .get_max_size        = */ ggml_backend_cuda_host_buffer_type_get_max_size,
++                /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
++                /* .get_alloc_size_n    = */ NULL,
++                /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
++            },
++            /* .device   = */ dev,
++            /* .context  = */ nullptr,
++        };
++        initialized[d] = true;
++    }
++    return &bufts[d];
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+@@ -5077,6 +5162,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_mapped_host_buffer_type") == 0) {
++        return (void *)ggml_backend_cuda_mapped_host_buffer_type;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
+index a400241..9c2211e 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cu
++++ b/ggml/src/ggml-cuda/ts-cuda.cu
+@@ -3614,13 +3614,50 @@ static __device__ __forceinline__ void ts_dot_ptq_nr(
+ }
+ 
+ // Single-launch SMEM-LUT, Zero-sx-SMEM, Zero-Per-Slot-Barrier, Zero-Stack Simultaneous NR=2 Gate+Up Kernel
++static __device__ __forceinline__ void ts_moe_3gear_decode_map(
++        const void * __restrict__ exp_map,
++        const int64_t idx,
++        const int exp_map_i32,
++        int & gid,
++        int & loc,
++        bool & is_missing) {
++    if (exp_map_i32) {
++        const int32_t raw = ((const int32_t *)exp_map)[idx];
++        if (raw < 0) {
++            gid = 0;
++            loc = 0;
++            is_missing = true;
++            return;
++        }
++        const uint32_t code = (uint32_t)raw;
++        gid        = (int)((code >> 24) & 0x7u);
++        loc        = (int)(code & 0x00FFFFFFu);
++        is_missing = (loc == 0x00FFFFFF);
++    } else {
++        const int16_t raw = ((const int16_t *)exp_map)[idx];
++        if (raw < 0) {
++            gid = 0;
++            loc = 0;
++            is_missing = true;
++            return;
++        }
++        const uint16_t code = (uint16_t)raw;
++        gid        = (int)((code >> 12) & 0x7u);
++        loc        = (int)(code & 0xFFFu);
++        is_missing = (loc == 0xFFF);
++    }
++}
++
+ template <int NWARPS = 4, int NR = 2>
+ __launch_bounds__(32 * NWARPS, 6)
+ static __global__ void k_ts_moe_3gear_gate_up(
+         const char * __restrict__ w_tq1,
+         const char * __restrict__ w_lm9,
+         const char * __restrict__ w_lm16,
+-        const int16_t * __restrict__ exp_map,
++        const char * __restrict__ arena_tq1,
++        const char * __restrict__ arena_lm9,
++        const char * __restrict__ arena_lm16,
++        const void * __restrict__ exp_map,
+         const float * __restrict__ x_in,
+         const int32_t * __restrict__ sel_exps,
+         float * __restrict__ dst_base,
+@@ -3633,9 +3670,15 @@ static __global__ void k_ts_moe_3gear_gate_up(
+         const int64_t ne_tq1,
+         const int64_t ne_lm9,
+         const int64_t ne_lm16,
++        const int64_t ne_arena_tq1,
++        const int64_t ne_arena_lm9,
++        const int64_t ne_arena_lm16,
+         const size_t  nb_tq1_1, const size_t nb_tq1_2,
+         const size_t  nb_lm9_1, const size_t nb_lm9_2,
+         const size_t  nb_lm16_1, const size_t nb_lm16_2,
++        const size_t  nb_arena_tq1_1, const size_t nb_arena_tq1_2,
++        const size_t  nb_arena_lm9_1, const size_t nb_arena_lm9_2,
++        const size_t  nb_arena_lm16_1, const size_t nb_arena_lm16_2,
+         const int64_t x_ne1,
+         const int     x_is_3d,
+         const size_t  sx1,
+@@ -3648,7 +3691,12 @@ static __global__ void k_ts_moe_3gear_gate_up(
+         const int32_t gid_lm9,
+         const int32_t gid_lm16,
+         const int32_t present_mask,
+-        const int32_t ptq_flags) {
++        const int32_t n_pinned_tq1,
++        const int32_t n_pinned_lm9,
++        const int32_t n_pinned_lm16,
++        const int32_t arena_mask,
++        const int32_t ptq_flags,
++        const int     exp_map_i32) {
+     static_assert(NR == 2 || NR == 4, "k_ts_moe_3gear_gate_up uses zero-array scalar NR=2 or NR=4");
+     __shared__ ts_moe_3gear_luts_smem luts;
+     const int lane = (int)threadIdx.x;
+@@ -3676,24 +3724,57 @@ static __global__ void k_ts_moe_3gear_gate_up(
+                 const float * x_vec = x_is_3d
+                     ? (x_in + (size_t)(slot % x_ne1) * sx1 + (size_t)tok * sx2)
+                     : (x_in + (size_t)tok * sx1);
+-                const int16_t code = exp_map[slice_id * n_exp + exp_id];
+-                if (code >= 0) {
+-                    const int gid = (code >> 12) & 0x7;
+-                    const int loc = code & 0xFFF;
+-
+-                    if (gid == gid_lm9 && (present_mask & 2) && loc < ne_lm9) {
+-                        if (ptq_flags & 2) {
+-                            ts_dot_ptq_nr<2, NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, loc_row0, slice_rows, x_vec, nb_ptq, lane, luts, acc0, acc1, acc2, acc3);
+-                        } else {
+-                            ts_dot_lm9_nr<NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
++                int  gid = 0;
++                int  loc = 0;
++                bool is_missing = false;
++                ts_moe_3gear_decode_map(exp_map, slice_id * n_exp + exp_id, exp_map_i32, gid, loc, is_missing);
++                if (!is_missing) {
++                    if (gid == gid_lm9) {
++                        const bool    in_arena = ((arena_mask & 2) != 0) && (loc >= n_pinned_lm9);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_lm9) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_lm9)
++                            : (((present_mask & 2) != 0) && slot_idx >= 0 && slot_idx < ne_lm9);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_lm9 + (size_t)slot_idx * nb_arena_lm9_2)
++                                : (w_lm9     + (size_t)slot_idx * nb_lm9_2);
++                            const size_t nb1 = in_arena ? nb_arena_lm9_1 : nb_lm9_1;
++                            if (ptq_flags & 2) {
++                                ts_dot_ptq_nr<2, NR>(base, nb1, loc_row0, slice_rows, x_vec, nb_ptq, lane, luts, acc0, acc1, acc2, acc3);
++                            } else {
++                                ts_dot_lm9_nr<NR>(base, nb1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
++                            }
+                         }
+-                    } else if (gid == gid_lm16 && (present_mask & 4) && loc < ne_lm16) {
+-                        ts_dot_lm16_nr<NR>(w_lm16 + (size_t)loc * nb_lm16_2, nb_lm16_1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
+-                    } else if (gid == gid_tq1 && (present_mask & 1) && loc < ne_tq1) {
+-                        if (ptq_flags & 1) {
+-                            ts_dot_ptq_nr<1, NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, loc_row0, slice_rows, x_vec, nb_ptq, lane, luts, acc0, acc1, acc2, acc3);
+-                        } else {
+-                            ts_dot_tq1_nr<NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
++                    } else if (gid == gid_lm16) {
++                        const bool    in_arena = ((arena_mask & 4) != 0) && (loc >= n_pinned_lm16);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_lm16) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_lm16)
++                            : (((present_mask & 4) != 0) && slot_idx >= 0 && slot_idx < ne_lm16);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_lm16 + (size_t)slot_idx * nb_arena_lm16_2)
++                                : (w_lm16     + (size_t)slot_idx * nb_lm16_2);
++                            const size_t nb1 = in_arena ? nb_arena_lm16_1 : nb_lm16_1;
++                            ts_dot_lm16_nr<NR>(base, nb1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
++                        }
++                    } else if (gid == gid_tq1) {
++                        const bool    in_arena = ((arena_mask & 1) != 0) && (loc >= n_pinned_tq1);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_tq1) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_tq1)
++                            : (((present_mask & 1) != 0) && slot_idx >= 0 && slot_idx < ne_tq1);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_tq1 + (size_t)slot_idx * nb_arena_tq1_2)
++                                : (w_tq1     + (size_t)slot_idx * nb_tq1_2);
++                            const size_t nb1 = in_arena ? nb_arena_tq1_1 : nb_tq1_1;
++                            if (ptq_flags & 1) {
++                                ts_dot_ptq_nr<1, NR>(base, nb1, loc_row0, slice_rows, x_vec, nb_ptq, lane, luts, acc0, acc1, acc2, acc3);
++                            } else {
++                                ts_dot_tq1_nr<NR>(base, nb1, loc_row0, slice_rows, x_vec, nb, lane, luts, acc0, acc1, acc2, acc3);
++                            }
+                         }
+                     }
+                 }
+@@ -3726,7 +3807,10 @@ static __global__ void k_ts_moe_3gear_down_reduce(
+         const char * __restrict__ w_tq1,
+         const char * __restrict__ w_lm9,
+         const char * __restrict__ w_lm16,
+-        const int16_t * __restrict__ exp_map,
++        const char * __restrict__ arena_tq1,
++        const char * __restrict__ arena_lm9,
++        const char * __restrict__ arena_lm16,
++        const void * __restrict__ exp_map,
+         const float * __restrict__ mid_rot,
+         const int32_t * __restrict__ sel_exps,
+         const float * __restrict__ weights,
+@@ -3740,9 +3824,15 @@ static __global__ void k_ts_moe_3gear_down_reduce(
+         const int64_t ne_tq1,
+         const int64_t ne_lm9,
+         const int64_t ne_lm16,
++        const int64_t ne_arena_tq1,
++        const int64_t ne_arena_lm9,
++        const int64_t ne_arena_lm16,
+         const size_t  nb_tq1_1, const size_t nb_tq1_2,
+         const size_t  nb_lm9_1, const size_t nb_lm9_2,
+         const size_t  nb_lm16_1, const size_t nb_lm16_2,
++        const size_t  nb_arena_tq1_1, const size_t nb_arena_tq1_2,
++        const size_t  nb_arena_lm9_1, const size_t nb_arena_lm9_2,
++        const size_t  nb_arena_lm16_1, const size_t nb_arena_lm16_2,
+         const size_t  sx1,
+         const size_t  sx2,
+         const size_t  si0,
+@@ -3754,7 +3844,12 @@ static __global__ void k_ts_moe_3gear_down_reduce(
+         const int32_t gid_lm9,
+         const int32_t gid_lm16,
+         const int32_t present_mask,
+-        const int32_t ptq_flags) {
++        const int32_t n_pinned_tq1,
++        const int32_t n_pinned_lm9,
++        const int32_t n_pinned_lm16,
++        const int32_t arena_mask,
++        const int32_t ptq_flags,
++        const int     exp_map_i32) {
+     static_assert(NR == 2 || NR == 4, "k_ts_moe_3gear_down_reduce uses zero-array scalar NR=2 or NR=4");
+     __shared__ ts_moe_3gear_luts_smem luts;
+     const int lane = (int)threadIdx.x;
+@@ -3784,24 +3879,57 @@ static __global__ void k_ts_moe_3gear_down_reduce(
+ 
+             if (exp_id >= 0 && exp_id < n_exp) {
+                 const float * x_vec = mid_rot + (size_t)slot * sx1 + (size_t)tok * sx2;
+-                const int16_t code  = exp_map[dn_map_off + exp_id];
+-                if (code >= 0) {
+-                    const int gid = (code >> 12) & 0x7;
+-                    const int loc = code & 0xFFF;
+-
+-                    if (gid == gid_lm9 && (present_mask & 2) && loc < ne_lm9) {
+-                        if (ptq_flags & 2) {
+-                            ts_dot_ptq_nr<2, NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, row0, d_out, x_vec, nb_ptq, lane, luts, y0, y1, y2, y3);
+-                        } else {
+-                            ts_dot_lm9_nr<NR>(w_lm9 + (size_t)loc * nb_lm9_2, nb_lm9_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                int  gid = 0;
++                int  loc = 0;
++                bool is_missing = false;
++                ts_moe_3gear_decode_map(exp_map, dn_map_off + exp_id, exp_map_i32, gid, loc, is_missing);
++                if (!is_missing) {
++                    if (gid == gid_lm9) {
++                        const bool    in_arena = ((arena_mask & 2) != 0) && (loc >= n_pinned_lm9);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_lm9) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_lm9)
++                            : (((present_mask & 2) != 0) && slot_idx >= 0 && slot_idx < ne_lm9);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_lm9 + (size_t)slot_idx * nb_arena_lm9_2)
++                                : (w_lm9     + (size_t)slot_idx * nb_lm9_2);
++                            const size_t nb1 = in_arena ? nb_arena_lm9_1 : nb_lm9_1;
++                            if (ptq_flags & 2) {
++                                ts_dot_ptq_nr<2, NR>(base, nb1, row0, d_out, x_vec, nb_ptq, lane, luts, y0, y1, y2, y3);
++                            } else {
++                                ts_dot_lm9_nr<NR>(base, nb1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                            }
+                         }
+-                    } else if (gid == gid_lm16 && (present_mask & 4) && loc < ne_lm16) {
+-                        ts_dot_lm16_nr<NR>(w_lm16 + (size_t)loc * nb_lm16_2, nb_lm16_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
+-                    } else if (gid == gid_tq1 && (present_mask & 1) && loc < ne_tq1) {
+-                        if (ptq_flags & 1) {
+-                            ts_dot_ptq_nr<1, NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, row0, d_out, x_vec, nb_ptq, lane, luts, y0, y1, y2, y3);
+-                        } else {
+-                            ts_dot_tq1_nr<NR>(w_tq1 + (size_t)loc * nb_tq1_2, nb_tq1_1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                    } else if (gid == gid_lm16) {
++                        const bool    in_arena = ((arena_mask & 4) != 0) && (loc >= n_pinned_lm16);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_lm16) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_lm16)
++                            : (((present_mask & 4) != 0) && slot_idx >= 0 && slot_idx < ne_lm16);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_lm16 + (size_t)slot_idx * nb_arena_lm16_2)
++                                : (w_lm16     + (size_t)slot_idx * nb_lm16_2);
++                            const size_t nb1 = in_arena ? nb_arena_lm16_1 : nb_lm16_1;
++                            ts_dot_lm16_nr<NR>(base, nb1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                        }
++                    } else if (gid == gid_tq1) {
++                        const bool    in_arena = ((arena_mask & 1) != 0) && (loc >= n_pinned_tq1);
++                        const int64_t slot_idx = in_arena ? (int64_t)(loc - n_pinned_tq1) : (int64_t)loc;
++                        const bool    ok       = in_arena
++                            ? (slot_idx >= 0 && slot_idx < ne_arena_tq1)
++                            : (((present_mask & 1) != 0) && slot_idx >= 0 && slot_idx < ne_tq1);
++                        if (ok) {
++                            const char * base = in_arena
++                                ? (arena_tq1 + (size_t)slot_idx * nb_arena_tq1_2)
++                                : (w_tq1     + (size_t)slot_idx * nb_tq1_2);
++                            const size_t nb1 = in_arena ? nb_arena_tq1_1 : nb_tq1_1;
++                            if (ptq_flags & 1) {
++                                ts_dot_ptq_nr<1, NR>(base, nb1, row0, d_out, x_vec, nb_ptq, lane, luts, y0, y1, y2, y3);
++                            } else {
++                                ts_dot_tq1_nr<NR>(base, nb1, row0, d_out, x_vec, nb, lane, luts, y0, y1, y2, y3);
++                            }
+                         }
+                     }
+                 }
+@@ -3841,7 +3969,8 @@ static __global__ void k_ts_swiglu_r128_signed_f32(
+         float * __restrict__ dst,
+         const int64_t n_ff_e,
+         const int64_t blocks_per_exp,
+-        const int64_t total_blocks) {
++        const int64_t total_blocks,
++        const float   swiglu_limit) {
+     const int64_t r = (int64_t)blockIdx.x * blockDim.y + (int64_t)threadIdx.y;
+     if (r >= total_blocks) {
+         return;
+@@ -3860,10 +3989,15 @@ static __global__ void k_ts_swiglu_r128_signed_f32(
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+         const int idx = i * 32 + lane;
+-        const float g = grow[idx];
++        float g = grow[idx];
++        float u = urow[idx];
++        if (swiglu_limit > 0.0f) {
++            g = fminf(g, swiglu_limit);
++            u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++        }
+         const float silu_g = g / (1.0f + expf(-g));
+         const float sgn = signs ? signs[idx] : 1.0f;
+-        reg[i] = (silu_g * urow[idx]) * sgn * scale;
++        reg[i] = (silu_g * u) * sgn * scale;
+     }
+ 
+     // 5 in-warp XOR stages (bits 0..4) — 0 SMEM, 0 __syncthreads()!
+@@ -3905,7 +4039,8 @@ static __global__ void k_ts_swiglu_r256_signed_f32(
+         float * __restrict__ dst,
+         const int64_t n_ff_e,
+         const int64_t blocks_per_exp,
+-        const int64_t total_blocks) {
++        const int64_t total_blocks,
++        const float   swiglu_limit) {
+     const int64_t r = (int64_t)blockIdx.x * blockDim.y + (int64_t)threadIdx.y;
+     if (r >= total_blocks) {
+         return;
+@@ -3924,10 +4059,15 @@ static __global__ void k_ts_swiglu_r256_signed_f32(
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) {
+         const int idx = i * 32 + lane;
+-        const float g = grow[idx];
++        float g = grow[idx];
++        float u = urow[idx];
++        if (swiglu_limit > 0.0f) {
++            g = fminf(g, swiglu_limit);
++            u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++        }
+         const float silu_g = g / (1.0f + expf(-g));
+         const float sgn = signs ? signs[idx] : 1.0f;
+-        reg[i] = (silu_g * urow[idx]) * sgn * scale;
++        reg[i] = (silu_g * u) * sgn * scale;
+     }
+ 
+     // 5 in-warp XOR stages (bits 0..4) — 0 SMEM, 0 __syncthreads()!
+@@ -3969,7 +4109,8 @@ static __global__ void k_ts_swiglu_r512_signed_f32(
+         float * __restrict__ dst,
+         const int64_t n_ff_e,
+         const int64_t blocks_per_exp,
+-        const int64_t total_blocks) {
++        const int64_t total_blocks,
++        const float   swiglu_limit) {
+     const int64_t r = (int64_t)blockIdx.x * blockDim.y + (int64_t)threadIdx.y;
+     if (r >= total_blocks) {
+         return;
+@@ -3988,10 +4129,15 @@ static __global__ void k_ts_swiglu_r512_signed_f32(
+ #pragma unroll
+     for (int i = 0; i < 16; ++i) {
+         const int idx = i * 32 + lane;
+-        const float g = grow[idx];
++        float g = grow[idx];
++        float u = urow[idx];
++        if (swiglu_limit > 0.0f) {
++            g = fminf(g, swiglu_limit);
++            u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++        }
+         const float silu_g = g / (1.0f + expf(-g));
+         const float sgn = signs ? signs[idx] : 1.0f;
+-        reg[i] = (silu_g * urow[idx]) * sgn * scale;
++        reg[i] = (silu_g * u) * sgn * scale;
+     }
+ 
+     // 5 in-warp XOR stages (bits 0..4) — 0 SMEM, 0 __syncthreads()!
+@@ -7618,7 +7764,7 @@ static __global__ void k_ts_moe_tq2_down_mma_nb_oz3(
+ #endif
+ }
+ 
+-bool ggml_cuda_supports_ts_moe_3gear(const ggml_tensor * op) {
++bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
+     if (!op || op->op != GGML_OP_TS_MOE_3GEAR || op->type != GGML_TYPE_F32) {
+         return false;
+     }
+@@ -7639,7 +7785,8 @@ bool ggml_cuda_supports_ts_moe_3gear(const ggml_tensor * op) {
+         if (!op->src[0] || !op->src[1] || !op->src[2] || !exp_map || !x_in || !sel_exps) {
+             return false;
+         }
+-        if (exp_map->type != GGML_TYPE_I16 || !ggml_is_contiguous(exp_map) || exp_map->ne[1] < 2) {
++        if ((exp_map->type != GGML_TYPE_I16 && exp_map->type != GGML_TYPE_I32) ||
++            !ggml_is_contiguous(exp_map) || exp_map->ne[1] < 2) {
+             return false;
+         }
+         if (mode == GGML_TS_MOE_3GEAR_GATE_UP) {
+@@ -7669,28 +7816,47 @@ bool ggml_cuda_supports_ts_moe_3gear(const ggml_tensor * op) {
+         if ((check_mask & 2) && op->src[1]->type != GGML_TYPE_TS_LM9 && !s1_tq2 && !s1_ptq) return false;
+         if ((check_mask & 4) && op->src[2]->type != GGML_TYPE_TS_LM16) return false;
+         if (s1_tq2 && s0_ptq) return false; // 2-gear TQ2 specialized path pairs TQ1_0 + TS_TQ2_0
+-        const bool all_ptq = (!(check_mask & 4)) &&
+-                             (!(check_mask & 1) || s0_ptq) &&
+-                             (!(check_mask & 2) || s1_ptq) &&
+-                             (arena_mask == 0);
++        if (s1_tq2 && exp_map->type != GGML_TYPE_I16) return false;
++        const int base = (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) ? 7 : 6;
++        bool a0_ptq = false, a1_ptq = false, a1_tq2 = false;
++        for (int g = 0; g < 3; ++g) {
++            if (present_mask & (1 << g)) {
++                const ggml_tensor * w = op->src[g];
++                ggml_backend_buffer_t w_buf = w->view_src ? w->view_src->buffer : w->buffer;
++                if (w_buf && ggml_backend_buffer_is_host(w_buf) &&
++                    ggml_cuda_ts_resolve_uva_ptr(w, device) == nullptr) {
++                    return false;
++                }
++            }
++            if (arena_mask & (1 << g)) {
++                const ggml_tensor * a = op->src[base + g];
++                if (!a) return false;
++                if (g == 0) {
++                    a0_ptq = (a->type == GGML_TYPE_TS_PTQ1_0);
++                    if (a->type != GGML_TYPE_TQ1_0 && !a0_ptq) return false;
++                }
++                if (g == 1) {
++                    a1_ptq = (a->type == GGML_TYPE_TS_PTQ2_0);
++                    a1_tq2 = (a->type == GGML_TYPE_TS_TQ2_0);
++                    if (a->type != GGML_TYPE_TS_LM9 && !a1_tq2 && !a1_ptq) return false;
++                }
++                if (g == 2 && a->type != GGML_TYPE_TS_LM16) return false;
++                if ((present_mask & (1 << g)) && a->type != op->src[g]->type) return false;
++                ggml_backend_buffer_t a_buf = a->view_src ? a->view_src->buffer : a->buffer;
++                if (a_buf && ggml_backend_buffer_is_host(a_buf) &&
++                    ggml_cuda_ts_resolve_uva_ptr(a, device) == nullptr) {
++                    return false;
++                }
++            }
++        }
++        if (a1_tq2 && (s0_ptq || a0_ptq || exp_map->type != GGML_TYPE_I16)) return false;
++        const bool all_ptq = (!((check_mask | arena_mask) & 4)) &&
++                             (!(check_mask & 1) || s0_ptq) && (!(arena_mask & 1) || a0_ptq) &&
++                             (!(check_mask & 2) || s1_ptq) && (!(arena_mask & 2) || a1_ptq);
+         const int64_t k_align = all_ptq ? QK_TS_PTQ1_0 : 256;
+         if (x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in) || (x_in->ne[0] % k_align != 0)) {
+             return false;
+         }
+-        if (arena_mask != 0) {
+-            if (s0_ptq || s1_ptq) return false;
+-            const int base = (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) ? 7 : 6;
+-            for (int g = 0; g < 3; ++g) {
+-                if (arena_mask & (1 << g)) {
+-                    const ggml_tensor * a = op->src[base + g];
+-                    if (!a) return false;
+-                    if (g == 0 && a->type != GGML_TYPE_TQ1_0) return false;
+-                    if (g == 1 && a->type != GGML_TYPE_TS_LM9 && a->type != GGML_TYPE_TS_TQ2_0) return false;
+-                    if (g == 2 && a->type != GGML_TYPE_TS_LM16) return false;
+-                    if ((present_mask & (1 << g)) && a->type != op->src[g]->type) return false;
+-                }
+-            }
+-        }
+         return true;
+     }
+     return false;
+@@ -7741,11 +7907,15 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         const ggml_tensor * gate_up = dst->src[0];
+         const ggml_tensor * signs   = (ggml_get_op_params_i32(dst, 1) != 0) ? dst->src[1] : nullptr;
++        const float swiglu_limit    = ggml_get_op_params_f32(dst, 2);
+         const int64_t rdim = signs ? signs->ne[0] : 256;
+         const int64_t n_ff_e = dst->ne[0];
+         const int64_t blocks_per_exp = n_ff_e / rdim;
+         const int64_t n_exps = dst->ne[1] * dst->ne[2] * dst->ne[3];
+         const int64_t total_blocks = n_exps * blocks_per_exp;
++        if (total_blocks == 0) {
++            return;
++        }
+ 
+         constexpr int warps_per_cta = 4;
+         const dim3 grid_dims((unsigned int)((total_blocks + warps_per_cta - 1) / warps_per_cta), 1, 1);
+@@ -7755,19 +7925,19 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 (const float *)gate_up->data,
+                 signs ? (const float *)signs->data : nullptr,
+                 (float *)dst->data,
+-                n_ff_e, blocks_per_exp, total_blocks);
++                n_ff_e, blocks_per_exp, total_blocks, swiglu_limit);
+         } else if (rdim == 512) {
+             k_ts_swiglu_r512_signed_f32<<<grid_dims, block_dims, 0, stream>>>(
+                 (const float *)gate_up->data,
+                 signs ? (const float *)signs->data : nullptr,
+                 (float *)dst->data,
+-                n_ff_e, blocks_per_exp, total_blocks);
++                n_ff_e, blocks_per_exp, total_blocks, swiglu_limit);
+         } else {
+             k_ts_swiglu_r256_signed_f32<<<grid_dims, block_dims, 0, stream>>>(
+                 (const float *)gate_up->data,
+                 signs ? (const float *)signs->data : nullptr,
+                 (float *)dst->data,
+-                n_ff_e, blocks_per_exp, total_blocks);
++                n_ff_e, blocks_per_exp, total_blocks, swiglu_limit);
+         }
+         return;
+     }
+@@ -7787,10 +7957,30 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const int32_t arena_mask   = (raw_mask >> 4) & 0x7;
+     const int32_t np_tq1       = ggml_get_op_params_i32(dst, 5);
+     const int32_t np_lm9       = ggml_get_op_params_i32(dst, 6);
++    const int32_t np_lm16      = ggml_get_op_params_i32(dst, 7);
++    const int     exp_map_i32  = (exp_map->type == GGML_TYPE_I32) ? 1 : 0;
+ 
+     const int arena_src_base   = (mode == GGML_TS_MOE_3GEAR_GATE_UP) ? 6 : 7;
+     const ggml_tensor * a_tq1  = (arena_mask & 1) ? dst->src[arena_src_base + 0] : nullptr;
+     const ggml_tensor * a_lm9  = (arena_mask & 2) ? dst->src[arena_src_base + 1] : nullptr;
++    const ggml_tensor * a_lm16 = (arena_mask & 4) ? dst->src[arena_src_base + 2] : nullptr;
++
++    auto resolve_w_dev_ptr = [&](const ggml_tensor * t) -> const char * {
++        if (!t) return nullptr;
++        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
++        if (buf && ggml_backend_buffer_is_host(buf)) {
++            const void * uva = ggml_cuda_ts_resolve_uva_ptr(t, ctx.device);
++            GGML_ASSERT(uva != nullptr);
++            return (const char *)uva;
++        }
++        return (const char *)t->data;
++    };
++    const char * w_tq1_ptr  = (present_mask & 1) ? resolve_w_dev_ptr(w_tq1)  : nullptr;
++    const char * w_lm9_ptr  = (present_mask & 2) ? resolve_w_dev_ptr(w_lm9)  : nullptr;
++    const char * w_lm16_ptr = (present_mask & 4) ? resolve_w_dev_ptr(w_lm16) : nullptr;
++    const char * a_tq1_ptr  = resolve_w_dev_ptr(a_tq1);
++    const char * a_lm9_ptr  = resolve_w_dev_ptr(a_lm9);
++    const char * a_lm16_ptr = resolve_w_dev_ptr(a_lm16);
+ 
+     const bool is_tq2_path =
+         ((present_mask & 2) && w_lm9->type == GGML_TYPE_TS_TQ2_0) ||
+@@ -7837,8 +8027,8 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         const bool use_oz3_mma = ampere_mma_available(cc) && s_cuda_oz3 && !s_exact_fp32;
+         const bool use_oz3_dec = (cc >= GGML_CUDA_CC_PASCAL) && s_cuda_oz3_dec && !s_exact_fp32;
+ 
+-        const char * a1_ptr = a_tq1 ? (const char *)a_tq1->data : nullptr;
+-        const char * a2_ptr = a_lm9 ? (const char *)a_lm9->data : nullptr;
++        const char * a1_ptr = a_tq1_ptr;
++        const char * a2_ptr = a_lm9_ptr;
+         const int64_t na1   = a_tq1 ? a_tq1->ne[2] : 0;
+         const int64_t na2   = a_lm9 ? a_lm9->ne[2] : 0;
+         const size_t nba1_1 = a_tq1 ? a_tq1->nb[1] : 0;
+@@ -7902,7 +8092,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                         (unsigned int)n_gu_slices);
+                     const dim3 block_dims(32, 8, 1);
+                     k_ts_moe_tq2_gate_up_mma_oz3<false><<<grid_dims, block_dims, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+                         buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
+                         k_in, slice_rows, n_exp,
+@@ -7919,7 +8109,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                         (unsigned int)n_gu_slices);
+                     const dim3 block_dims(32, 4, 1);
+                     k_ts_moe_tq2_gate_up_mma<<<grid_dims, block_dims, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, (const float *)x_in->data,
+                         buf_offsets.get(), buf_tok.get(), buf_slot.get(), (float *)dst->data,
+                         k_in, slice_rows, n_exp,
+@@ -7938,7 +8128,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)n_gu_slices);
+                 const dim3 block_dims(32, NWARPS, 1);
+                 k_ts_moe_tq2_gate_up_grouped<NWARPS, MT, 1><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data,
+                     buf_offsets.get(), nullptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
+                     k_in, slice_rows, n_exp,
+@@ -7972,7 +8162,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)n_gu_slices);
+                 const dim3 block_dims(32, NWARPS, 1);
+                 k_ts_moe_tq2_gate_up_grouped<NWARPS, MT, ROW_ITERS><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data,
+                     buf_offsets.get(), buf_active.get(), buf_tok.get(), buf_slot.get(), (float *)dst->data,
+                     k_in, slice_rows, n_exp,
+@@ -8001,7 +8191,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)MIN(n_tok,  (int64_t)UINT16_MAX));
+                 const dim3 block_dims(32, 4, 1);
+                 k_ts_moe_tq2_gate_up_oz3<<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, buf_oz.get(), (const int32_t *)sel_exps->data,
+                     (float *)dst->data,
+                     k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+@@ -8023,7 +8213,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             const dim3 block_dims(32, NWARPS, 1);
+             if (use_nr4) {
+                 k_ts_moe_tq2_gate_up<NWARPS, 4><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+                     (float *)dst->data,
+                     k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+@@ -8034,7 +8224,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     gid_tq1, gid_lm9, present_mask, arena_mask);
+             } else {
+                 k_ts_moe_tq2_gate_up<NWARPS, 2><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+                     (float *)dst->data,
+                     k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+@@ -8100,7 +8290,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     const dim3 grid_dn((unsigned int)((n_out + 63) / 64), (unsigned int)max_active, 1);
+                     const dim3 block_dn(32, 8, 1);
+                     k_ts_moe_tq2_down_mma_nb_oz3<false><<<grid_dn, block_dn, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+                         buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                         k_in, n_out, dn_map_off, n_exp, k_used,
+@@ -8122,7 +8312,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     const dim3 grid_dn((unsigned int)((n_out + 511) / 512), (unsigned int)max_active, 1);
+                     const dim3 block_dn(32, 8, 1);
+                     k_ts_moe_tq2_down_mma_nb1_oz3<<<grid_dn, block_dn, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+                         buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                         n_out, dn_map_off, n_exp, k_used,
+@@ -8134,7 +8324,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     const dim3 grid_dn((unsigned int)((n_out + 31) / 32), (unsigned int)n_exp, 1);
+                     const dim3 block_dn(32, 4, 1);
+                     k_ts_moe_tq2_down_mma_nb1<<<grid_dn, block_dn, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, (const float *)x_in->data,
+                         buf_offsets.get(), buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                         n_out, dn_map_off, n_exp, k_used,
+@@ -8147,7 +8337,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     const dim3 grid_dn((unsigned int)((n_out + NWARPS - 1) / NWARPS), (unsigned int)n_exp, 1);
+                     const dim3 block_dn(32, NWARPS, 1);
+                     k_ts_moe_tq2_down_grouped_nb1<NWARPS, 1><<<grid_dn, block_dn, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, (const float *)x_in->data,
+                         buf_offsets.get(), nullptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                         n_out, dn_map_off, n_exp, k_used,
+@@ -8186,7 +8376,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)max_active, 1);
+                 const dim3 block_dn(32, NWARPS, 1);
+                 k_ts_moe_tq2_down_grouped_nb1<NWARPS, ROW_ITERS><<<grid_dn, block_dn, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data,
+                     buf_offsets.get(), buf_active.get(), buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                     n_out, dn_map_off, n_exp, k_used,
+@@ -8216,7 +8406,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 const dim3 block_dims(32, 4, 1);
+                 ggml_cuda_pool_alloc<float> buf_part(ctx.pool(), (size_t)n_tok * (size_t)split_k * (size_t)n_out);
+                 k_ts_moe_tq2_down_splitk_f32<<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+                     (const float *)weights->data, buf_part.get(),
+                     k_in, n_out, dn_map_off, n_exp, k_used, n_tok, split_k,
+@@ -8248,7 +8438,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 if (split_k > 1) {
+                     ggml_cuda_pool_alloc<float> buf_part(ctx.pool(), (size_t)n_tok * (size_t)split_k * (size_t)n_out);
+                     k_ts_moe_tq2_down_splitk_oz3<<<grid_dims, block_dims, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, buf_oz.get(), (const int32_t *)sel_exps->data,
+                         (const float *)weights->data, buf_part.get(),
+                         k_in, n_out, dn_map_off, n_exp, k_used, n_tok, split_k,
+@@ -8262,7 +8452,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                         buf_part.get(), (float *)dst->data, n_out, n_tok, split_k, sd1);
+                 } else {
+                     k_ts_moe_tq2_down_splitk_oz3<<<grid_dims, block_dims, 0, stream>>>(
+-                        (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                        w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                         (const int16_t *)exp_map->data, buf_oz.get(), (const int32_t *)sel_exps->data,
+                         (const float *)weights->data, (float *)dst->data,
+                         k_in, n_out, dn_map_off, n_exp, k_used, n_tok, 1,
+@@ -8285,7 +8475,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             const dim3 block_dims(32, NWARPS, 1);
+             if (use_nr4) {
+                 k_ts_moe_tq2_down_reduce<NWARPS, 4><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+                     (const float *)weights->data, (float *)dst->data,
+                     k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
+@@ -8296,7 +8486,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     gid_tq1, gid_lm9, present_mask, arena_mask);
+             } else {
+                 k_ts_moe_tq2_down_reduce<NWARPS, 2><<<grid_dims, block_dims, 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, a1_ptr, a2_ptr,
++                    w_tq1_ptr, w_lm9_ptr, a1_ptr, a2_ptr,
+                     (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+                     (const float *)weights->data, (float *)dst->data,
+                     k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
+@@ -8311,14 +8501,17 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     }
+ 
+     const int32_t ptq_flags =
+-        (((present_mask & 1) && w_tq1->type == GGML_TYPE_TS_PTQ1_0) ? 1 : 0) |
+-        (((present_mask & 2) && w_lm9->type == GGML_TYPE_TS_PTQ2_0) ? 2 : 0);
++        ((((present_mask & 1) && w_tq1->type == GGML_TYPE_TS_PTQ1_0) ||
++          ((arena_mask   & 1) && a_tq1 && a_tq1->type == GGML_TYPE_TS_PTQ1_0)) ? 1 : 0) |
++        ((((present_mask & 2) && w_lm9->type == GGML_TYPE_TS_PTQ2_0) ||
++          ((arena_mask   & 2) && a_lm9 && a_lm9->type == GGML_TYPE_TS_PTQ2_0)) ? 2 : 0);
+ 
+     // Pure PTQ1_0 / PTQ2_0 MoE prefill fast path: dispatch directly to Ozaki-3 INT8 Tensor Core MMA!
+     const bool is_pure_ptq_oz3 =
+         (ptq_flags != 0) &&
+         ((present_mask & 4) == 0) &&
+         (arena_mask == 0) &&
++        (exp_map_i32 == 0) &&
+         (!(present_mask & 1) || w_tq1->type == GGML_TYPE_TS_PTQ1_0) &&
+         (!(present_mask & 2) || w_lm9->type == GGML_TYPE_TS_PTQ2_0) &&
+         (k_in >= 256) && (k_in % 256 == 0) && (n_exp <= 4096);
+@@ -8382,7 +8575,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 k_ts_moe_tq2_gate_up_mma_oz3<true><<<
+                     dim3((unsigned int)((slice_rows + 63) / 64), (unsigned int)max_active, (unsigned int)n_gu_slices),
+                     dim3(32, 8, 1), 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, nullptr, nullptr,
++                    w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
+                     (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+                     buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
+                     k_in, slice_rows, n_exp, w_tq1->ne[2], w_lm9->ne[2], 0, 0, np_tq1, np_lm9,
+@@ -8432,7 +8625,7 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                 k_ts_moe_tq2_down_mma_nb_oz3<true><<<
+                     dim3((unsigned int)((n_out + 63) / 64), (unsigned int)max_active, 1),
+                     dim3(32, 8, 1), 0, stream>>>(
+-                    (const char *)w_tq1->data, (const char *)w_lm9->data, nullptr, nullptr,
++                    w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
+                     (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+                     buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+                     k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, np_tq1, np_lm9,
+@@ -8464,16 +8657,26 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             (unsigned int)MIN(n_tok,  (int64_t)UINT16_MAX));
+         const dim3 block_dims(32, NWARPS, 1);
+         k_ts_moe_3gear_gate_up<NWARPS, NR><<<grid_dims, block_dims, 0, stream>>>(
+-            (const char *)w_tq1->data, (const char *)w_lm9->data, (const char *)w_lm16->data,
+-            (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++            w_tq1_ptr, w_lm9_ptr, w_lm16_ptr,
++            a_tq1_ptr, a_lm9_ptr, a_lm16_ptr,
++            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+             (float *)dst->data,
+             k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+-            w_tq1->ne[2], w_lm9->ne[2], w_lm16->ne[2],
++            (present_mask & 1) ? w_tq1->ne[2]  : 0,
++            (present_mask & 2) ? w_lm9->ne[2]  : 0,
++            (present_mask & 4) ? w_lm16->ne[2] : 0,
++            a_tq1  ? a_tq1->ne[2]  : 0,
++            a_lm9  ? a_lm9->ne[2]  : 0,
++            a_lm16 ? a_lm16->ne[2] : 0,
+             w_tq1->nb[1], w_tq1->nb[2],
+             w_lm9->nb[1], w_lm9->nb[2],
+             w_lm16->nb[1], w_lm16->nb[2],
++            a_tq1  ? a_tq1->nb[1]  : 0, a_tq1  ? a_tq1->nb[2]  : 0,
++            a_lm9  ? a_lm9->nb[1]  : 0, a_lm9  ? a_lm9->nb[2]  : 0,
++            a_lm16 ? a_lm16->nb[1] : 0, a_lm16 ? a_lm16->nb[2] : 0,
+             x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
+-            gid_tq1, gid_lm9, gid_lm16, present_mask, ptq_flags);
++            gid_tq1, gid_lm9, gid_lm16, present_mask,
++            np_tq1, np_lm9, np_lm16, arena_mask, ptq_flags, exp_map_i32);
+         return;
+     }
+ 
+@@ -8493,16 +8696,26 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             1);
+         const dim3 block_dims(32, NWARPS, 1);
+         k_ts_moe_3gear_down_reduce<NWARPS, NR><<<grid_dims, block_dims, 0, stream>>>(
+-            (const char *)w_tq1->data, (const char *)w_lm9->data, (const char *)w_lm16->data,
+-            (const int16_t *)exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++            w_tq1_ptr, w_lm9_ptr, w_lm16_ptr,
++            a_tq1_ptr, a_lm9_ptr, a_lm16_ptr,
++            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+             (const float *)weights->data, (float *)dst->data,
+             k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
+-            w_tq1->ne[2], w_lm9->ne[2], w_lm16->ne[2],
++            (present_mask & 1) ? w_tq1->ne[2]  : 0,
++            (present_mask & 2) ? w_lm9->ne[2]  : 0,
++            (present_mask & 4) ? w_lm16->ne[2] : 0,
++            a_tq1  ? a_tq1->ne[2]  : 0,
++            a_lm9  ? a_lm9->ne[2]  : 0,
++            a_lm16 ? a_lm16->ne[2] : 0,
+             w_tq1->nb[1], w_tq1->nb[2],
+             w_lm9->nb[1], w_lm9->nb[2],
+             w_lm16->nb[1], w_lm16->nb[2],
++            a_tq1  ? a_tq1->nb[1]  : 0, a_tq1  ? a_tq1->nb[2]  : 0,
++            a_lm9  ? a_lm9->nb[1]  : 0, a_lm9  ? a_lm9->nb[2]  : 0,
++            a_lm16 ? a_lm16->nb[1] : 0, a_lm16 ? a_lm16->nb[2] : 0,
+             sx1, sx2, si0, si1, sw_slot, sw_tok, sd1,
+-            gid_tq1, gid_lm9, gid_lm16, present_mask, ptq_flags);
++            gid_tq1, gid_lm9, gid_lm16, present_mask,
++            np_tq1, np_lm9, np_lm16, arena_mask, ptq_flags, exp_map_i32);
+         return;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cuh b/ggml/src/ggml-cuda/ts-cuda.cuh
+index 218b6cd..d723c2f 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cuh
++++ b/ggml/src/ggml-cuda/ts-cuda.cuh
+@@ -150,7 +150,7 @@ void ggml_cuda_op_ts_moe_3gear(
+         ggml_backend_cuda_context & ctx,
+         ggml_tensor * dst);
+ 
+-bool ggml_cuda_supports_ts_moe_3gear(const ggml_tensor * op);
++bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op);
+ 
+ // Native GPU provably exact Cauchy-Schwarz SVD lm_head (GGML_OP_TS_SVD_LMHEAD)
+ void ggml_cuda_op_ts_svd_lmhead(
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 853a4d2..88f643c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2074,7 +2074,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     if (!op->src[0] || !op->src[1] || !op->src[2] || !exp_map || !x_in || !sel_exps) {
+                         return false;
+                     }
+-                    if (exp_map->type != GGML_TYPE_I16 || !ggml_is_contiguous(exp_map) || exp_map->ne[1] < 2) {
++                    if ((exp_map->type != GGML_TYPE_I16 && exp_map->type != GGML_TYPE_I32) ||
++                        !ggml_is_contiguous(exp_map) || exp_map->ne[1] < 2) {
+                         return false;
+                     }
+                     if (mode == GGML_TS_MOE_3GEAR_GATE_UP && exp_map->ne[1] > 2 && (op->src[0]->ne[1] % 2 != 0)) {
+@@ -2099,7 +2100,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     if ((check_mask & 1) && op->src[0]->type != GGML_TYPE_TQ1_0 && !s0_ptq) return false;
+                     if ((check_mask & 2) && op->src[1]->type != GGML_TYPE_TS_LM9 && !s1_tq2 && !s1_ptq) return false;
+                     if ((check_mask & 4) && op->src[2]->type != GGML_TYPE_TS_LM16) return false;
+-                    if (s1_tq2 && s0_ptq) return false;
++                    if (s1_tq2 && (s0_ptq || exp_map->type != GGML_TYPE_I16)) return false;
+                     const bool all_ptq = (!(check_mask & 4)) &&
+                                          (!(check_mask & 1) || s0_ptq) &&
+                                          (!(check_mask & 2) || s1_ptq) &&
+@@ -2118,6 +2119,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                                 }
+                                 if (g == 0 && a->type != GGML_TYPE_TQ1_0 && a->type != GGML_TYPE_TS_PTQ1_0) return false;
+                                 if (g == 1 && a->type != GGML_TYPE_TS_LM9 && a->type != GGML_TYPE_TS_TQ2_0 && a->type != GGML_TYPE_TS_PTQ2_0) return false;
++                                if (g == 1 && a->type == GGML_TYPE_TS_TQ2_0 && exp_map->type != GGML_TYPE_I16) return false;
+                                 if (g == 2 && a->type != GGML_TYPE_TS_LM16) return false;
+                                 if ((present_mask & (1 << g)) && a->type != op->src[g]->type) {
+                                     return false;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c54dd74..4b78684 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1480,7 +1480,7 @@ typedef struct {
+     int32_t total_blocks;
+     int32_t has_signs;
+     int32_t rdim;
+-    int32_t pad0;
++    float   swiglu_limit;
+ } ggml_metal_kargs_ts_swiglu_r256;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e5306f0..feef94c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2775,6 +2775,10 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+         const int64_t blocks_per_exp = n_ff_e / rdim;
+         const int64_t n_exps         = op->ne[1] * op->ne[2] * op->ne[3];
+         const int64_t total_blocks   = n_exps * blocks_per_exp;
++        if (total_blocks == 0) {
++            return 1;
++        }
++        const float swiglu_limit     = ggml_get_op_params_f32(op, 2);
+ 
+         ggml_metal_kargs_ts_swiglu_r256 args = {
+             /*.n_ff_e         = */ (int32_t) n_ff_e,
+@@ -2782,7 +2786,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+             /*.total_blocks   = */ (int32_t) total_blocks,
+             /*.has_signs      = */ has_signs ? 1 : 0,
+             /*.rdim           = */ (int32_t) rdim,
+-            /*.pad0           = */ 0,
++            /*.swiglu_limit   = */ swiglu_limit,
+         };
+         auto pipe = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, mode, false, false);
+         ggml_metal_encoder_set_pipeline(enc, pipe);
+@@ -2861,7 +2865,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+     const bool    slot1_is_ptq2 =
+         ((present_mask & 2) && w_lm9->type == GGML_TYPE_TS_PTQ2_0) ||
+         ((arena_mask   & 2) && a_lm9 && a_lm9->type == GGML_TYPE_TS_PTQ2_0);
+-    args.slot1_is_tq2    = (slot1_is_tq2 ? 1 : 0) | (slot0_is_ptq1 ? 2 : 0) | (slot1_is_ptq2 ? 4 : 0);
++    args.slot1_is_tq2    = (slot1_is_tq2 ? 1 : 0) | (slot0_is_ptq1 ? 2 : 0) | (slot1_is_ptq2 ? 4 : 0) | (exp_map->type == GGML_TYPE_I32 ? 8 : 0);
+     args.nb_arena_tq1_1  = a_tq1->nb[1];
+     args.nb_arena_tq1_2  = a_tq1->nb[2];
+     args.nb_arena_lm9_1  = a_lm9->nb[1];
+diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
+index ce0030d..77cb35b 100644
+--- a/ggml/src/ggml-metal/kernels/tritspeed.metal
++++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
+@@ -1814,6 +1814,34 @@ static inline void ts_metal_dot_ptq_nr(
+     }
+ }
+ 
++static inline void ts_metal_moe_decode_map(
++        device const char * exp_map_raw,
++        int64_t idx,
++        bool exp_map_i32,
++        thread int32_t & gid,
++        thread int32_t & loc,
++        thread bool & is_missing) {
++    if (exp_map_i32) {
++        const int32_t raw = ((device const int32_t *)exp_map_raw)[idx];
++        if (raw < 0) {
++            gid = 0; loc = 0; is_missing = true; return;
++        }
++        const uint32_t code = uint32_t(raw);
++        gid        = int32_t((code >> 24) & 0x7u);
++        loc        = int32_t(code & 0x00FFFFFFu);
++        is_missing = (loc == 0x00FFFFFF);
++    } else {
++        const int16_t raw = ((device const int16_t *)exp_map_raw)[idx];
++        if (raw < 0) {
++            gid = 0; loc = 0; is_missing = true; return;
++        }
++        const uint16_t code = uint16_t(raw);
++        gid        = int32_t((code >> 12) & 0x7u);
++        loc        = int32_t(code & 0xFFFu);
++        is_missing = (loc == 0xFFF);
++    }
++}
++
+ // Single-launch AoS TG-LUT, Zero-sx-TG, Zero-Per-Slot-Barrier Simultaneous NR=2 Gate+Up Kernel
+ kernel void kernel_ts_moe_3gear_gate_up_f32(
+         constant ggml_metal_kargs_ts_moe_3gear & args,
+@@ -1853,14 +1881,14 @@ kernel void kernel_ts_moe_3gear_gate_up_f32(
+ 
+     float acc0 = 0.0f, acc1 = 0.0f, unused2 = 0.0f, unused3 = 0.0f;
+     if (exp_id >= 0 && exp_id < args.n_exp) {
+-        device const int16_t * exp_map = (device const int16_t *)exp_map_raw;
+-        const int16_t code = exp_map[slice_id * args.n_exp + exp_id];
+-        if (code >= 0) {
++        const bool exp_map_i32 = (args.slot1_is_tq2 & 8) != 0;
++        int32_t gid = 0, loc = 0;
++        bool is_missing = false;
++        ts_metal_moe_decode_map(exp_map_raw, slice_id * int64_t(args.n_exp) + int64_t(exp_id), exp_map_i32, gid, loc, is_missing);
++        if (!is_missing) {
+             device const float * x_vec = args.x_is_3d
+                 ? (device const float *)(x_in_raw + uint64_t(slot % args.x_ne1) * args.nb_x1 + uint64_t(tok) * args.nb_x2)
+                 : (device const float *)(x_in_raw + uint64_t(tok) * args.nb_x1);
+-            const int32_t gid    = (code >> 12) & 0x7;
+-            const int32_t loc    = code & 0xFFF;
+             const int64_t nb     = args.k_in / 256;
+             const int64_t nb_ptq = args.k_in / 128;
+             const bool s0_ptq1   = (args.slot1_is_tq2 & 2) != 0;
+@@ -1954,11 +1982,11 @@ kernel void kernel_ts_moe_3gear_down_reduce_f32(
+     const bool has_r2 = (row0 + 2 < args.n_out);
+     const bool has_r3 = (row0 + 3 < args.n_out);
+ 
+-    device const int16_t * exp_map = (device const int16_t *)exp_map_raw;
+-    const int64_t nb     = args.k_in / 256;
+-    const int64_t nb_ptq = args.k_in / 128;
+-    const bool s0_ptq1   = (args.slot1_is_tq2 & 2) != 0;
+-    const bool s1_ptq2   = (args.slot1_is_tq2 & 4) != 0;
++    const bool    exp_map_i32 = (args.slot1_is_tq2 & 8) != 0;
++    const int64_t nb          = args.k_in / 256;
++    const int64_t nb_ptq      = args.k_in / 128;
++    const bool s0_ptq1        = (args.slot1_is_tq2 & 2) != 0;
++    const bool s1_ptq2        = (args.slot1_is_tq2 & 4) != 0;
+ 
+     float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
+ 
+@@ -1969,11 +1997,11 @@ kernel void kernel_ts_moe_3gear_down_reduce_f32(
+         float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+ 
+         if (exp_id >= 0 && exp_id < args.n_exp) {
+-            const int16_t code = exp_map[args.dn_map_off + exp_id]; // last map row = down
+-            if (code >= 0) {
++            int32_t gid = 0, loc = 0;
++            bool is_missing = false;
++            ts_metal_moe_decode_map(exp_map_raw, int64_t(args.dn_map_off) + int64_t(exp_id), exp_map_i32, gid, loc, is_missing); // last map row = down
++            if (!is_missing) {
+                 device const float * x_vec = (device const float *)(mid_rot_raw + uint64_t(slot) * args.nb_x1 + uint64_t(tok) * args.nb_x2);
+-                const int32_t gid = (code >> 12) & 0x7;
+-                const int32_t loc = code & 0xFFF;
+ 
+                 if (gid == args.gid_lm9 && ((args.present_mask | args.arena_mask) & 2)) {
+                     if ((args.present_mask & 2) && loc < args.n_pinned_lm9 && loc < args.ne_lm9) {
+@@ -5699,10 +5727,15 @@ kernel void kernel_ts_swiglu_r256_f32(
+         float reg[4];
+         FOR_UNROLL (int i = 0; i < 4; ++i) {
+             const int idx = i * 32 + int(tiisg);
+-            const float g = grow[idx];
++            float g = grow[idx];
++            float u = urow[idx];
++            if (args.swiglu_limit > 0.0f) {
++                g = min(g, args.swiglu_limit);
++                u = clamp(u, -args.swiglu_limit, args.swiglu_limit);
++            }
+             const float silu_g = g / (1.0f + exp(-g));
+             const float sgn = args.has_signs ? signs[idx] : 1.0f;
+-            reg[i] = (silu_g * urow[idx]) * sgn * scale;
++            reg[i] = (silu_g * u) * sgn * scale;
+         }
+ 
+         FOR_UNROLL (ushort h = 1; h < 32; h <<= 1) {
+@@ -5739,10 +5772,15 @@ kernel void kernel_ts_swiglu_r256_f32(
+         float reg[16];
+         FOR_UNROLL (int i = 0; i < 16; ++i) {
+             const int idx = i * 32 + int(tiisg);
+-            const float g = grow[idx];
++            float g = grow[idx];
++            float u = urow[idx];
++            if (args.swiglu_limit > 0.0f) {
++                g = min(g, args.swiglu_limit);
++                u = clamp(u, -args.swiglu_limit, args.swiglu_limit);
++            }
+             const float silu_g = g / (1.0f + exp(-g));
+             const float sgn = args.has_signs ? signs[idx] : 1.0f;
+-            reg[i] = (silu_g * urow[idx]) * sgn * scale;
++            reg[i] = (silu_g * u) * sgn * scale;
+         }
+ 
+         FOR_UNROLL (ushort h = 1; h < 32; h <<= 1) {
+@@ -5778,10 +5816,15 @@ kernel void kernel_ts_swiglu_r256_f32(
+     float reg[8];
+     FOR_UNROLL (int i = 0; i < 8; ++i) {
+         const int idx = i * 32 + int(tiisg);
+-        const float g = grow[idx];
++        float g = grow[idx];
++        float u = urow[idx];
++        if (args.swiglu_limit > 0.0f) {
++            g = min(g, args.swiglu_limit);
++            u = clamp(u, -args.swiglu_limit, args.swiglu_limit);
++        }
+         const float silu_g = g / (1.0f + exp(-g));
+         const float sgn = args.has_signs ? signs[idx] : 1.0f;
+-        reg[i] = (silu_g * urow[idx]) * sgn * scale;
++        reg[i] = (silu_g * u) * sgn * scale;
+     }
+ 
+     FOR_UNROLL (ushort h = 1; h < 32; h <<= 1) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9c3c34d..a330259 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6938,7 +6938,7 @@ struct ggml_tensor * ggml_ts_moe_3gear_gate_up_ex(
+     struct ggml_tensor * w_any = w_tq1 ? w_tq1 : (w_lm9 ? w_lm9 : (w_lm16 ? w_lm16 :
+                                  (arena_tq1 ? arena_tq1 : (arena_lm9 ? arena_lm9 : arena_lm16))));
+     GGML_ASSERT(w_any != NULL);
+-    GGML_ASSERT(exp_map != NULL && exp_map->type == GGML_TYPE_I16 && exp_map->ne[1] >= 2);
++    GGML_ASSERT(exp_map != NULL && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && exp_map->ne[1] >= 2);
+     GGML_ASSERT(x_in != NULL && x_in->type == GGML_TYPE_F32 && x_in->ne[0] == w_any->ne[0]);
+     GGML_ASSERT(sel_exps != NULL && sel_exps->type == GGML_TYPE_I32);
+     GGML_ASSERT(w_any->ne[0] % 256 == 0);
+@@ -7022,7 +7022,7 @@ struct ggml_tensor * ggml_ts_moe_3gear_down_reduce_ex(
+     struct ggml_tensor * w_any = w_tq1 ? w_tq1 : (w_lm9 ? w_lm9 : (w_lm16 ? w_lm16 :
+                                  (arena_tq1 ? arena_tq1 : (arena_lm9 ? arena_lm9 : arena_lm16))));
+     GGML_ASSERT(w_any != NULL);
+-    GGML_ASSERT(exp_map != NULL && exp_map->type == GGML_TYPE_I16 && exp_map->ne[1] >= 2);
++    GGML_ASSERT(exp_map != NULL && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && exp_map->ne[1] >= 2);
+     GGML_ASSERT(mid_rot != NULL && mid_rot->type == GGML_TYPE_F32 && mid_rot->ne[0] == w_any->ne[0]);
+     GGML_ASSERT(sel_exps != NULL && sel_exps->type == GGML_TYPE_I32);
+     GGML_ASSERT(weights != NULL && weights->type == GGML_TYPE_F32);
+@@ -7085,10 +7085,11 @@ struct ggml_tensor * ggml_ts_moe_3gear_down_reduce(
+         NULL, NULL, NULL, 0, 0, 0);
+ }
+ 
+-struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256(
++struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256_clamp(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * gate_up,
+-        struct ggml_tensor  * rot_mid_signs) {
++        struct ggml_tensor  * rot_mid_signs,
++        float                 swiglu_limit) {
+     GGML_ASSERT(gate_up != NULL && gate_up->type == GGML_TYPE_F32);
+     const int64_t rdim = rot_mid_signs != NULL ? rot_mid_signs->ne[0] : 256;
+     GGML_ASSERT(rdim == 128 || rdim == 256 || rdim == 512);
+@@ -7105,10 +7106,18 @@ struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256(
+ 
+     ggml_set_op_params_i32(result, 0, GGML_TS_MOE_3GEAR_SWIGLU_R256);
+     ggml_set_op_params_i32(result, 1, rot_mid_signs != NULL ? 1 : 0);
++    ggml_set_op_params_f32(result, 2, swiglu_limit);
+ 
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * gate_up,
++        struct ggml_tensor  * rot_mid_signs) {
++    return ggml_ts_moe_3gear_swiglu_r256_clamp(ctx, gate_up, rot_mid_signs, 0.0f);
++}
++
+ struct ggml_tensor * ggml_ts_svd_lmhead(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * w_exact,
+diff --git a/tests/test-tritspeed-v2-gpu.cpp b/tests/test-tritspeed-v2-gpu.cpp
+index 75b4610..3c8d965 100644
+--- a/tests/test-tritspeed-v2-gpu.cpp
++++ b/tests/test-tritspeed-v2-gpu.cpp
+@@ -2274,6 +2274,473 @@ static int run_backend_svd_lmhead_test(
+     return 0;
+ }
+ 
++// ============================================================================
++// Test 10 (PR-B): GGML_OP_TS_MOE_3GEAR Dual-Source Arena + I32 Map +
++//                 SwiGLU Clamp + CPU Single-Slice Repack Bit-Exactness
++// ============================================================================
++static ggml_backend_buffer_type_t find_cpu_repack_buft(ggml_backend_t cpu) {
++    ggml_backend_dev_t dev = ggml_backend_get_device(cpu);
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t)
++        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++    if (!get_extra_bufts) return nullptr;
++    for (ggml_backend_buffer_type_t * b = get_extra_bufts(dev); b && *b; ++b) {
++        if (std::strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
++            return *b;
++        }
++    }
++    return nullptr;
++}
++
++static int test_cpu_ts_repack_slice_parity() {
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    CHECK(cpu != nullptr, "CPU backend init failed for repack slice test");
++    ggml_backend_buffer_type_t repack_buft = find_cpu_repack_buft(cpu);
++
++    // Non-repackable type must cleanly return false
++    {
++        std::vector<uint8_t> dummy_in(54 * 16, 0), dummy_out(54 * 16, 0);
++        CHECK(!ggml_cpu_ts_repack_slice(GGML_TYPE_TQ1_0, dummy_in.data(), dummy_out.data(), 256, 16),
++              "ggml_cpu_ts_repack_slice unexpectedly returned true for TQ1_0");
++    }
++
++    if (repack_buft) {
++        std::mt19937 rng(20261212u);
++        std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
++        const int64_t K = 512, N = 256, E = 4;
++        const ggml_type types[2] = { GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 };
++
++        for (int ti = 0; ti < 2; ++ti) {
++            const ggml_type wt = types[ti];
++            std::vector<float> wf((size_t)(E * N * K));
++            for (float & v : wf) v = dist(rng);
++            std::vector<uint8_t> wq = quantize_host(wt, wf, E * N, K);
++            const size_t slice_bytes = wq.size() / (size_t)E;
++
++            ggml_init_params ip { ggml_tensor_overhead() * 8, nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            ggml_tensor * tw = ggml_new_tensor_3d(ctx, wt, K, N, E);
++            ggml_backend_buffer_t bw = ggml_backend_buft_alloc_buffer(repack_buft, ggml_nbytes(tw));
++            CHECK(bw != nullptr, "CPU_REPACK alloc failed for %s", ggml_type_name(wt));
++            ggml_backend_tensor_alloc(bw, tw, ggml_backend_buffer_get_base(bw));
++
++            if (tw->extra != nullptr) {
++                ggml_backend_tensor_set(tw, wq.data(), 0, wq.size());
++                std::vector<uint8_t> single(slice_bytes, 0xCC);
++                for (int64_t e = 0; e < E; ++e) {
++                    const bool ok = ggml_cpu_ts_repack_slice(
++                        wt, wq.data() + (size_t)e * slice_bytes, single.data(), K, N);
++                    CHECK(ok, "ggml_cpu_ts_repack_slice returned false for repackable %s", ggml_type_name(wt));
++                    const uint8_t * ref_ptr = (const uint8_t *)tw->data + (size_t)e * slice_bytes;
++                    CHECK(std::memcmp(single.data(), ref_ptr, slice_bytes) == 0,
++                          "ggml_cpu_ts_repack_slice byte mismatch for %s slice %lld",
++                          ggml_type_name(wt), (long long)e);
++                }
++            }
++
++            ggml_backend_buffer_free(bw);
++            ggml_free(ctx);
++        }
++    }
++
++    ggml_backend_free(cpu);
++    return 0;
++}
++
++static int run_backend_dual_source_exactness_case(
++        ggml_backend_t backend, const char * dev_name,
++        int64_t T, float swiglu_limit, bool use_cpu_repack, uint32_t seed) {
++    const int64_t D          = 512;
++    const int64_t I          = 512;
++    const int64_t e_per_gear = 4;
++    const int64_t n_exp      = 3 * e_per_gear; // 12 experts (4 TQ1_0, 4 TS_LM9, 4 TS_LM16)
++    const int64_t K_used     = 4;
++    const int32_t gid_tq1    = 0;
++    const int32_t gid_lm9    = 1;
++    const int32_t gid_lm16   = 2;
++
++    ggml_backend_buffer_type_t repack_buft = use_cpu_repack ? find_cpu_repack_buft(backend) : nullptr;
++    if (use_cpu_repack && !repack_buft) {
++        return 0; // CPU_REPACK unavailable on this host
++    }
++
++    std::mt19937 rng(seed);
++    std::uniform_real_distribution<float> wdist(-0.6f, 0.6f);
++    std::uniform_real_distribution<float> xdist(-3.5f, 3.5f); // drives gate/up beyond +-10.0 so clamp fires!
++
++    const ggml_type gtypes[3] = { GGML_TYPE_TQ1_0, GGML_TYPE_TS_LM9, GGML_TYPE_TS_LM16 };
++    std::vector<uint8_t> gu_q[3], dn_q[3];
++    std::vector<float>   gu_dq[3], dn_dq[3];
++    size_t gu_slice_b[3] = {}, dn_slice_b[3] = {};
++
++    for (int g = 0; g < 3; ++g) {
++        std::vector<float> gu_f((size_t)(e_per_gear * 2 * I * D));
++        std::vector<float> dn_f((size_t)(e_per_gear * D * I));
++        for (float & v : gu_f) v = wdist(rng);
++        for (float & v : dn_f) v = wdist(rng);
++        gu_q[g]  = quantize_host(gtypes[g], gu_f, e_per_gear * 2 * I, D);
++        gu_dq[g] = dequantize_host(gtypes[g], gu_q[g], e_per_gear * 2 * I, D);
++        dn_q[g]  = quantize_host(gtypes[g], dn_f, e_per_gear * D, I);
++        dn_dq[g] = dequantize_host(gtypes[g], dn_q[g], e_per_gear * D, I);
++        gu_slice_b[g] = gu_q[g].size() / (size_t)e_per_gear;
++        dn_slice_b[g] = dn_q[g].size() / (size_t)e_per_gear;
++    }
++
++    // Resident mapping: row 0 = gate_up, row 1 = down (deliberately asymmetric gears between halves!)
++    // Logical expert e -> (gear_gu[e], orig_loc_gu[e]) and (gear_dn[e], orig_loc_dn[e])
++    int gear_gu[12], loc_gu[12], gear_dn[12], loc_dn[12];
++    for (int e = 0; e < n_exp; ++e) {
++        gear_gu[e] = e % 3;
++        loc_gu[e]  = e / 3;
++        const int e_dn = (e + 5) % (int)n_exp;
++        gear_dn[e] = e_dn % 3;
++        loc_dn[e]  = e_dn / 3;
++    }
++
++    std::vector<float> X((size_t)(D * T));
++    for (float & v : X) v = xdist(rng);
++    std::vector<float> signs(256, 1.0f);
++    for (int i = 0; i < 256; ++i) signs[i] = ((i * 11 + 5) & 1) ? -1.0f : 1.0f;
++
++    std::vector<int32_t> sel((size_t)(K_used * T));
++    std::vector<float>   wgts((size_t)(K_used * T));
++    for (int64_t t = 0; t < T; ++t) {
++        float wsum = 0.0f;
++        for (int64_t k = 0; k < K_used; ++k) {
++            // Mix experts from all 3 gears and both pinned/arena halves, plus one sentinel slot on T>1
++            if (T > 1 && t == T - 1 && k == K_used - 1) {
++                sel[t * K_used + k] = -1;
++            } else {
++                sel[t * K_used + k] = (int32_t)((t * 5 + k * 3 + 1) % n_exp);
++            }
++            wgts[t * K_used + k] = 0.15f + 0.17f * (float)(k + 1);
++            wsum += wgts[t * K_used + k];
++        }
++        for (int64_t k = 0; k < K_used; ++k) wgts[t * K_used + k] /= wsum;
++    }
++
++    enum VariantKind {
++        VAR_RESIDENT_I16 = 0, // 100% pinned, legacy wrapper, I16 map
++        VAR_SPLIT50_I16  = 1, // 50% pinned (reversed local order) / 50% arena (scrambled slots), I16 map
++        VAR_SPLIT50_I32  = 2, // 50% pinned (reversed local order) / 50% arena (scrambled slots), I32 map
++        VAR_ARENA100_I32 = 3, // 0% pinned (NULL w_* tensors) / 100% arena (scrambled slots), I32 map
++    };
++
++    struct RunResult {
++        std::vector<float> gu, mid, out;
++        bool skipped = false;
++    };
++
++    auto run_variant = [&](VariantKind kind, float limit_val, RunResult & res) -> int {
++        const bool is_i32 = (kind == VAR_SPLIT50_I32 || kind == VAR_ARENA100_I32);
++        const int32_t n_pin = (kind == VAR_RESIDENT_I16) ? (int32_t)e_per_gear
++                            : (kind == VAR_ARENA100_I32) ? 0
++                            : (int32_t)(e_per_gear / 2);
++        const int32_t n_arena_slots = (kind == VAR_RESIDENT_I16) ? 0 : 6; // deliberately larger with gaps
++
++        // Build per-gear pinned & arena byte arrays and map logical orig_loc -> runtime loc
++        // Scramble local indices aggressively so loc order differs from resident run!
++        int32_t map_loc[4];
++        if (kind == VAR_RESIDENT_I16) {
++            map_loc[0] = 0; map_loc[1] = 1; map_loc[2] = 2; map_loc[3] = 3;
++        } else if (kind == VAR_SPLIT50_I16 || kind == VAR_SPLIT50_I32) {
++            // orig 0 -> pinned 1, orig 1 -> arena slot 4 (loc = 2+4 = 6),
++            // orig 2 -> pinned 0, orig 3 -> arena slot 2 (loc = 2+2 = 4)
++            map_loc[0] = 1;
++            map_loc[1] = n_pin + 4;
++            map_loc[2] = 0;
++            map_loc[3] = n_pin + 2;
++        } else {
++            // 0% pinned, 100% arena: scrambled across slots {5, 2, 0, 3}
++            map_loc[0] = 5;
++            map_loc[1] = 2;
++            map_loc[2] = 0;
++            map_loc[3] = 3;
++        }
++
++        std::vector<uint8_t> pin_gu_b[3], pin_dn_b[3], ar_gu_b[3], ar_dn_b[3];
++        for (int g = 0; g < 3; ++g) {
++            if (n_pin > 0) {
++                pin_gu_b[g].assign((size_t)n_pin * gu_slice_b[g], 0);
++                pin_dn_b[g].assign((size_t)n_pin * dn_slice_b[g], 0);
++            }
++            if (n_arena_slots > 0) {
++                ar_gu_b[g].assign((size_t)n_arena_slots * gu_slice_b[g], 0);
++                ar_dn_b[g].assign((size_t)n_arena_slots * dn_slice_b[g], 0);
++            }
++            for (int orig = 0; orig < e_per_gear; ++orig) {
++                const int32_t rloc = map_loc[orig];
++                if (rloc < n_pin) {
++                    std::memcpy(pin_gu_b[g].data() + (size_t)rloc * gu_slice_b[g],
++                                gu_q[g].data()     + (size_t)orig * gu_slice_b[g], gu_slice_b[g]);
++                    std::memcpy(pin_dn_b[g].data() + (size_t)rloc * dn_slice_b[g],
++                                dn_q[g].data()     + (size_t)orig * dn_slice_b[g], dn_slice_b[g]);
++                } else {
++                    const int32_t aslot = rloc - n_pin;
++                    std::memcpy(ar_gu_b[g].data() + (size_t)aslot * gu_slice_b[g],
++                                gu_q[g].data()    + (size_t)orig  * gu_slice_b[g], gu_slice_b[g]);
++                    std::memcpy(ar_dn_b[g].data() + (size_t)aslot * dn_slice_b[g],
++                                dn_q[g].data()    + (size_t)orig  * dn_slice_b[g], dn_slice_b[g]);
++                }
++            }
++        }
++
++        // Build exp_map (I16 or I32)
++        const int32_t gids[3] = { gid_tq1, gid_lm9, gid_lm16 };
++        std::vector<int16_t> map_i16((size_t)(2 * n_exp), 0);
++        std::vector<int32_t> map_i32((size_t)(2 * n_exp), 0);
++        for (int e = 0; e < n_exp; ++e) {
++            const int32_t g0 = gids[gear_gu[e]];
++            const int32_t l0 = map_loc[loc_gu[e]];
++            const int32_t g1 = gids[gear_dn[e]];
++            const int32_t l1 = map_loc[loc_dn[e]];
++            map_i16[e]         = (int16_t)((g0 << 12) | l0);
++            map_i16[n_exp + e] = (int16_t)((g1 << 12) | l1);
++            map_i32[e]         = (g0 << 24) | l0;
++            map_i32[n_exp + e] = (g1 << 24) | l1;
++        }
++
++        const size_t ctx_sz = ggml_tensor_overhead() * 48 + ggml_graph_overhead();
++        ggml_init_params ip { ctx_sz, nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++
++        // Separate weight context when testing CPU_REPACK so LM9/LM16 live on CPU_REPACK buft
++        ggml_context * wctx = ggml_init(ip);
++        ggml_tensor * w_gu[3] = {}, * w_dn[3] = {}, * a_gu[3] = {}, * a_dn[3] = {};
++        for (int g = 0; g < 3; ++g) {
++            ggml_context * tc = (use_cpu_repack && g > 0) ? wctx : ctx;
++            if (n_pin > 0) {
++                w_gu[g] = ggml_new_tensor_3d(tc, gtypes[g], D, 2 * I, n_pin);
++                w_dn[g] = ggml_new_tensor_3d(tc, gtypes[g], I, D,     n_pin);
++            }
++            if (n_arena_slots > 0) {
++                a_gu[g] = ggml_new_tensor_3d(tc, gtypes[g], D, 2 * I, n_arena_slots);
++                a_dn[g] = ggml_new_tensor_3d(tc, gtypes[g], I, D,     n_arena_slots);
++            }
++        }
++
++        ggml_tensor * t_map = ggml_new_tensor_2d(ctx, is_i32 ? GGML_TYPE_I32 : GGML_TYPE_I16, n_exp, 2);
++        ggml_tensor * t_x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, T);
++        ggml_tensor * t_sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K_used, T);
++        ggml_tensor * t_wgt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K_used, T);
++        ggml_tensor * t_sgn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
++
++        ggml_tensor * t_gu = (kind == VAR_RESIDENT_I16)
++            ? ggml_ts_moe_3gear_gate_up(ctx, w_gu[0], w_gu[1], w_gu[2], t_map, t_x, t_sel,
++                                        gid_tq1, gid_lm9, gid_lm16)
++            : ggml_ts_moe_3gear_gate_up_ex(ctx, w_gu[0], w_gu[1], w_gu[2], t_map, t_x, t_sel,
++                                           gid_tq1, gid_lm9, gid_lm16,
++                                           a_gu[0], a_gu[1], a_gu[2],
++                                           n_pin, n_pin, n_pin);
++        ggml_tensor * t_mid = (limit_val > 0.0f)
++            ? ggml_ts_moe_3gear_swiglu_r256_clamp(ctx, t_gu, t_sgn, limit_val)
++            : ggml_ts_moe_3gear_swiglu_r256(ctx, t_gu, t_sgn);
++        ggml_tensor * t_out = (kind == VAR_RESIDENT_I16)
++            ? ggml_ts_moe_3gear_down_reduce(ctx, w_dn[0], w_dn[1], w_dn[2], t_map, t_mid, t_sel, t_wgt,
++                                            gid_tq1, gid_lm9, gid_lm16)
++            : ggml_ts_moe_3gear_down_reduce_ex(ctx, w_dn[0], w_dn[1], w_dn[2], t_map, t_mid, t_sel, t_wgt,
++                                               gid_tq1, gid_lm9, gid_lm16,
++                                               a_dn[0], a_dn[1], a_dn[2],
++                                               n_pin, n_pin, n_pin);
++
++        ggml_backend_buffer_t wbuf = nullptr;
++        if (use_cpu_repack) {
++            wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, repack_buft);
++            CHECK(wbuf != nullptr, "[%s] CPU_REPACK alloc failed (kind=%d)", dev_name, (int)kind);
++        }
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        CHECK(buf != nullptr, "[%s] alloc failed (kind=%d)", dev_name, (int)kind);
++
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        if (!ggml_backend_dev_supports_op(dev, t_gu) ||
++            !ggml_backend_dev_supports_op(dev, t_mid) ||
++            !ggml_backend_dev_supports_op(dev, t_out)) {
++            res.skipped = true;
++            ggml_backend_buffer_free(buf);
++            if (wbuf) ggml_backend_buffer_free(wbuf);
++            ggml_free(ctx);
++            ggml_free(wctx);
++            return 0;
++        }
++
++        // Populate pinned weights via normal tensor_set; populate CPU_REPACK arena slots via ggml_cpu_ts_repack_slice!
++        for (int g = 0; g < 3; ++g) {
++            if (w_gu[g]) ggml_backend_tensor_set(w_gu[g], pin_gu_b[g].data(), 0, pin_gu_b[g].size());
++            if (w_dn[g]) ggml_backend_tensor_set(w_dn[g], pin_dn_b[g].data(), 0, pin_dn_b[g].size());
++            if (a_gu[g]) {
++                if (use_cpu_repack && g > 0 && a_gu[g]->extra != nullptr) {
++                    for (int32_t s = 0; s < n_arena_slots; ++s) {
++                        const bool ok = ggml_cpu_ts_repack_slice(
++                            gtypes[g],
++                            ar_gu_b[g].data() + (size_t)s * gu_slice_b[g],
++                            (uint8_t *)a_gu[g]->data + (size_t)s * gu_slice_b[g],
++                            D, 2 * I);
++                        CHECK(ok, "ggml_cpu_ts_repack_slice failed on gate_up arena g=%d", g);
++                    }
++                } else {
++                    ggml_backend_tensor_set(a_gu[g], ar_gu_b[g].data(), 0, ar_gu_b[g].size());
++                }
++            }
++            if (a_dn[g]) {
++                if (use_cpu_repack && g > 0 && a_dn[g]->extra != nullptr) {
++                    for (int32_t s = 0; s < n_arena_slots; ++s) {
++                        const bool ok = ggml_cpu_ts_repack_slice(
++                            gtypes[g],
++                            ar_dn_b[g].data() + (size_t)s * dn_slice_b[g],
++                            (uint8_t *)a_dn[g]->data + (size_t)s * dn_slice_b[g],
++                            I, D);
++                        CHECK(ok, "ggml_cpu_ts_repack_slice failed on down arena g=%d", g);
++                    }
++                } else {
++                    ggml_backend_tensor_set(a_dn[g], ar_dn_b[g].data(), 0, ar_dn_b[g].size());
++                }
++            }
++        }
++
++        if (is_i32) {
++            ggml_backend_tensor_set(t_map, map_i32.data(), 0, map_i32.size() * sizeof(int32_t));
++        } else {
++            ggml_backend_tensor_set(t_map, map_i16.data(), 0, map_i16.size() * sizeof(int16_t));
++        }
++        ggml_backend_tensor_set(t_x,   X.data(),     0, X.size()     * sizeof(float));
++        ggml_backend_tensor_set(t_sel, sel.data(),   0, sel.size()   * sizeof(int32_t));
++        ggml_backend_tensor_set(t_wgt, wgts.data(),  0, wgts.size()  * sizeof(float));
++        ggml_backend_tensor_set(t_sgn, signs.data(), 0, signs.size() * sizeof(float));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, t_out);
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS,
++              "[%s] dual-source graph_compute failed (kind=%d, repack=%d)", dev_name, (int)kind, (int)use_cpu_repack);
++
++        res.gu.resize((size_t)(2 * I * K_used * T));
++        res.mid.resize((size_t)(I * K_used * T));
++        res.out.resize((size_t)(D * T));
++        ggml_backend_tensor_get(t_gu,  res.gu.data(),  0, res.gu.size()  * sizeof(float));
++        ggml_backend_tensor_get(t_mid, res.mid.data(), 0, res.mid.size() * sizeof(float));
++        ggml_backend_tensor_get(t_out, res.out.data(), 0, res.out.size() * sizeof(float));
++
++        ggml_backend_buffer_free(buf);
++        if (wbuf) ggml_backend_buffer_free(wbuf);
++        ggml_free(ctx);
++        ggml_free(wctx);
++        return 0;
++    };
++
++    RunResult r0;
++    if (run_variant(VAR_RESIDENT_I16, swiglu_limit, r0) != 0) return 1;
++    if (r0.skipped) return 0;
++
++    // When swiglu_limit > 0.0f, verify against FP32 clamped reference AND prove clamping changed the output
++    if (swiglu_limit > 0.0f) {
++        RunResult r0_unclamped;
++        if (run_variant(VAR_RESIDENT_I16, 0.0f, r0_unclamped) != 0) return 1;
++        float clamp_delta = 0.0f;
++        for (size_t i = 0; i < r0.mid.size(); ++i) {
++            clamp_delta = std::max(clamp_delta, std::fabs(r0.mid[i] - r0_unclamped.mid[i]));
++        }
++        CHECK(clamp_delta > 1e-2f,
++              "[%s] swiglu_limit=%.1f did not change mid output (delta=%.3e); test input too small",
++              dev_name, swiglu_limit, clamp_delta);
++
++        // Compare r0.mid directly against scalar reference on r0.gu
++        float max_mid_err = 0.0f;
++        for (int64_t idx = 0; idx < T * K_used; ++idx) {
++            const float * gu_p = r0.gu.data() + idx * (2 * I);
++            const float * got_m = r0.mid.data() + idx * I;
++            for (int64_t blk = 0; blk < I / 256; ++blk) {
++                float tmp[256];
++                for (int j = 0; j < 256; ++j) {
++                    const float g = std::min(gu_p[blk * 256 + j], swiglu_limit);
++                    const float u = std::max(std::min(gu_p[I + blk * 256 + j], swiglu_limit), -swiglu_limit);
++                    const float sg = g / (1.0f + std::exp(-g));
++                    tmp[j] = (sg * u) * signs[j];
++                }
++                for (int len = 1; len < 256; len <<= 1) {
++                    for (int i = 0; i < 256; i += 2 * len) {
++                        for (int j = 0; j < len; ++j) {
++                            const float a = tmp[i + j];
++                            const float b = tmp[i + j + len];
++                            tmp[i + j]       = a + b;
++                            tmp[i + j + len] = a - b;
++                        }
++                    }
++                }
++                for (int j = 0; j < 256; ++j) {
++                    max_mid_err = std::max(max_mid_err, std::fabs(got_m[blk * 256 + j] - tmp[j] * (1.0f / 16.0f)));
++                }
++            }
++        }
++        CHECK(max_mid_err < 1e-4f,
++              "[%s] swiglu_r256_clamp(limit=%.1f) ref err=%.3e >= 1e-4", dev_name, swiglu_limit, max_mid_err);
++    }
++
++    // Compare V1 (50/50 I16), V2 (50/50 I32), V3 (0/100 I32) bitwise against R0 (100% resident I16)!
++    const VariantKind variants[3] = { VAR_SPLIT50_I16, VAR_SPLIT50_I32, VAR_ARENA100_I32 };
++    const char * vnames[3]        = { "50/50-I16", "50/50-I32", "0/100-I32" };
++    for (int vi = 0; vi < 3; ++vi) {
++        RunResult rv;
++        if (run_variant(variants[vi], swiglu_limit, rv) != 0) return 1;
++        CHECK(!rv.skipped, "[%s] variant %s was unexpectedly unsupported while resident was supported",
++              dev_name, vnames[vi]);
++
++        auto check_exact = [&](const std::vector<float> & a, const std::vector<float> & b, const char * tag) -> int {
++            float max_d = 0.0f;
++            int bit_diff = 0;
++            for (size_t i = 0; i < a.size(); ++i) {
++                max_d = std::max(max_d, std::fabs(a[i] - b[i]));
++                if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0 && !(a[i] == 0.0f && b[i] == 0.0f)) {
++                    ++bit_diff;
++                }
++            }
++            CHECK(bit_diff == 0 && max_d == 0.0f,
++                  "[%s] dual-source %s (T=%lld, limit=%.1f, repack=%d) %s NOT bit-exact: bit_diff=%d max_d=%.3e",
++                  dev_name, vnames[vi], (long long)T, swiglu_limit, (int)use_cpu_repack, tag, bit_diff, max_d);
++            return 0;
++        };
++        if (check_exact(r0.gu,  rv.gu,  "gate_up") != 0) return 1;
++        if (check_exact(r0.mid, rv.mid, "mid_rot") != 0) return 1;
++        if (check_exact(r0.out, rv.out, "down_reduce") != 0) return 1;
++    }
++
++    return 0;
++}
++
++static int test_ts_moe_3gear_dual_source_exactness() {
++    if (test_cpu_ts_repack_slice_parity() != 0) return 1;
++
++    ggml_backend_load_all();
++    const size_t ndev = ggml_backend_dev_count();
++    for (size_t di = 0; di < ndev; ++di) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
++        const char * name = ggml_backend_dev_name(dev);
++        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++        if (!backend) continue;
++
++        const bool is_cpu = ggml_backend_is_cpu(backend);
++        const int64_t Ts[2]    = { 1, 8 };
++        const float   lims[2]  = { 0.0f, 10.0f };
++        for (int ti = 0; ti < 2; ++ti) {
++            for (int li = 0; li < 2; ++li) {
++                const uint32_t seed = 3100u + (uint32_t)(ti * 10 + li);
++                if (run_backend_dual_source_exactness_case(backend, name, Ts[ti], lims[li], false, seed) != 0) {
++                    ggml_backend_free(backend);
++                    return 1;
++                }
++                if (is_cpu) {
++                    if (run_backend_dual_source_exactness_case(backend, name, Ts[ti], lims[li], true, seed + 100u) != 0) {
++                        ggml_backend_free(backend);
++                        return 1;
++                    }
++                }
++            }
++        }
++        ggml_backend_free(backend);
++    }
++
++    printf("[PASS] Test 10: GGML_OP_TS_MOE_3GEAR dual-source arena + I32 map + SwiGLU clamp + CPU repack slice (max |delta| == 0.0f)\n");
++    return 0;
++}
++
+ int main() {
+     printf("=== TritSpeed v2 PR 4 GPU Kernel & Cross-Backend Parity Suite ===\n");
+     if (test_tq1_0_lut27_exhaustive() != 0)           return 1;
+@@ -2283,6 +2750,7 @@ int main() {
+     if (test_runtime_gpu_toggles() != 0)              return 1;
+     if (test_v2_14_lut_tables_exhaustive() != 0)      return 1;
+     if (test_live_multibackend_parity() != 0)         return 1;
++    if (test_ts_moe_3gear_dual_source_exactness() != 0) return 1;
+     printf("=== ALL PR 4 GPU PARITY & SHADER MATH TESTS PASSED ===\n");
+     return 0;
+ }
+-- 
+2.56.0
+

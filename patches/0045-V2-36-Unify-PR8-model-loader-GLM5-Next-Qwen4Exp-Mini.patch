@@ -1,0 +1,3151 @@
+From a91cac892da34ce8b1b5907ae997f99d524c8f5d Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:56:53 -0500
+Subject: [PATCH 45/45] V2-36: Unify PR8 model loader,
+ GLM5-Next/Qwen4Exp/MiniCPM5 build_ts_moe, and runtime tests onto PR15 ABI
+
+---
+ src/llama-context.cpp               |   24 +
+ src/llama-graph.cpp                 |  369 +++++--
+ src/llama-graph.h                   |   25 +-
+ src/llama-model.cpp                 | 1389 ++++++++++++++++++++++++++-
+ src/llama-model.h                   |   50 +-
+ src/models/glm5-next.cpp            |  162 +++-
+ src/models/qwen4exp.cpp             |  469 +--------
+ tests/test-tritspeed-v2-runtime.cpp |  102 +-
+ 8 files changed, 1995 insertions(+), 595 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3a2bc88..805ea3b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1009,6 +1009,14 @@ void llama_context::synchronize() {
+ 
+     ggml_backend_sched_synchronize(sched.get());
+ 
++    if (model.ts_residency) {
++        for (auto & res : gf_res_prev) {
++            if (res) {
++                model.ts_residency->unlock_context(reinterpret_cast<uint64_t>(res.get()));
++            }
++        }
++    }
++
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+     // this should only happen when using batch size 1 to evaluate a batch
+@@ -1107,6 +1115,9 @@ bool llama_context::memory_update(bool optimize) {
+ 
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
++        if (model.ts_residency && sched && gf_res_prev_active != nullptr) {
++            ggml_backend_sched_synchronize(sched.get());
++        }
+         for (auto & res : gf_res_prev) {
+             res->reset();
+         }
+@@ -1898,6 +1909,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
++    // When TritSpeed SSD residency is active and we switch graph buffers (e.g. multi-ubatch prompt -> output ubatch),
++    // synchronize the previous graph on the scheduler before unlocking its arena/window slots.
++    bool ts_sched_synced = false;
++    if (model.ts_residency && gf_res_prev_active != nullptr && gf_res_prev_active != res) {
++        ggml_backend_sched_synchronize(sched.get());
++        model.ts_residency->unlock_context(reinterpret_cast<uint64_t>(gf_res_prev_active));
++        ts_sched_synced = true;
++    }
++
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+@@ -1907,6 +1927,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         n_reused++;
+     } else {
++        if (model.ts_residency && gf_res_prev_active != nullptr && !ts_sched_synced) {
++            ggml_backend_sched_synchronize(sched.get());
++            model.ts_residency->unlock_context(reinterpret_cast<uint64_t>(gf_res_prev_active));
++        }
+         gf_res_prev_active = nullptr;
+         res->reset();
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a74f33b..9053cbb 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
++#include "llama-ts-residency.h"
+ #include "llama-moe-cache.h"
+ #include "llama-batch.h"
+ #include "llama-cparams.h"
+@@ -1610,6 +1611,12 @@ llm_graph_result::llm_graph_result(int64_t max_nodes) : max_nodes(max_nodes) {
+     debug = LLAMA_GRAPH_RESULT_DEBUG ? atoi(LLAMA_GRAPH_RESULT_DEBUG) : 0;
+ }
+ 
++llm_graph_result::~llm_graph_result() {
++    if (auto owner = ts_residency_owner.lock()) {
++        owner->release_context(reinterpret_cast<uint64_t>(this));
++    }
++}
++
+ int64_t llm_graph_result::get_max_nodes() const {
+     return max_nodes;
+ }
+@@ -1619,6 +1626,12 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
+ }
+ 
+ void llm_graph_result::reset() {
++    // Unlock any residency slots held by this graph result, but preserve `ts_residency_owner`
++    // so ~llm_graph_result() can still release_context() even after reset() clears `params`.
++    if (auto owner = ts_residency_owner.lock()) {
++        owner->unlock_context(reinterpret_cast<uint64_t>(this));
++    }
++
+     t_inp_tokens  = nullptr;
+     t_inp_embd    = nullptr;
+     t_logits      = nullptr;
+@@ -1645,6 +1658,7 @@ void llm_graph_result::reset() {
+     ts_svd_op_ctxs.clear();
+     ts_ple_op_ctxs.clear();
+     ts_moe_op_ctxs.clear();
++    ts_unfused_id_ctxs.clear();
+ 
+     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+     if (meta_size != buf_compute_meta_size) {
+@@ -2841,6 +2855,51 @@ static ggml_backend_buffer_type_t llama_ts_norm_buft(ggml_backend_buffer_type_t
+     return buft;
+ }
+ 
++// Host custom op for unfused dual-source (pinned + arena) fallback:
++//   src[0] = exp_map_dyn I32 [n_expert, 2]
++//   src[1] = sel_exps    I32 [K, T]
++//   dst    = local_ids   I32 [K, T] (-1 sentinel for non-matching slots)
++static void ts_unfused_split_ids_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) {
++        return;
++    }
++    const auto * p = static_cast<const llm_graph_result::ts_unfused_split_op_ctx *>(userdata);
++    const ggml_tensor * exp_map = dst->src[0];
++    const ggml_tensor * sel     = dst->src[1];
++    GGML_ASSERT(exp_map != nullptr && exp_map->type == GGML_TYPE_I32 && exp_map->ne[1] == 2);
++    GGML_ASSERT(sel != nullptr && sel->type == GGML_TYPE_I32);
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++
++    const int64_t n_exp = exp_map->ne[0];
++    const int64_t n_el  = ggml_nelements(sel);
++    const int32_t * map_row = static_cast<const int32_t *>(exp_map->data) + (size_t) p->half * (size_t) n_exp;
++    const int32_t * sel_ptr = static_cast<const int32_t *>(sel->data);
++    int32_t *       out_ptr = static_cast<int32_t *>(dst->data);
++
++    for (int64_t i = 0; i < n_el; ++i) {
++        const int32_t eid = sel_ptr[i];
++        int32_t res_id = -1;
++        if (eid >= 0 && eid < n_exp) {
++            const int32_t  code = map_row[eid];
++            const int32_t  gid  = llama_ts_exp_map_i32_gid(code);
++            const uint32_t loc  = llama_ts_exp_map_i32_loc(code);
++            if (gid == p->target_gid && loc != LLAMA_TS_EXP_MAP_I32_MISSING) {
++                if (p->is_arena == 0) {
++                    if ((int32_t) loc < p->n_pinned) {
++                        res_id = (int32_t) loc;
++                    }
++                } else {
++                    if ((int32_t) loc >= p->n_pinned) {
++                        res_id = (int32_t) loc - p->n_pinned;
++                    }
++                }
++            }
++        }
++        out_ptr[i] = res_id;
++    }
++}
++
+ ggml_tensor * llm_graph_context::build_ts_moe(
+         ggml_tensor * cur,
+         ggml_tensor * selected_experts,
+@@ -2851,12 +2910,102 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     const int64_t n_embd_cur   = cur->ne[0];
+     const int64_t n_tokens_cur = cur->ne[1];
+     const int64_t n_exp_used   = selected_experts->ne[0];
++    const float   swiglu_limit = opts.swiglu_limit;
+ 
+-    ggml_backend_buffer_type_t layer_buft = ggml_backend_cpu_buffer_type();
+-    for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++    // Legacy single-threaded CPU custom op: ONLY when explicitly opted in via TRITSPEED_LEGACY_CPU_COLD_OP=1
++    const bool use_legacy_cold_op =
++            model.ts.legacy_cpu_cold_op &&
++            model.ts_residency == nullptr &&
++            model.ts.cold_moe_enabled &&
++            (size_t) il < model.ts.cold_moe_layer_flags.size() &&
++            model.ts.cold_moe_layer_flags[il] != 0;
++
++    if (use_legacy_cold_op) {
++        if (!res->ts_rt_ws) {
++            res->ts_rt_ws = llama_ts_cold_moe_engine::create_workspace();
++        }
++        auto op_ctx = std::make_unique<llama_ts_s3fifo_moe_op_ctx>();
++        op_ctx->engine   = model.ts.cold_moe.get();
++        op_ctx->ws       = res->ts_rt_ws.get();
++        op_ctx->layer_id = (uint32_t) il;
++        llama_ts_s3fifo_moe_op_ctx * op_ctx_raw = op_ctx.get();
++        res->ts_moe_op_ctxs.push_back(std::move(op_ctx));
++
++        ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
++        ggml_tensor * sel_c = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
++        ggml_tensor * wgt_c = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
++        ggml_tensor * moe_args[3] = { cur_c, sel_c, wgt_c };
++        ggml_tensor * moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_cur, n_tokens_cur, 1, 1,
++                moe_args, 3, llama_ts_s3fifo_moe_custom_op, 1, op_ctx_raw);
++        cb(moe_out, "ffn_moe_out", il);
++        return moe_out;
++    }
++
++    const bool use_residency =
++            opts.exp_map_override == nullptr &&
++            model.ts_residency != nullptr &&
++            model.ts_residency->is_layer_active((uint32_t) il);
++
++    ggml_tensor * arena_gu[LLAMA_TS_GEAR_COUNT] = { opts.arena_gu[0], opts.arena_gu[1], opts.arena_gu[2] };
++    ggml_tensor * arena_dn[LLAMA_TS_GEAR_COUNT] = { opts.arena_dn[0], opts.arena_dn[1], opts.arena_dn[2] };
++    int32_t       n_pinned_gu[LLAMA_TS_GEAR_COUNT] = { opts.n_pinned_gu[0], opts.n_pinned_gu[1], opts.n_pinned_gu[2] };
++    int32_t       n_pinned_dn[LLAMA_TS_GEAR_COUNT] = { opts.n_pinned_dn[0], opts.n_pinned_dn[1], opts.n_pinned_dn[2] };
++
++    if (use_residency) {
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            arena_gu[g]    = model.ts_residency->arena_gu(g);
++            arena_dn[g]    = model.ts_residency->arena_dn(g);
++            n_pinned_gu[g] = model.ts_residency->n_pinned_gu((uint32_t) il, g);
++            n_pinned_dn[g] = model.ts_residency->n_pinned_dn((uint32_t) il, g);
++        }
++    } else if (opts.exp_map_override == nullptr) {
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (!arena_gu[g]) {
++                n_pinned_gu[g] = layer.ffn_gate_up_exps_ts[g] ? (int32_t) layer.ffn_gate_up_exps_ts[g]->ne[2] : 0;
++            }
++            if (!arena_dn[g]) {
++                n_pinned_dn[g] = layer.ffn_down_exps_ts[g] ? (int32_t) layer.ffn_down_exps_ts[g]->ne[2] : 0;
++            }
++        }
++    }
++
++    int32_t gid_for_slot[LLAMA_TS_GEAR_COUNT] = { -1, -1, -1 };
++    for (int gid = 0; gid < 8; ++gid) {
++        const int slot = model.ts.gear_id_to_slot[gid];
++        if (slot >= 0 && slot < LLAMA_TS_GEAR_COUNT && gid_for_slot[slot] < 0) {
++            gid_for_slot[slot] = gid;
++        }
++    }
++    const int32_t gid_tq1  = gid_for_slot[0];
++    const int32_t gid_g1   = gid_for_slot[1];
++    const int32_t gid_lm16 = gid_for_slot[2];
++
++    ggml_backend_buffer_type_t layer_buft = nullptr;
++    for (int g = 0; g < LLAMA_TS_GEAR_COUNT && !layer_buft; ++g) {
+         if (layer.ffn_gate_up_exps_ts[g] && layer.ffn_gate_up_exps_ts[g]->buffer) {
+             layer_buft = llama_ts_norm_buft(ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer));
+-            break;
++        } else if (layer.ffn_down_exps_ts[g] && layer.ffn_down_exps_ts[g]->buffer) {
++            layer_buft = llama_ts_norm_buft(ggml_backend_buffer_get_type(layer.ffn_down_exps_ts[g]->buffer));
++        }
++    }
++    if (!layer_buft) {
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT && !layer_buft; ++g) {
++            ggml_tensor * a = arena_gu[g] ? arena_gu[g] : arena_dn[g];
++            if (a && a->buffer) {
++                auto bt = ggml_backend_buffer_get_type(a->buffer);
++                if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(bt)) {
++                    layer_buft = llama_ts_norm_buft(ggml_backend_dev_buffer_type(dev));
++                } else {
++                    layer_buft = llama_ts_norm_buft(bt);
++                }
++            }
++        }
++    }
++    if (!layer_buft) {
++        if (ggml_backend_dev_t ldev = model.dev_layer(il)) {
++            layer_buft = llama_ts_norm_buft(ggml_backend_dev_buffer_type(ldev));
++        } else {
++            layer_buft = ggml_backend_cpu_buffer_type();
+         }
+     }
+ 
+@@ -2882,18 +3031,40 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     cur_rot = ggml_reshape_3d(ctx0, cur_rot, n_embd_cur, 1, n_tokens_cur);
+ 
+     ggml_tensor * sel_cont = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+-    ggml_tensor * exp_map_dev = opts.exp_map_override ? opts.exp_map_override : layer.ffn_exp_map_dev;
+ 
+-    // 2. Check if fused GGML_OP_TS_MOE_3GEAR is supported on this layer's device
++    // 2. Insert host-side SSD fetch step right after router when residency offload is active
++    ggml_tensor * exp_map_dyn = nullptr;
++    if (use_residency) {
++        res->ts_residency_owner = model.ts_residency;
++        const uint64_t ctx_id = reinterpret_cast<uint64_t>(res);
++        exp_map_dyn = llama_ts_build_expert_fetch_op(
++            ctx0, model.ts_residency.get(), ctx_id, il, sel_cont, (int) hparams.n_expert);
++        cb(exp_map_dyn, "ffn_moe_exp_map_dyn", il);
++    }
++    ggml_tensor * exp_map_dev = use_residency
++        ? exp_map_dyn
++        : (opts.exp_map_override ? opts.exp_map_override : layer.ffn_exp_map_dev);
++
++    // Handle no_alloc dry-run simulation (llama_params_fit): residency engine & split maps are not created in no_alloc pass
++    if (model.no_alloc() && model.ts.offload_residency_enabled && !use_residency) {
++        ggml_tensor * dummy = ggml_scale(ctx0, cur, 1.0f);
++        cb(dummy, "ffn_moe_out", il);
++        return dummy;
++    }
++
++    // 3. Check if fused GGML_OP_TS_MOE_3GEAR is supported on this layer's device
+     bool use_moe_3gear = false;
+     ggml_tensor * w_gu_any = nullptr;
+     ggml_tensor * w_dn_any = nullptr;
+     for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+         if (!w_gu_any && layer.ffn_gate_up_exps_ts[g]) w_gu_any = layer.ffn_gate_up_exps_ts[g];
+-        if (!w_gu_any && opts.arena_gu[g])             w_gu_any = opts.arena_gu[g];
++        if (!w_gu_any && arena_gu[g])                  w_gu_any = arena_gu[g];
+         if (!w_dn_any && layer.ffn_down_exps_ts[g])    w_dn_any = layer.ffn_down_exps_ts[g];
+-        if (!w_dn_any && opts.arena_dn[g])             w_dn_any = opts.arena_dn[g];
++        if (!w_dn_any && arena_dn[g])                  w_dn_any = arena_dn[g];
+     }
++    const bool exp_map_ready = use_residency || opts.exp_map_override != nullptr ||
++                               (exp_map_dev != nullptr && exp_map_dev->buffer != nullptr);
++
+     if (ggml_ts_moe_3gear_enabled() &&
+         exp_map_dev != nullptr &&
+         w_gu_any != nullptr && w_dn_any != nullptr &&
+@@ -2901,21 +3072,28 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         if (w_gu_any->buffer == nullptr) {
+             // Dry-run / no_alloc graph build (e.g. common_fit_params): select fused 3-gear op directly
+             use_moe_3gear = true;
+-        } else if (opts.exp_map_override != nullptr || exp_map_dev->buffer != nullptr) {
++        } else if (exp_map_ready) {
+             ggml_backend_dev_t layer_dev = ggml_backend_buft_get_device(layer_buft);
+             if (layer_dev == nullptr && ggml_backend_buft_is_host(layer_buft)) {
+                 layer_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+             }
+             if (layer_dev != nullptr) {
+                 const bool is_cpu_dev = (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+-                auto same_dev_buft = [&](ggml_backend_buffer_t buf) -> bool {
++                auto same_dev_buft = [&](ggml_backend_buffer_t buf, bool allow_mapped_host) -> bool {
+                     if (!buf) return false;
+                     ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(buf);
+                     if (is_cpu_dev) {
+                         ggml_backend_dev_t d = ggml_backend_buft_get_device(bt);
+                         return (d == layer_dev) || ggml_backend_buft_is_host(bt);
+                     }
+-                    return llama_ts_norm_buft(bt) == layer_buft;
++                    if (llama_ts_norm_buft(bt) == layer_buft) {
++                        return true;
++                    }
++                    if (allow_mapped_host && ggml_backend_buft_is_host(bt)) {
++                        ggml_backend_dev_t d = ggml_backend_buft_get_device(bt);
++                        return (d == nullptr || d == layer_dev);
++                    }
++                    return false;
+                 };
+                 auto valid_gear_type = [](int g, ggml_type t) -> bool {
+                     if (g == 0) return t == GGML_TYPE_TQ1_0 || t == GGML_TYPE_TS_PTQ1_0;
+@@ -2923,19 +3101,38 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                     if (g == 2) return t == GGML_TYPE_TS_LM16;
+                     return false;
+                 };
+-                bool all_same_buft = (opts.exp_map_override != nullptr) || same_dev_buft(exp_map_dev->buffer);
++                bool all_same_buft = (use_residency || opts.exp_map_override != nullptr) ||
++                                     same_dev_buft(exp_map_dev->buffer, false);
++                int32_t p_mask = 0;
++                int32_t a_mask = 0;
+                 for (int g = 0; g < LLAMA_TS_GEAR_COUNT && all_same_buft; ++g) {
+                     if (layer.ffn_gate_up_exps_ts[g]) {
++                        p_mask |= (1 << g);
+                         if (!layer.ffn_gate_up_exps_ts[g]->buffer ||
+                             !valid_gear_type(g, layer.ffn_gate_up_exps_ts[g]->type) ||
+-                            !same_dev_buft(layer.ffn_gate_up_exps_ts[g]->buffer)) {
++                            !same_dev_buft(layer.ffn_gate_up_exps_ts[g]->buffer, false)) {
+                             all_same_buft = false;
+                         }
+                     }
+                     if (layer.ffn_down_exps_ts[g]) {
+                         if (!layer.ffn_down_exps_ts[g]->buffer ||
+                             !valid_gear_type(g, layer.ffn_down_exps_ts[g]->type) ||
+-                            !same_dev_buft(layer.ffn_down_exps_ts[g]->buffer)) {
++                            !same_dev_buft(layer.ffn_down_exps_ts[g]->buffer, false)) {
++                            all_same_buft = false;
++                        }
++                    }
++                    if (arena_gu[g]) {
++                        a_mask |= (1 << g);
++                        if (!arena_gu[g]->buffer ||
++                            !valid_gear_type(g, arena_gu[g]->type) ||
++                            !same_dev_buft(arena_gu[g]->buffer, true)) {
++                            all_same_buft = false;
++                        }
++                    }
++                    if (arena_dn[g]) {
++                        if (!arena_dn[g]->buffer ||
++                            !valid_gear_type(g, arena_dn[g]->type) ||
++                            !same_dev_buft(arena_dn[g]->buffer, true)) {
+                             all_same_buft = false;
+                         }
+                     }
+@@ -2948,37 +3145,44 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                     probe.ne[1] = n_exp_used;
+                     probe.ne[2] = n_tokens_cur;
+                     probe.ne[3] = 1;
+-                    int32_t p_mask = 0;
+-                    int32_t a_mask = 0;
+-                    for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                        if (layer.ffn_gate_up_exps_ts[g]) p_mask |= (1 << g);
+-                        if (opts.arena_gu[g])             a_mask |= (1 << g);
+-                    }
+                     probe.src[0] = layer.ffn_gate_up_exps_ts[0] ? layer.ffn_gate_up_exps_ts[0] : w_gu_any;
+                     probe.src[1] = layer.ffn_gate_up_exps_ts[1] ? layer.ffn_gate_up_exps_ts[1] : w_gu_any;
+                     probe.src[2] = layer.ffn_gate_up_exps_ts[2] ? layer.ffn_gate_up_exps_ts[2] : w_gu_any;
+                     probe.src[3] = exp_map_dev;
+                     probe.src[4] = cur_rot;
+                     probe.src[5] = sel_cont;
+-                    probe.src[6] = opts.arena_gu[0];
+-                    probe.src[7] = opts.arena_gu[1];
+-                    probe.src[8] = opts.arena_gu[2];
++                    probe.src[6] = arena_gu[0];
++                    probe.src[7] = arena_gu[1];
++                    probe.src[8] = arena_gu[2];
+                     probe.op_params[0] = GGML_TS_MOE_3GEAR_GATE_UP;
++                    probe.op_params[1] = gid_tq1;
++                    probe.op_params[2] = gid_g1;
++                    probe.op_params[3] = gid_lm16;
+                     probe.op_params[4] = p_mask | (a_mask << 4);
++                    probe.op_params[5] = n_pinned_gu[0];
++                    probe.op_params[6] = n_pinned_gu[1];
++                    probe.op_params[7] = n_pinned_gu[2];
+                     use_moe_3gear = ggml_backend_dev_supports_op(layer_dev, &probe);
+                 }
+             }
+         }
+     }
+ 
+-    if (use_moe_3gear) {
+-        int32_t gid_tq1 = -1, gid_g1 = -1, gid_lm16 = -1;
+-        for (int gid = 0; gid < 8; ++gid) {
+-            if (model.ts.gear_id_to_slot[gid] == 0 && gid_tq1  < 0) gid_tq1  = gid;
+-            if (model.ts.gear_id_to_slot[gid] == 1 && gid_g1   < 0) gid_g1   = gid;
+-            if (model.ts.gear_id_to_slot[gid] == 2 && gid_lm16 < 0) gid_lm16 = gid;
++    auto apply_swiglu_unfused = [&](ggml_tensor * gate_up) -> ggml_tensor * {
++        const int64_t n_ff_e = gate_up->ne[0] / 2;
++        ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
++        ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
++        if (swiglu_limit > 1e-6f) {
++            ggml_tensor * mid = ggml_swiglu_clamp(ctx0, gate, up, swiglu_limit);
++            cb(mid, "ffn_moe_swiglu_limited", il);
++            return mid;
+         }
++        ggml_tensor * mid = ggml_swiglu_split(ctx0, gate, up);
++        cb(mid, "ffn_moe_swiglu", il);
++        return mid;
++    };
+ 
++    if (use_moe_3gear) {
+         ggml_tensor * cur_rot_c = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
+         ggml_tensor * gate_up = ggml_ts_moe_3gear_gate_up_ex(
+             ctx0,
+@@ -2989,8 +3193,8 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             cur_rot_c,
+             sel_cont,
+             gid_tq1, gid_g1, gid_lm16,
+-            opts.arena_gu[0], opts.arena_gu[1], opts.arena_gu[2],
+-            opts.n_pinned_gu[0], opts.n_pinned_gu[1], opts.n_pinned_gu[2]);
++            arena_gu[0], arena_gu[1], arena_gu[2],
++            n_pinned_gu[0], n_pinned_gu[1], n_pinned_gu[2]);
+         cb(gate_up, "ffn_moe_gate_up", il);
+ 
+         const int64_t n_ff_e = gate_up->ne[0] / 2;
+@@ -3023,17 +3227,14 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 }
+             }
+             if (use_swiglu_r256) {
+-                mid_rot = ggml_ts_moe_3gear_swiglu_r256(ctx0, gate_up, rot_mid_s);
++                mid_rot = ggml_ts_moe_3gear_swiglu_r256_clamp(ctx0, gate_up, rot_mid_s, swiglu_limit);
+                 cb(mid_rot, "ffn_moe_rot_mid", il);
+             } else {
+                 auto it_mid_h = model.ts.rot_mid_hadamard.find(layer_buft);
+                 ggml_tensor * rot_mid_h = (it_mid_h != model.ts.rot_mid_hadamard.end())
+                     ? it_mid_h->second : model.ts.rot_mid_hadamard.begin()->second;
+                 GGML_ASSERT(rot_mid_h != nullptr);
+-                ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-                ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-                ggml_tensor * mid  = ggml_swiglu_split(ctx0, gate, up);
+-                cb(mid, "ffn_moe_swiglu", il);
++                ggml_tensor * mid = apply_swiglu_unfused(gate_up);
+                 const int64_t rdim = rot_mid_s->ne[0];
+                 GGML_ASSERT(n_ff_e % rdim == 0);
+                 ggml_tensor * x = ggml_is_contiguous(mid) ? mid : ggml_cont(ctx0, mid);
+@@ -3044,10 +3245,7 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 cb(mid_rot, "ffn_moe_rot_mid", il);
+             }
+         } else {
+-            ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-            ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-            mid_rot = ggml_swiglu_split(ctx0, gate, up);
+-            cb(mid_rot, "ffn_moe_swiglu", il);
++            mid_rot = apply_swiglu_unfused(gate_up);
+         }
+ 
+         ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+@@ -3062,33 +3260,56 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             sel_cont,
+             wgt_c,
+             gid_tq1, gid_g1, gid_lm16,
+-            opts.arena_dn[0], opts.arena_dn[1], opts.arena_dn[2],
+-            opts.n_pinned_dn[0], opts.n_pinned_dn[1], opts.n_pinned_dn[2]);
++            arena_dn[0], arena_dn[1], arena_dn[2],
++            n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
+         cb(moe_out, "ffn_moe_out", il);
+         return moe_out;
+     }
+ 
+-    // Fallback unfused path (W_gu == 1 only)
++    // Fallback unfused path (W_gu == 1 only; supports BOTH resident single-source AND residency dual-source!)
+     GGML_ASSERT(layer.ffn_exp_map->ne[1] == 2 && "W_gu > 1 split-slice experts require GGML_OP_TS_MOE_3GEAR");
+-    ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
++    auto make_split_ids = [&](int half, int g, int32_t n_pin, int is_arena) -> ggml_tensor * {
++        auto uctx = std::make_unique<llm_graph_result::ts_unfused_split_op_ctx>();
++        uctx->half       = half;
++        uctx->target_gid = gid_for_slot[g];
++        uctx->n_pinned   = n_pin;
++        uctx->is_arena   = is_arena;
++        auto * uctx_raw = uctx.get();
++        res->ts_unfused_id_ctxs.push_back(std::move(uctx));
++        ggml_tensor * args[2] = { exp_map_dyn, sel_cont };
++        return ggml_custom_4d(ctx0, GGML_TYPE_I32, n_exp_used, n_tokens_cur, 1, 1,
++                args, 2, ts_unfused_split_ids_op, 1, uctx_raw);
++    };
++
++    ggml_tensor * flat_ids = use_residency ? nullptr : ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
+     ggml_tensor * local_ids_gu[LLAMA_TS_GEAR_COUNT] = { nullptr, nullptr, nullptr };
+     ggml_tensor * gate_up = nullptr;
+     for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-        if (!layer.ffn_gate_up_exps_ts[g]) continue;
+-        GGML_ASSERT(layer.ffn_exp_map_gu_i32[g] != nullptr);
+-        ggml_tensor * mapped = ggml_get_rows(ctx0, layer.ffn_exp_map_gu_i32[g], flat_ids);
+-        local_ids_gu[g] = ggml_reshape_2d(ctx0, mapped, n_exp_used, n_tokens_cur);
+-        ggml_tensor * gu_g = ggml_mul_mat_id(ctx0, layer.ffn_gate_up_exps_ts[g], cur_rot, local_ids_gu[g]);
+-        gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_g) : gu_g;
++        if (use_residency) {
++            if (layer.ffn_gate_up_exps_ts[g]) {
++                ggml_tensor * ids_pin = make_split_ids(0, g, n_pinned_gu[g], 0);
++                ggml_tensor * gu_p    = ggml_mul_mat_id(ctx0, layer.ffn_gate_up_exps_ts[g], cur_rot, ids_pin);
++                gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_p) : gu_p;
++            }
++            if (arena_gu[g]) {
++                ggml_tensor * ids_ar = make_split_ids(0, g, n_pinned_gu[g], 1);
++                ggml_tensor * gu_a   = ggml_mul_mat_id(ctx0, arena_gu[g], cur_rot, ids_ar);
++                gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_a) : gu_a;
++            }
++        } else {
++            if (!layer.ffn_gate_up_exps_ts[g]) continue;
++            GGML_ASSERT(layer.ffn_exp_map_gu_i32[g] != nullptr);
++            ggml_tensor * mapped = ggml_get_rows(ctx0, layer.ffn_exp_map_gu_i32[g], flat_ids);
++            local_ids_gu[g] = ggml_reshape_2d(ctx0, mapped, n_exp_used, n_tokens_cur);
++            ggml_tensor * gu_g = ggml_mul_mat_id(ctx0, layer.ffn_gate_up_exps_ts[g], cur_rot, local_ids_gu[g]);
++            gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_g) : gu_g;
++        }
+     }
+     GGML_ASSERT(gate_up != nullptr);
+     cb(gate_up, "ffn_moe_gate_up", il);
+ 
+     const int64_t n_ff_e = gate_up->ne[0] / 2;
+-    ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-    ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-    ggml_tensor * mid  = ggml_swiglu_split(ctx0, gate, up);
+-    cb(mid, "ffn_moe_swiglu", il);
++    ggml_tensor * mid = apply_swiglu_unfused(gate_up);
+ 
+     ggml_tensor * mid_rot = mid;
+     if (!model.ts.rot_mid_signs_f32.empty()) {
+@@ -3109,25 +3330,55 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+ 
+     ggml_tensor * experts = nullptr;
+     for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-        if (!layer.ffn_down_exps_ts[g]) continue;
+-        ggml_tensor * ids_dn = (layer.ffn_exp_map_same_gu_dn && layer.ffn_exp_map_dn_i32[g] == layer.ffn_exp_map_gu_i32[g] && local_ids_gu[g])
+-            ? local_ids_gu[g]
+-            : ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[g], flat_ids), n_exp_used, n_tokens_cur);
+-        ggml_tensor * dn_g = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot, ids_dn);
+-        experts = experts ? ggml_add(ctx0, experts, dn_g) : dn_g;
++        if (use_residency) {
++            if (layer.ffn_down_exps_ts[g]) {
++                ggml_tensor * ids_pin = make_split_ids(1, g, n_pinned_dn[g], 0);
++                ggml_tensor * dn_p    = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot, ids_pin);
++                experts = experts ? ggml_add(ctx0, experts, dn_p) : dn_p;
++            }
++            if (arena_dn[g]) {
++                ggml_tensor * ids_ar = make_split_ids(1, g, n_pinned_dn[g], 1);
++                ggml_tensor * dn_a   = ggml_mul_mat_id(ctx0, arena_dn[g], mid_rot, ids_ar);
++                experts = experts ? ggml_add(ctx0, experts, dn_a) : dn_a;
++            }
++        } else {
++            if (!layer.ffn_down_exps_ts[g]) continue;
++            ggml_tensor * ids_dn = (layer.ffn_exp_map_same_gu_dn && layer.ffn_exp_map_dn_i32[g] == layer.ffn_exp_map_gu_i32[g] && local_ids_gu[g])
++                ? local_ids_gu[g]
++                : ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[g], flat_ids), n_exp_used, n_tokens_cur);
++            ggml_tensor * dn_g = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot, ids_dn);
++            experts = experts ? ggml_add(ctx0, experts, dn_g) : dn_g;
++        }
+     }
+     GGML_ASSERT(experts != nullptr);
++    cb(experts, "ffn_moe_down", il);
+     experts = ggml_mul(ctx0, experts, weights);
++    cb(experts, "ffn_moe_weighted", il);
+     ggml_build_forward_expand(gf, experts);
+     ggml_tensor * moe_out = ggml_view_2d(ctx0, experts, n_embd_cur, n_tokens_cur, experts->nb[2], 0);
+     for (int64_t k = 1; k < n_exp_used; ++k) {
+         ggml_tensor * ek = ggml_view_2d(ctx0, experts, n_embd_cur, n_tokens_cur, experts->nb[2], k * experts->nb[1]);
+         moe_out = ggml_add(ctx0, moe_out, ek);
+     }
++    if (n_exp_used == 1) {
++        moe_out = ggml_cont(ctx0, moe_out);
++    }
+     cb(moe_out, "ffn_moe_out", il);
+     return moe_out;
+ }
+ 
++ggml_tensor * llm_graph_context::build_ts_moe(
++        ggml_tensor * cur,
++        ggml_tensor * selected_experts,
++        ggml_tensor * weights,
++        int il,
++        float swiglu_limit) const {
++    llama_ts_moe_opts opts;
++    opts.il           = il;
++    opts.swiglu_limit = swiglu_limit;
++    return build_ts_moe(cur, selected_experts, weights, opts);
++}
++
+ // input embeddings with optional lora
+ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
+     const int64_t n_embd_inp = hparams.n_embd_inp();
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 683dd18..c76d82c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -24,6 +24,7 @@ struct llama_layer;
+ struct llama_model;
+ struct llama_prec_policy;
+ struct llama_hadamard;
++struct llama_ts_expert_residency;
+ 
+ class llama_moe_cache;
+ struct llama_weight_scales;
+@@ -1018,7 +1019,7 @@ class llm_graph_result {
+ public:
+     llm_graph_result(int64_t max_nodes);
+ 
+-    virtual ~llm_graph_result() = default;
++    virtual ~llm_graph_result();
+ 
+     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
+     ggml_tensor * get_logits()      const { return t_logits; }
+@@ -1095,6 +1096,19 @@ public:
+     std::vector<std::unique_ptr<llama_ts_direct_ple_op_ctx>> ts_ple_op_ctxs;
+     std::vector<std::unique_ptr<llama_ts_s3fifo_moe_op_ctx>> ts_moe_op_ctxs;
+ 
++    // Per-graph params for unfused dual-source (pinned + arena) TritSpeed MoE fallback
++    struct ts_unfused_split_op_ctx {
++        int32_t half       = 0; // 0 = gate_up, 1 = down
++        int32_t target_gid = 0; // gear id [0..7]
++        int32_t n_pinned   = 0; // pinned count for (il, half, gear)
++        int32_t is_arena   = 0; // 0 = pinned, 1 = arena
++    };
++    std::vector<std::unique_ptr<ts_unfused_split_op_ctx>> ts_unfused_id_ctxs;
++
++    // Non-owning weak reference to the model's residency engine (persists across reset() so ~llm_graph_result()
++    // can safely release_context(ctx_id) even after reset() zeroes params.model or after model destruction)
++    std::weak_ptr<llama_ts_expert_residency> ts_residency_owner;
++
+     ggml_context_ptr ctx_compute;
+ 
+     // memory buffers used to evaluate the model
+@@ -1352,6 +1366,7 @@ struct llm_graph_context {
+         ggml_tensor * arena_dn[3]    = { nullptr, nullptr, nullptr };
+         int32_t       n_pinned_gu[3] = { 0, 0, 0 };
+         int32_t       n_pinned_dn[3] = { 0, 0, 0 };
++        float         swiglu_limit   = 0.0f;
+     };
+ 
+     ggml_tensor * build_ts_moe(
+@@ -1360,6 +1375,14 @@ struct llm_graph_context {
+             ggml_tensor * weights,
+             const llama_ts_moe_opts & opts) const;
+ 
++    // Convenience overload for resident + automatic SSD residency offload + optional SwiGLU clamp
++    ggml_tensor * build_ts_moe(
++            ggml_tensor * cur,
++            ggml_tensor * selected_experts,
++            ggml_tensor * weights,
++                    int   il,
++                  float   swiglu_limit = 0.0f) const;
++
+     //
+     // inputs
+     //
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index edee4f0..33b4b46 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -25,12 +25,24 @@
+ #include "ggml.h"
+ #include "ggml-cpp.h"
+ 
++#include "tritspeed_common.h"
++#include "tritspeed_direct_io.h"
++#include "tritspeed/tritspeed_usage_profile.h"
++#if defined(LLAMA_TS_HAVE_CPU_VEC_DOT) && LLAMA_TS_HAVE_CPU_VEC_DOT
++#    include "ggml-cpu.h"
++#endif
++#if defined(__linux__)
++#    include <fcntl.h>
++#endif
++
+ #include <algorithm>
+ #include <cassert>
+ #include <cerrno>
++#include <chrono>
+ #include <cinttypes>
+ #include <cfloat>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
+@@ -1623,9 +1635,32 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+     ts.prefill_layer_major_min_tokens = params.ts_prefill_layer_major_min_tokens > 0 ? params.ts_prefill_layer_major_min_tokens : 256;
+     ts.direct_io_qd                   = params.ts_direct_io_qd > 0 ? params.ts_direct_io_qd : 32;
+     ts.direct_io_telemetry            = params.ts_direct_io_telemetry;
++
++    ts.expert_budget_gb               = params.ts_expert_budget_gb > 0.0f ? params.ts_expert_budget_gb : 0.0f;
++    ts.arena_gb                       = params.ts_arena_gb > 0.0f ? params.ts_arena_gb : 0.0f;
++    ts.pin_ratio                      = params.ts_pin_ratio;
++    ts.window_prefetch_min_tokens     = params.ts_window_prefetch_min_tokens > 0 ? params.ts_window_prefetch_min_tokens : 256;
++    ts.expert_crc                     = params.ts_expert_crc;
++    if (params.ts_expert_usage_path != nullptr && params.ts_expert_usage_path[0] != '\0') {
++        ts.expert_usage_path = params.ts_expert_usage_path;
++    }
++    if (params.ts_expert_usage_out_path != nullptr && params.ts_expert_usage_out_path[0] != '\0') {
++        ts.expert_usage_out_path = params.ts_expert_usage_out_path;
++    }
++    if (params.ts_offload_telemetry_json_path != nullptr && params.ts_offload_telemetry_json_path[0] != '\0') {
++        ts.offload_telemetry_json_path = params.ts_offload_telemetry_json_path;
++    }
++    {
++        const char * env_legacy = std::getenv("TRITSPEED_LEGACY_CPU_COLD_OP");
++        const bool force_legacy = (env_legacy != nullptr && env_legacy[0] != '\0' && std::strcmp(env_legacy, "0") != 0);
++        const bool is_cold_disk = (ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF || ts.cold_tier == LLAMA_TS_COLD_TIER_TSES);
++        ts.legacy_cpu_cold_op = is_cold_disk && (ts.expert_budget_gb <= 0.0f) && force_legacy;
++    }
+ }
+ 
+ llama_model::~llama_model() {
++    // Note: `ts_residency` destructor saves usage profile, emits JSON telemetry,
++    // and prints telemetry summary exactly once (no duplicate writes here).
+     if (ts.direct_io_telemetry) {
+         if (ts.direct_ple) {
+             std::fprintf(stderr, "%s\n", ts.direct_ple->format_telemetry().c_str());
+@@ -1928,13 +1963,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+ 
++    const bool ts_ssd_offload_requested =
++            ts.expert_budget_gb > 0.0f ||
++            ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF ||
++            ts.cold_tier == LLAMA_TS_COLD_TIER_TSES;
++
+     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+-        for (const auto & dev : devices) {
+-            ggml_backend_dev_props props;
+-            ggml_backend_dev_get_props(dev.dev, &props);
+-            if (!props.caps.mmap_support) {
+-                ml.use_mmap = false;
+-                break;
++        if (ts_ssd_offload_requested) {
++            // Avoid mmap page-cache bloat for cold experts when SSD offload is active
++            ml.use_mmap = false;
++        } else {
++            for (const auto & dev : devices) {
++                ggml_backend_dev_props props;
++                ggml_backend_dev_get_props(dev.dev, &props);
++                if (!props.caps.mmap_support) {
++                    ml.use_mmap = false;
++                    break;
++                }
+             }
+         }
+     }
+@@ -2047,6 +2092,49 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+         layers.resize(n_layer_all);
+ 
++        // Deterministically reset TritSpeed per-pass placement/offload planning state (for both no_alloc & alloc passes)
++        ts.ram_tier_hot_gpu_bytes   = 0;
++        ts.ram_tier_offload_bytes   = 0;
++        ts.ram_tier_hot_gpu_tensors = 0;
++        ts.ram_tier_offload_tensors = 0;
++        {
++            float budget_gb = ts.vram_expert_gb;
++#if defined(__APPLE__)
++            if (ts.metal_expert_gb > 0.0f) {
++                budget_gb = ts.metal_expert_gb;
++            }
++#endif
++            ts.ram_tier_vram_budget_bytes = (budget_gb > 0.0f)
++                ? static_cast<uint64_t>(static_cast<double>(budget_gb) * 1024.0 * 1024.0 * 1024.0)
++                : 0u;
++        }
++        ts.cold_moe_enabled = false;
++        ts.cold_moe_layer_flags.clear();
++        ts.cold_moe_shard_paths.clear();
++        ts.cold_gu_locs.clear();
++        ts.cold_dn_locs.clear();
++        ts.offload_residency_enabled   = false;
++        ts.offload_plan_computed       = false;
++        ts.offload_expert_budget_bytes = 0;
++        ts.offload_pinned_budget_bytes = 0;
++        ts.offload_arena_budget_bytes  = 0;
++        ts.offload_layer_flags.clear();
++        ts.offload_moe_block_indices.clear();
++        ts.pinned_gu_src_locs.clear();
++        ts.pinned_dn_src_locs.clear();
++        ts.n_pinned_gu.clear();
++        ts.n_pinned_dn.clear();
++        ts.pinned_local_gu.clear();
++        ts.pinned_local_dn.clear();
++        ts.pinned_base_map_i32.clear();
++        ts.warm_arena_list.clear();
++        ts.expert_crc_gu.clear();
++        ts.expert_crc_dn.clear();
++        ts.has_expert_crc           = false;
++        ts.has_model_router_digest  = false;
++        ts.has_loaded_usage_profile = false;
++        ts.loaded_usage_profile     = {};
++
+         // call the per-model loading function
+         load_arch_tensors(ml);
+ 
+@@ -2083,7 +2171,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    // P0-6: Never issue MAP_POPULATE / MADV_WILLNEED prefetch across the whole GGUF when SSD expert offloading is active!
++    ml.init_mappings(!ts_ssd_offload_requested, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+@@ -2237,6 +2326,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++#if defined(__linux__)
++    // P0-6: Explicitly drop any OS page-cache pages covering skipped cold expert tensor ranges
++    if (!ml.no_alloc && (ts.offload_residency_enabled || ts.cold_moe_enabled) && !ts.cold_moe_shard_paths.empty()) {
++        std::vector<int> shard_to_fd(ts.cold_moe_shard_paths.size(), -1);
++        for (size_t s = 0; s < ts.cold_moe_shard_paths.size(); ++s) {
++            for (const auto & f : ml.files) {
++                if (f && ts.cold_moe_shard_paths[s] == f->path()) {
++                    shard_to_fd[s] = f->file_id();
++                    break;
++                }
++            }
++        }
++        auto advise_dontneed = [&](const llama_tritspeed_v2::cold_gear_tensor_loc & loc) {
++            if (!loc.present || loc.n_experts <= 0 || loc.slice_bytes == 0u) return;
++            if (loc.file_idx >= shard_to_fd.size()) return;
++            const int fd = shard_to_fd[loc.file_idx];
++            if (fd < 0) return;
++            const uint64_t len = static_cast<uint64_t>(loc.n_experts) * static_cast<uint64_t>(loc.slice_bytes);
++            (void) posix_fadvise(fd, static_cast<off_t>(loc.base_offset), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
++        };
++        for (size_t il = 0; il < ts.cold_gu_locs.size(); ++il) {
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                advise_dontneed(ts.cold_gu_locs[il][g]);
++            }
++        }
++        for (size_t il = 0; il < ts.cold_dn_locs.size(); ++il) {
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                advise_dontneed(ts.cold_dn_locs[il][g]);
++            }
++        }
++    }
++#endif
++
+     if (use_mmap_buffer) {
+         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+@@ -3242,6 +3364,697 @@ static ggml_backend_buffer_type_t ts_normalize_buft(ggml_backend_buffer_type_t b
+     return buft;
+ }
+ 
++namespace {
++
++static std::string ts_digest_to_hex(const std::array<uint8_t, 32> & d) {
++    char hex[65];
++    for (size_t i = 0; i < 32; ++i) {
++        std::snprintf(hex + 2 * i, 3, "%02x", (unsigned) d[i]);
++    }
++    hex[64] = '\0';
++    return std::string(hex);
++}
++
++static bool ts_digest_is_nonzero(const std::array<uint8_t, 32> & d) noexcept {
++    for (uint8_t b : d) {
++        if (b != 0) return true;
++    }
++    return false;
++}
++
++static bool ts_load_tses_popularity_counts(
++        const std::string & path,
++        uint32_t            n_layers,
++        uint32_t            n_experts,
++        std::vector<uint64_t> & out_counts) {
++    FILE * f = std::fopen(path.c_str(), "rb");
++    if (!f) {
++        return false;
++    }
++    ts_ssd_store_header_t hdr{};
++    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 ||
++        hdr.magic != TS_SSD_STORE_MAGIC_V2 ||
++        hdr.version != TS_SSD_FORMAT_VER ||
++        hdr.index_bytes < sizeof(ts_ssd_index_entry_t)) {
++        std::fclose(f);
++        return false;
++    }
++    const size_t n_entries = (size_t)(hdr.index_bytes / sizeof(ts_ssd_index_entry_t));
++    std::vector<ts_ssd_index_entry_t> entries(n_entries);
++    if (std::fseek(f, (long) hdr.index_offset, SEEK_SET) != 0 ||
++        std::fread(entries.data(), sizeof(ts_ssd_index_entry_t), n_entries, f) != n_entries) {
++        std::fclose(f);
++        return false;
++    }
++    std::fclose(f);
++
++    out_counts.assign((size_t) n_layers * n_experts, 1u);
++    bool any_rank = false;
++    for (const auto & e : entries) {
++        if (e.layer_id < n_layers && e.expert_id < n_experts) {
++            const uint32_t clamped = std::min<uint32_t>(e.popularity_rank, n_experts > 0 ? n_experts - 1u : 0u);
++            out_counts[(size_t) e.layer_id * n_experts + e.expert_id] = (uint64_t)(n_experts - clamped);
++            if (e.popularity_rank != 0) {
++                any_rank = true;
++            }
++        }
++    }
++    return any_rank || !entries.empty();
++}
++
++static inline uint64_t ts_align_up_u64(uint64_t x, uint64_t a) noexcept {
++    return (x + a - 1u) & ~(a - 1u);
++}
++
++} // namespace
++
++void llama_model_base::load_ts_rot_signs(llama_model_loader & ml, int flags) {
++    if (const auto * w_in = ml.get_weight(tn(LLM_TENSOR_TS_ROT_IN_SIGNS).str().c_str())) {
++        ts.rot_in_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_IN_SIGNS), { w_in->tensor->ne[0] }, flags);
++    }
++    if (const auto * w_mid = ml.get_weight(tn(LLM_TENSOR_TS_ROT_MID_SIGNS).str().c_str())) {
++        ts.rot_mid_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_MID_SIGNS), { w_mid->tensor->ne[0] }, flags);
++    }
++}
++
++void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
++    if (ts.offload_plan_computed) {
++        return;
++    }
++    ts.offload_plan_computed = true;
++
++    const int n_layer_all = (int) layers.size();
++    const int n_layer_trunk = (int) hparams.n_layer();
++    const int64_t n_exp = hparams.n_expert;
++    if (n_layer_all <= 0 || n_exp <= 0) {
++        return;
++    }
++
++    ts.offload_residency_enabled = true;
++    ts.offload_layer_flags.assign(layers.size(), 0);
++    ts.offload_moe_block_indices.clear();
++    ts.cold_gu_locs.resize(layers.size());
++    ts.cold_dn_locs.resize(layers.size());
++    ts.pinned_gu_src_locs.assign(layers.size(), {});
++    ts.pinned_dn_src_locs.assign(layers.size(), {});
++    ts.n_pinned_gu.assign(layers.size(), { 0, 0, 0 });
++    ts.n_pinned_dn.assign(layers.size(), { 0, 0, 0 });
++    ts.pinned_local_gu.assign(layers.size() * (size_t) n_exp, -1);
++    ts.pinned_local_dn.assign(layers.size() * (size_t) n_exp, -1);
++    ts.pinned_base_map_i32.assign(layers.size(), {});
++    ts.warm_arena_list.clear();
++
++    auto register_shard_path = [&](uint16_t fidx) -> uint32_t {
++        GGML_ASSERT(fidx < ml.files.size() && ml.files[fidx] != nullptr);
++        const std::string spath = ml.files[fidx]->path();
++        for (uint32_t i = 0; i < (uint32_t) ts.cold_moe_shard_paths.size(); ++i) {
++            if (ts.cold_moe_shard_paths[i] == spath) {
++                return i;
++            }
++        }
++        ts.cold_moe_shard_paths.push_back(spath);
++        return (uint32_t)(ts.cold_moe_shard_paths.size() - 1u);
++    };
++
++    static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][3] = {
++        { "tq1_0", "ptq1_0", nullptr  },
++        { "lm9",   "tq2_0",  "ptq2_0" },
++        { "lm16",  nullptr,  nullptr  },
++    };
++    auto find_gear_weight = [&](llm_tensor t, int g, int layer_idx, std::string * out_name = nullptr) {
++        const llama_model_loader::llama_tensor_weight * found = nullptr;
++        for (int alt = 0; alt < 3 && k_slot_sufs[g][alt] != nullptr; ++alt) {
++            const auto tname = tn(t, k_slot_sufs[g][alt], layer_idx);
++            if (const auto * w = ml.get_weight(tname.str().c_str())) {
++                if (found != nullptr) {
++                    throw std::runtime_error(format("blk.%d split_gear_fused: duplicate weight names in gear slot %d", layer_idx, g));
++                }
++                found = w;
++                if (out_name) *out_name = tname.str();
++            }
++        }
++        return found;
++    };
++
++    struct raw_layer_scan {
++        int il = 0;
++        std::vector<int16_t> raw_map; // [2 * n_exp]
++        uint64_t layer_bytes = 0;
++    };
++    std::vector<raw_layer_scan> scans;
++    uint64_t total_routed_bytes = 0;
++    uint64_t max_layer_bytes    = 0;
++
++    for (int il = 0; il < n_layer_all; ++il) {
++        // §7.1 item 3: MTP layer counts only if MTP drafting is on!
++        if (il >= n_layer_trunk && !ml.load_mtp) {
++            continue;
++        }
++        const std::string map_name = tn(LLM_TENSOR_FFN_EXP_MAP, il).str();
++        const auto * w_map = ml.get_weight(map_name.c_str());
++        if (!w_map) {
++            continue;
++        }
++        if (w_map->tensor->type != GGML_TYPE_I16 ||
++            w_map->tensor->ne[0] != n_exp ||
++            w_map->tensor->ne[1] != 2) {
++            throw std::runtime_error(format("blk.%d.ffn_exp_map must be I16 [%" PRId64 ", 2]", il, n_exp));
++        }
++
++        // Record full disk descriptors across all gears for this layer
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            std::string nm_gu, nm_dn;
++            if (const auto * w_gu = find_gear_weight(LLM_TENSOR_FFN_GATE_UP_EXPS, g, il, &nm_gu)) {
++                const int64_t ne_g = w_gu->tensor->ne[2];
++                const size_t total_b = ggml_nbytes(w_gu->tensor);
++                if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
++                    throw std::runtime_error(format(
++                        "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
++                        il, nm_gu.c_str(), total_b, ne_g));
++                }
++                auto & loc = ts.cold_gu_locs[il][g];
++                loc.file_idx    = register_shard_path(w_gu->idx);
++                loc.base_offset = (uint64_t) w_gu->offs;
++                loc.slice_bytes = (uint32_t)(total_b / (size_t) ne_g);
++                loc.n_experts   = ne_g;
++                loc.type        = w_gu->tensor->type;
++                loc.present     = true;
++            }
++            if (const auto * w_dn = find_gear_weight(LLM_TENSOR_FFN_DOWN_EXPS, g, il, &nm_dn)) {
++                const int64_t ne_g = w_dn->tensor->ne[2];
++                const size_t total_b = ggml_nbytes(w_dn->tensor);
++                if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
++                    throw std::runtime_error(format(
++                        "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
++                        il, nm_dn.c_str(), total_b, ne_g));
++                }
++                auto & loc = ts.cold_dn_locs[il][g];
++                loc.file_idx    = register_shard_path(w_dn->idx);
++                loc.base_offset = (uint64_t) w_dn->offs;
++                loc.slice_bytes = (uint32_t)(total_b / (size_t) ne_g);
++                loc.n_experts   = ne_g;
++                loc.type        = w_dn->tensor->type;
++                loc.present     = true;
++            }
++        }
++
++        // Read tiny blk.<il>.ffn_exp_map directly from open GGUF file (safe in both no_alloc & alloc passes)
++        raw_layer_scan sc;
++        sc.il = il;
++        sc.raw_map.resize((size_t)(2 * n_exp), 0);
++        if (w_map->idx < ml.files.size() && ml.files[w_map->idx] != nullptr) {
++            const auto & f = ml.files[w_map->idx];
++            f->seek(w_map->offs, SEEK_SET);
++            f->read_raw(sc.raw_map.data(), sc.raw_map.size() * sizeof(int16_t));
++        } else {
++            throw std::runtime_error(format("blk.%d.ffn_exp_map: backing file unavailable", il));
++        }
++
++        uint64_t lbytes = 0;
++        for (int64_t e = 0; e < n_exp; ++e) {
++            const int16_t c0 = sc.raw_map[e];
++            const int16_t c1 = sc.raw_map[n_exp + e];
++            if (c0 < 0 || c1 < 0) {
++                throw std::runtime_error(format("blk.%d.ffn_exp_map[%" PRId64 "] has negative code", il, e));
++            }
++            const int s0 = ts.gear_id_to_slot[(c0 >> 12) & 0x7];
++            const int s1 = ts.gear_id_to_slot[(c1 >> 12) & 0x7];
++            if (s0 >= 0 && s0 < LLAMA_TS_GEAR_COUNT && ts.cold_gu_locs[il][s0].present) {
++                lbytes += ts.cold_gu_locs[il][s0].slice_bytes;
++            }
++            if (s1 >= 0 && s1 < LLAMA_TS_GEAR_COUNT && ts.cold_dn_locs[il][s1].present) {
++                lbytes += ts.cold_dn_locs[il][s1].slice_bytes;
++            }
++        }
++        sc.layer_bytes = lbytes;
++        total_routed_bytes += lbytes;
++        max_layer_bytes = std::max(max_layer_bytes, lbytes);
++        ts.offload_layer_flags[il] = 1;
++        ts.offload_moe_block_indices.push_back((uint32_t) il);
++        scans.push_back(std::move(sc));
++    }
++
++    if (scans.empty()) {
++        ts.offload_residency_enabled = false;
++        return;
++    }
++
++    // Compute SHA-256 over active MoE router tensors (ffn_gate_inp.weight) for profile digest validation & export
++    if (!ml.no_alloc && (!ts.expert_usage_path.empty() || !ts.expert_usage_out_path.empty())) {
++        ts_sha256_ctx_t sha{};
++        ts_sha256_init(&sha);
++        std::vector<uint8_t> rbuf;
++        bool all_routers_found = true;
++        for (const auto & sc : scans) {
++            const auto * w_r = ml.get_weight(tn(LLM_TENSOR_FFN_GATE_INP, "weight", sc.il).str().c_str());
++            if (!w_r || w_r->idx >= ml.files.size() || !ml.files[w_r->idx]) {
++                all_routers_found = false;
++                break;
++            }
++            const size_t nb = ggml_nbytes(w_r->tensor);
++            rbuf.resize(nb);
++            const auto & f = ml.files[w_r->idx];
++            f->seek(w_r->offs, SEEK_SET);
++            f->read_raw(rbuf.data(), nb);
++            ts_sha256_update(&sha, rbuf.data(), nb);
++        }
++        if (all_routers_found) {
++            ts_sha256_final(&sha, ts.model_router_digest.data());
++            ts.has_model_router_digest = true;
++        }
++    }
++
++    // Load usage counts: --ts-expert-usage (.tsu) > .tses popularity_rank > uniform + WARN
++    std::vector<uint64_t> expert_counts(layers.size() * (size_t) n_exp, 1u);
++    bool have_counts = false;
++
++    if (!ts.expert_usage_path.empty()) {
++        llama_ts_usage_profile prof;
++        std::string err;
++        if (!llama_ts_usage_profile_load(ts.expert_usage_path.c_str(), prof, &err)) {
++            throw std::runtime_error(format(
++                "failed to load --ts-expert-usage '%s': %s",
++                ts.expert_usage_path.c_str(), err.c_str()));
++        }
++        if (prof.n_experts != (uint32_t) n_exp) {
++            throw std::runtime_error(format(
++                "--ts-expert-usage '%s' n_experts=%u does not match model n_expert=%" PRId64,
++                ts.expert_usage_path.c_str(), prof.n_experts, n_exp));
++        }
++        if (ts.has_model_router_digest && ts_digest_is_nonzero(prof.model_digest) &&
++            prof.model_digest != ts.model_router_digest) {
++            LLAMA_LOG_WARN(
++                "%s: --ts-expert-usage '%s' model_tensor_digest mismatch (profile=%s, model=%s); proceeding with loaded counts\n",
++                __func__, ts.expert_usage_path.c_str(),
++                ts_digest_to_hex(prof.model_digest).c_str(),
++                ts_digest_to_hex(ts.model_router_digest).c_str());
++        }
++        if (prof.has_expert_crc) {
++            ts.expert_crc_gu.assign(layers.size() * (size_t) n_exp, 0u);
++            ts.expert_crc_dn.assign(layers.size() * (size_t) n_exp, 0u);
++            ts.has_expert_crc = true;
++        }
++        for (uint32_t li = 0; li < prof.n_layers; ++li) {
++            const uint32_t blk = (li < prof.block_indices.size()) ? prof.block_indices[li] : li;
++            if (blk >= layers.size()) {
++                continue;
++            }
++            for (int64_t e = 0; e < n_exp; ++e) {
++                const size_t src_idx = (size_t) li * n_exp + (size_t) e;
++                const size_t dst_idx = (size_t) blk * n_exp + (size_t) e;
++                if (src_idx < prof.counts_gen.size()) {
++                    expert_counts[dst_idx] = prof.counts_gen[src_idx];
++                }
++                if (prof.has_expert_crc && src_idx < prof.crc_gu.size() && src_idx < prof.crc_dn.size()) {
++                    ts.expert_crc_gu[dst_idx] = prof.crc_gu[src_idx];
++                    ts.expert_crc_dn[dst_idx] = prof.crc_dn[src_idx];
++                }
++            }
++        }
++        ts.loaded_usage_profile     = std::move(prof);
++        ts.has_loaded_usage_profile = true;
++        have_counts                 = true;
++        if (!ml.no_alloc) {
++            LLAMA_LOG_INFO("%s: loaded TSUSAGE1 usage profile '%s' (layers=%u, experts=%u, tokens=%" PRIu64 ", crc=%d)\n",
++                __func__, ts.expert_usage_path.c_str(),
++                ts.loaded_usage_profile.n_layers, ts.loaded_usage_profile.n_experts,
++                ts.loaded_usage_profile.n_tokens, ts.has_expert_crc ? 1 : 0);
++        }
++    } else if (!ts.tses_path.empty()) {
++        if (ts_load_tses_popularity_counts(ts.tses_path, (uint32_t) layers.size(), (uint32_t) n_exp, expert_counts)) {
++            have_counts = true;
++            if (!ml.no_alloc) {
++                LLAMA_LOG_INFO("%s: loaded expert popularity ranks from .tses '%s'\n",
++                    __func__, ts.tses_path.c_str());
++            }
++        }
++    }
++    if (!have_counts && !ml.no_alloc) {
++        LLAMA_LOG_WARN("%s: no --ts-expert-usage profile or .tses popularity_rank provided; pinning uniformly by hits/byte\n",
++            __func__);
++    }
++
++    // P0-8: Fail fast at load time if --ts-expert-crc is enabled without a CRC table (unless .tses)
++    if (!ml.no_alloc && ts.expert_crc && ts.cold_tier != LLAMA_TS_COLD_TIER_TSES && !ts.has_expert_crc) {
++        throw std::runtime_error(
++            "tritspeed: --ts-expert-crc requires a .expert-usage.tsu profile built with --with-crc (or --ts-cold-tier tses)");
++    }
++
++    // Compute exact expert budget, arena budget (reserving >= 1x-2x max-layer-cold window), and pinned budget
++    constexpr double k_gib = 1024.0 * 1024.0 * 1024.0;
++    uint64_t expert_budget_bytes = 0;
++    if (ts.expert_budget_gb > 0.0f) {
++        expert_budget_bytes = (uint64_t)((double) ts.expert_budget_gb * k_gib);
++    } else if (ts.vram_expert_gb > 0.0f || ts.metal_expert_gb > 0.0f) {
++        expert_budget_bytes = (uint64_t)((double) std::max(ts.vram_expert_gb, ts.metal_expert_gb) * k_gib);
++    } else {
++        // Auto-size budget when --ts-cold-tier gguf|tses is used without --ts-expert-budget-gb
++        expert_budget_bytes = std::min<uint64_t>(
++            total_routed_bytes,
++            std::max<uint64_t>(total_routed_bytes / 2u, 2u * max_layer_bytes));
++    }
++
++    const uint64_t avg_exp_bytes = std::max<uint64_t>(1u, total_routed_bytes / ((uint64_t) scans.size() * (uint64_t) n_exp));
++    const double cold_frac = (total_routed_bytes > 0 && expert_budget_bytes < total_routed_bytes)
++        ? (1.0 - (double) expert_budget_bytes / (double) total_routed_bytes)
++        : 0.0;
++    const uint64_t est_1x_layer_cold = (cold_frac > 0.0)
++        ? std::max<uint64_t>(
++              avg_exp_bytes * std::max<uint64_t>(1u, hparams.n_expert_used()),
++              (uint64_t)((double) max_layer_bytes * std::min(1.0, cold_frac + 0.12)))
++        : 0u;
++    const uint64_t est_2x_layer_cold = std::min<uint64_t>(2u * max_layer_bytes, 2u * est_1x_layer_cold);
++
++    uint64_t arena_budget_bytes  = 0;
++    uint64_t pinned_budget_bytes = 0;
++
++    if (ts.arena_gb > 0.0f) {
++        arena_budget_bytes  = std::min<uint64_t>(expert_budget_bytes, (uint64_t)((double) ts.arena_gb * k_gib));
++        pinned_budget_bytes = expert_budget_bytes - arena_budget_bytes;
++    } else if (ts.pin_ratio >= 0.0f && ts.pin_ratio <= 1.0f) {
++        pinned_budget_bytes = (uint64_t)((double) expert_budget_bytes * (double) ts.pin_ratio);
++        arena_budget_bytes  = expert_budget_bytes - pinned_budget_bytes;
++        if (cold_frac > 0.0 && arena_budget_bytes < est_1x_layer_cold && expert_budget_bytes > est_1x_layer_cold) {
++            arena_budget_bytes  = est_1x_layer_cold;
++            pinned_budget_bytes = expert_budget_bytes - arena_budget_bytes;
++        }
++    } else if (expert_budget_bytes >= total_routed_bytes) {
++        // 100% budget with no explicit arena_gb or pin_ratio < 1.0 -> pin everything cleanly!
++        pinned_budget_bytes = total_routed_bytes;
++        arena_budget_bytes  = 0;
++    } else {
++        // Empirically validated domain-adaptive auto split (GB10 Qwen4-iter7 A/B: +58% tok/s at 50% budget):
++        // - At high residency (>= 80% budget), 85% pinned + 15% warm-started S3-FIFO avoids eviction churn.
++        // - At tight residency (<= 65% budget), 25% static core + 75% warm-started S3-FIFO adapts to domain shifts.
++        // - Smoothly interpolated across [0.65, 0.80], always keeping at least est_2x_layer_cold when budget allows.
++        const double budget_frac = (total_routed_bytes > 0)
++            ? std::min(1.0, (double) expert_budget_bytes / (double) total_routed_bytes)
++            : 1.0;
++        double arena_frac = 0.15;
++        if (budget_frac <= 0.65) {
++            arena_frac = 0.75;
++        } else if (budget_frac < 0.80) {
++            const double t = (0.80 - budget_frac) / 0.15; // 0 at 0.80 -> 1 at 0.65
++            arena_frac = 0.15 + t * (0.75 - 0.15);
++        }
++        const uint64_t target_arena = std::max<uint64_t>(est_2x_layer_cold, (uint64_t)((double) expert_budget_bytes * arena_frac));
++        arena_budget_bytes  = std::min<uint64_t>(expert_budget_bytes, std::max<uint64_t>(est_1x_layer_cold, target_arena));
++        pinned_budget_bytes = expert_budget_bytes - arena_budget_bytes;
++    }
++
++    ts.offload_expert_budget_bytes = expert_budget_bytes;
++    ts.offload_pinned_budget_bytes = pinned_budget_bytes;
++    ts.offload_arena_budget_bytes  = arena_budget_bytes;
++
++    // Build global candidate list across all active MoE layers & run deterministic hits/byte greedy selection
++    std::vector<llama_ts_expert_candidate> cands;
++    cands.reserve(scans.size() * (size_t) n_exp);
++    for (const auto & sc : scans) {
++        for (int64_t e = 0; e < n_exp; ++e) {
++            const int16_t c0 = sc.raw_map[e];
++            const int16_t c1 = sc.raw_map[n_exp + e];
++            const int s0 = ts.gear_id_to_slot[(c0 >> 12) & 0x7];
++            const int s1 = ts.gear_id_to_slot[(c1 >> 12) & 0x7];
++            uint64_t b = 0;
++            if (s0 >= 0 && s0 < LLAMA_TS_GEAR_COUNT && ts.cold_gu_locs[sc.il][s0].present) {
++                b += ts.cold_gu_locs[sc.il][s0].slice_bytes;
++            }
++            if (s1 >= 0 && s1 < LLAMA_TS_GEAR_COUNT && ts.cold_dn_locs[sc.il][s1].present) {
++                b += ts.cold_dn_locs[sc.il][s1].slice_bytes;
++            }
++            llama_ts_expert_candidate cand;
++            cand.layer_idx = (uint32_t) sc.il;
++            cand.expert_id = (uint32_t) e;
++            cand.count     = expert_counts[(size_t) sc.il * n_exp + (size_t) e];
++            cand.bytes     = std::max<uint64_t>(1u, b);
++            cand.gear_gu   = (uint8_t) std::max(0, s0);
++            cand.gear_dn   = (uint8_t) std::max(0, s1);
++            cands.push_back(cand);
++        }
++    }
++
++    std::vector<uint8_t> tiers;
++    llama_ts_select_experts_by_hits_per_byte(cands, pinned_budget_bytes, arena_budget_bytes, tiers);
++
++    // Populate per-layer, per-gear pinned lists, pinned_base_map_i32, and warm_arena_list
++    uint64_t actual_pinned_bytes = 0;
++    size_t   total_pinned_exps   = 0;
++    size_t   total_warm_exps     = 0;
++    size_t   total_cold_exps     = 0;
++
++    size_t cand_idx = 0;
++    for (const auto & sc : scans) {
++        const int il = sc.il;
++        ts.pinned_base_map_i32[il].assign((size_t)(2 * n_exp), 0);
++        for (int64_t e = 0; e < n_exp; ++e, ++cand_idx) {
++            const uint8_t tier = (cand_idx < tiers.size()) ? tiers[cand_idx] : 0u;
++            const int16_t c0 = sc.raw_map[e];
++            const int16_t c1 = sc.raw_map[n_exp + e];
++            const int gid0 = (c0 >> 12) & 0x7;
++            const int loc0 = c0 & 0xFFF;
++            const int s0   = ts.gear_id_to_slot[gid0];
++            const int gid1 = (c1 >> 12) & 0x7;
++            const int loc1 = c1 & 0xFFF;
++            const int s1   = ts.gear_id_to_slot[gid1];
++
++            if (tier == 2u &&
++                s0 >= 0 && s0 < LLAMA_TS_GEAR_COUNT && ts.cold_gu_locs[il][s0].present &&
++                s1 >= 0 && s1 < LLAMA_TS_GEAR_COUNT && ts.cold_dn_locs[il][s1].present) {
++                const int32_t ploc_gu = ts.n_pinned_gu[il][s0]++;
++                ts.pinned_gu_src_locs[il][s0].push_back(loc0);
++                ts.pinned_local_gu[(size_t) il * n_exp + (size_t) e] = ploc_gu;
++                ts.pinned_base_map_i32[il][e] = llama_ts_exp_map_i32_encode(gid0, (uint32_t) ploc_gu);
++
++                const int32_t ploc_dn = ts.n_pinned_dn[il][s1]++;
++                ts.pinned_dn_src_locs[il][s1].push_back(loc1);
++                ts.pinned_local_dn[(size_t) il * n_exp + (size_t) e] = ploc_dn;
++                ts.pinned_base_map_i32[il][n_exp + e] = llama_ts_exp_map_i32_encode(gid1, (uint32_t) ploc_dn);
++
++                actual_pinned_bytes += (uint64_t) ts.cold_gu_locs[il][s0].slice_bytes +
++                                       (uint64_t) ts.cold_dn_locs[il][s1].slice_bytes;
++                ++total_pinned_exps;
++            } else {
++                ts.pinned_local_gu[(size_t) il * n_exp + (size_t) e] = -1;
++                ts.pinned_local_dn[(size_t) il * n_exp + (size_t) e] = -1;
++                ts.pinned_base_map_i32[il][e]         = llama_ts_exp_map_i32_encode(gid0, LLAMA_TS_EXP_MAP_I32_MISSING);
++                ts.pinned_base_map_i32[il][n_exp + e] = llama_ts_exp_map_i32_encode(gid1, LLAMA_TS_EXP_MAP_I32_MISSING);
++                if (tier == 1u) {
++                    ts.warm_arena_list.emplace_back((uint32_t) il, (uint32_t) e);
++                    ++total_warm_exps;
++                } else {
++                    ++total_cold_exps;
++                }
++            }
++        }
++    }
++
++    ts.offload_pinned_budget_bytes = actual_pinned_bytes;
++    if (expert_budget_bytes > actual_pinned_bytes && ts.arena_gb <= 0.0f) {
++        ts.offload_arena_budget_bytes = expert_budget_bytes - actual_pinned_bytes;
++    }
++
++    // P1-7: When 100% of routed experts are pinned (0 warm + 0 cold) AND no --ts-expert-usage-out
++    // profile export is requested, skip activating ts_residency so the graph has zero host-sync fetch splits!
++    if (total_warm_exps == 0 && total_cold_exps == 0 && ts.expert_usage_out_path.empty()) {
++        ts.offload_residency_enabled = false;
++        if (!ml.no_alloc) {
++            LLAMA_LOG_INFO(
++                "%s: 100%% of routed experts fit in pinned budget (%.2f GiB, %zu exps) and no --ts-expert-usage-out set; "
++                "using zero-split resident path\n",
++                __func__, (double) actual_pinned_bytes / k_gib, total_pinned_exps);
++        }
++        return;
++    }
++
++    if (!ml.no_alloc) {
++        LLAMA_LOG_INFO(
++            "%s: SSD offload plan: layers=%zu, total=%.2f GiB, budget=%.2f GiB (pinned=%.2f GiB [%zu exps], arena=%.2f GiB [warm=%zu, cold=%zu])\n",
++            __func__, scans.size(),
++            (double) total_routed_bytes / k_gib,
++            (double) expert_budget_bytes / k_gib,
++            (double) actual_pinned_bytes / k_gib, total_pinned_exps,
++            (double) ts.offload_arena_budget_bytes / k_gib, total_warm_exps, total_cold_exps);
++    }
++}
++
++bool llama_model_base::load_ts_split_gear_layer(
++        llama_model_loader & ml,
++        llama_layer & layer,
++        int il,
++        int64_t n_embd_in,
++        int64_t n_ff_exp,
++        int64_t n_expert,
++        int flags,
++        bool is_mtp_layer) {
++    const std::string exp_map_name = tn(LLM_TENSOR_FFN_EXP_MAP, il).str();
++    const auto * w_em = ml.get_weight(exp_map_name.c_str());
++    if (w_em == nullptr) {
++        return false;
++    }
++
++    static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][3] = {
++        { "tq1_0", "ptq1_0", nullptr  },
++        { "lm9",   "tq2_0",  "ptq2_0" },
++        { "lm16",  nullptr,  nullptr  },
++    };
++    const char * k_gu_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++    const char * k_dn_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++    for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++        for (int proj = 0; proj < 2; ++proj) {
++            const llm_tensor t = (proj == 0) ? LLM_TENSOR_FFN_GATE_UP_EXPS : LLM_TENSOR_FFN_DOWN_EXPS;
++            int n_named = 0;
++            for (int alt = 0; alt < 3 && k_slot_sufs[g][alt] != nullptr; ++alt) {
++                const char * suf = k_slot_sufs[g][alt];
++                if (ml.get_weight(tn(t, suf, il).str().c_str()) != nullptr) {
++                    (proj == 0 ? k_gu_sufs : k_dn_sufs)[g] = suf;
++                    ++n_named;
++                }
++            }
++            if (n_named > 1) {
++                throw std::runtime_error(format(
++                    "blk.%d split_gear_fused: the %s tensor of gear slot %d is present under multiple names",
++                    il, proj == 0 ? "gate_up" : "down", g));
++            }
++        }
++    }
++
++    const int64_t n_map_rows  = w_em->tensor->ne[1];
++    const int64_t n_gu_slices = n_map_rows - 1;
++    if (n_map_rows < 2 || ((2 * n_ff_exp) % n_gu_slices) != 0) {
++        throw std::runtime_error(format(
++            "blk.%d %s invalid ne[1]=%" PRId64 " for 2*n_ff_exp=%" PRId64,
++            il, exp_map_name.c_str(), n_map_rows, 2 * n_ff_exp));
++    }
++    const int64_t gu_slice_rows = (2 * n_ff_exp) / n_gu_slices;
++
++    // §7.1 item 3: When MTP drafting is disabled, skip MTP routed experts completely (zero budget/load!)
++    if (is_mtp_layer && ((flags & TENSOR_SKIP) != 0 || !ml.load_mtp)) {
++        const int skip_flags = flags | TENSOR_SKIP | TENSOR_NOT_REQUIRED;
++        create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, il), { n_expert, n_map_rows }, skip_flags);
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gu_sufs[g], il);
++            const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_dn_sufs[g], il);
++            if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
++                create_tensor(tn_gu, { n_embd_in, gu_slice_rows, w_gu->tensor->ne[2] }, skip_flags);
++            }
++            if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
++                create_tensor(tn_dn, { n_ff_exp, n_embd_in, w_dn->tensor->ne[2] }, skip_flags);
++            }
++        }
++        return true;
++    }
++
++    const bool want_residency_offload =
++            !(flags & TENSOR_SKIP) &&
++            (ts.expert_budget_gb > 0.0f ||
++             ((ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF || ts.cold_tier == LLAMA_TS_COLD_TIER_TSES) && !ts.legacy_cpu_cold_op));
++
++    const bool use_legacy_cold_moe =
++            !(flags & TENSOR_SKIP) &&
++            ts.legacy_cpu_cold_op;
++
++    if (want_residency_offload && !ts.offload_plan_computed) {
++        plan_ts_offload_residency(ml);
++    }
++
++    if (ts.cold_gu_locs.size() < layers.size()) {
++        ts.cold_gu_locs.resize(layers.size());
++        ts.cold_dn_locs.resize(layers.size());
++    }
++    if (use_legacy_cold_moe) {
++        if (ts.cold_moe_layer_flags.size() < layers.size()) {
++            ts.cold_moe_layer_flags.resize(layers.size(), 0);
++        }
++        ts.cold_moe_enabled         = true;
++        ts.cold_moe_layer_flags[il] = 1;
++    }
++
++    auto register_shard_path = [&](uint16_t fidx) -> uint32_t {
++        GGML_ASSERT(fidx < ml.files.size() && ml.files[fidx] != nullptr);
++        const std::string spath = ml.files[fidx]->path();
++        for (uint32_t i = 0; i < (uint32_t) ts.cold_moe_shard_paths.size(); ++i) {
++            if (ts.cold_moe_shard_paths[i] == spath) {
++                return i;
++            }
++        }
++        ts.cold_moe_shard_paths.push_back(spath);
++        return (uint32_t)(ts.cold_moe_shard_paths.size() - 1u);
++    };
++
++    layer.ffn_exp_map = create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, il), { n_expert, n_map_rows }, flags);
++
++    const bool skip_stock_expert_load = ts.offload_residency_enabled || use_legacy_cold_moe;
++    const int  exp_flags              = skip_stock_expert_load ? (flags | TENSOR_SKIP) : flags;
++
++    int64_t total_gu = 0;
++    int64_t total_dn = 0;
++    for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++        const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gu_sufs[g], il);
++        const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_dn_sufs[g], il);
++        if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
++            const int64_t ne_g = w_gu->tensor->ne[2];
++            const size_t total_b = ggml_nbytes(w_gu->tensor);
++            if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
++                throw std::runtime_error(format(
++                    "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
++                    il, tn_gu.str().c_str(), total_b, ne_g));
++            }
++            if (w_gu->idx < ml.files.size() && ml.files[w_gu->idx] != nullptr) {
++                auto & loc = ts.cold_gu_locs[il][g];
++                loc.file_idx    = register_shard_path(w_gu->idx);
++                loc.base_offset = (uint64_t) w_gu->offs;
++                loc.slice_bytes = (uint32_t)(total_b / (size_t) ne_g);
++                loc.n_experts   = ne_g;
++                loc.type        = w_gu->tensor->type;
++                loc.present     = true;
++            }
++            // In offload mode, TENSOR_SKIP prevents stock mmap/load_all_data from touching the full tensor;
++            // compacted pinned tensors (ne[2] = n_pinned) are created & direct-I/O loaded in load_tensors_tritspeed().
++            ggml_tensor * t_gu = create_tensor(tn_gu, { n_embd_in, gu_slice_rows, ne_g }, exp_flags);
++            if (!skip_stock_expert_load) {
++                layer.ffn_gate_up_exps_ts[g] = t_gu;
++            }
++            total_gu += ne_g;
++        }
++        if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
++            const int64_t ne_g = w_dn->tensor->ne[2];
++            const size_t total_b = ggml_nbytes(w_dn->tensor);
++            if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
++                throw std::runtime_error(format(
++                    "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
++                    il, tn_dn.str().c_str(), total_b, ne_g));
++            }
++            if (w_dn->idx < ml.files.size() && ml.files[w_dn->idx] != nullptr) {
++                auto & loc = ts.cold_dn_locs[il][g];
++                loc.file_idx    = register_shard_path(w_dn->idx);
++                loc.base_offset = (uint64_t) w_dn->offs;
++                loc.slice_bytes = (uint32_t)(total_b / (size_t) ne_g);
++                loc.n_experts   = ne_g;
++                loc.type        = w_dn->tensor->type;
++                loc.present     = true;
++            }
++            ggml_tensor * t_dn = create_tensor(tn_dn, { n_ff_exp, n_embd_in, ne_g }, exp_flags);
++            if (!skip_stock_expert_load) {
++                layer.ffn_down_exps_ts[g] = t_dn;
++            }
++            total_dn += ne_g;
++        }
++    }
++
++    if (!(flags & TENSOR_SKIP)) {
++        const bool allow_stripped_tses =
++                (ts.cold_tier == LLAMA_TS_COLD_TIER_TSES && total_gu == 0 && total_dn == 0);
++        const int64_t expected_gu = n_expert * n_gu_slices;
++        if (!allow_stripped_tses && (total_gu <= 0 || total_gu > expected_gu || total_dn <= 0 || total_dn > n_expert)) {
++            throw std::runtime_error(format(
++                "blk.%d split_gear_fused expert/slice count out of bounds: gate_up=%" PRId64 " (max %" PRId64 "), down=%" PRId64 " (max %" PRId64 ")",
++                il, total_gu, expected_gu, total_dn, n_expert));
++        }
++    }
++
++    return true;
++}
++
+ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+     // Enforce metadata-declared rotation / PLE rotation tensors (no silent skip!)
+     const bool want_rot_in =
+@@ -3371,10 +4184,521 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+         }
+     }
+     if (!any_ts_layer && !ts.rot_in_signs_i8 && !ts.rot_mid_signs_i8 && !ts.ple_rot_signs_i8 &&
+-        !ts.direct_ple_enabled && !ts.cold_moe_enabled) {
++        !ts.direct_ple_enabled && !ts.cold_moe_enabled && !ts.offload_residency_enabled) {
+         return;
+     }
+ 
++    // -------------------------------------------------------------------------
++    // GPU-Fused SSD Expert Offloading: Compacted Pinned-Subset Allocation,
++    // Batched O_DIRECT Pinned Loading (qd >= 32), and `ts_residency` Creation
++    // -------------------------------------------------------------------------
++    if (ts.offload_residency_enabled && hparams.n_expert > 0) {
++        static const char * const k_gear_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++
++        auto select_pinned_buft = [&](int il, ggml_type ttype, int64_t ne0, int64_t ne1, int64_t ne2) -> ggml_backend_buffer_type_t {
++            const buft_list_t * bl = (size_t) il < pimpl->dev_layer.size()
++                ? pimpl->dev_layer.at(il).buft_list
++                : &pimpl->cpu_buft_list;
++            ggml_init_params p = {
++                /*.mem_size   =*/ ggml_tensor_overhead() * 8,
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context_ptr c { ggml_init(p) };
++            if (!c) {
++                return ggml_backend_cpu_buffer_type();
++            }
++            ggml_tensor * w = ggml_new_tensor_3d(c.get(), ttype, ne0, ne1, std::max<int64_t>(ne2, 1));
++            const int n_used = std::max<int>(1, (int) hparams.n_expert_used_max());
++            ggml_tensor * b   = ggml_new_tensor_3d(c.get(), GGML_TYPE_F32, ne0, n_used, 512);
++            ggml_tensor * ids = ggml_new_tensor_2d(c.get(), GGML_TYPE_I32, n_used, 512);
++            ggml_tensor * op  = ggml_mul_mat_id(c.get(), w, b, ids);
++            for (const auto & item : *bl) {
++                ggml_backend_dev_t dev = item.first;
++                ggml_backend_buffer_type_t bt = item.second;
++                if (!dev || !bt) continue;
++                w->buffer = ggml_backend_buft_alloc_buffer(bt, 0);
++                const bool ok = w->buffer && ggml_backend_dev_supports_op(dev, op);
++                if (w->buffer) {
++                    ggml_backend_buffer_free(w->buffer);
++                    w->buffer = nullptr;
++                }
++                if (ok) {
++                    return bt;
++                }
++            }
++            return ggml_backend_cpu_buffer_type();
++        };
++
++        auto alloc_pinned_3d = [&](ggml_type ttype, const char * tname,
++                                   int64_t ne0, int64_t ne1, int64_t ne2,
++                                   ggml_backend_buffer_type_t buft) -> ggml_tensor * {
++            ggml_init_params init_p = {
++                /*.mem_size   =*/ ggml_tensor_overhead(),
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context_ptr ctx { ggml_init(init_p) };
++            if (!ctx) {
++                throw std::runtime_error(format("failed to create pinned tensor context for %s", tname));
++            }
++            ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), ttype, ne0, ne1, ne2);
++            ggml_set_name(t, tname);
++
++            ggml_backend_buffer_ptr buf;
++            if (no_alloc) {
++                buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++                if (!buf) {
++                    throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++                }
++                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                t->buffer = buf.get();
++            } else {
++                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++                if (!buf) {
++                    throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++                }
++                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            }
++            std::vector<ggml_backend_buffer_ptr> bufs;
++            bufs.emplace_back(std::move(buf));
++            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
++            return t;
++        };
++
++        struct pinned_load_task {
++            int           il          = 0;
++            int           half        = 0; // 0 = gate_up, 1 = down
++            int           gear        = 0;
++            ggml_tensor * tensor      = nullptr;
++            uint32_t      file_idx    = 0;
++            uint64_t      base_offset = 0;
++            uint32_t      slice_bytes = 0;
++            const std::vector<int32_t> * src_locs = nullptr;
++        };
++        std::vector<pinned_load_task> pinned_tasks;
++
++        ggml_backend_dev_t residency_compute_dev = nullptr;
++        int first_offload_il = -1;
++
++        for (size_t il = 0; il < layers.size(); ++il) {
++            if (il >= ts.offload_layer_flags.size() || ts.offload_layer_flags[il] == 0) {
++                continue;
++            }
++            if (first_offload_il < 0) {
++                first_offload_il = (int) il;
++            }
++            auto & layer = layers[il];
++            const int64_t n_ff_e = hparams.n_ff_exp((int) il)
++                ? (int64_t) hparams.n_ff_exp((int) il)
++                : (int64_t)(hparams.n_ff((int) il) / std::max<uint32_t>(hparams.n_expert_used(), 1u));
++
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                const int32_t np_gu = ts.n_pinned_gu[il][g];
++                if (np_gu > 0 && ts.cold_gu_locs[il][g].present) {
++                    const auto & loc = ts.cold_gu_locs[il][g];
++                    auto buft = select_pinned_buft((int) il, loc.type, hparams.n_embd, 2 * n_ff_e, np_gu);
++                    char nm[GGML_MAX_NAME];
++                    std::snprintf(nm, sizeof(nm), "blk.%zu.ffn_gate_up_exps.%s.pinned", il, k_gear_sufs[g]);
++                    layer.ffn_gate_up_exps_ts[g] = alloc_pinned_3d(loc.type, nm, hparams.n_embd, 2 * n_ff_e, np_gu, buft);
++                    if (!residency_compute_dev) {
++                        residency_compute_dev = ggml_backend_buft_get_device(buft);
++                    }
++                    pinned_tasks.push_back({ (int) il, 0, g, layer.ffn_gate_up_exps_ts[g],
++                        loc.file_idx, loc.base_offset, loc.slice_bytes, &ts.pinned_gu_src_locs[il][g] });
++                } else {
++                    layer.ffn_gate_up_exps_ts[g] = nullptr;
++                }
++
++                const int32_t np_dn = ts.n_pinned_dn[il][g];
++                if (np_dn > 0 && ts.cold_dn_locs[il][g].present) {
++                    const auto & loc = ts.cold_dn_locs[il][g];
++                    auto buft = select_pinned_buft((int) il, loc.type, n_ff_e, hparams.n_embd, np_dn);
++                    char nm[GGML_MAX_NAME];
++                    std::snprintf(nm, sizeof(nm), "blk.%zu.ffn_down_exps.%s.pinned", il, k_gear_sufs[g]);
++                    layer.ffn_down_exps_ts[g] = alloc_pinned_3d(loc.type, nm, n_ff_e, hparams.n_embd, np_dn, buft);
++                    if (!residency_compute_dev) {
++                        residency_compute_dev = ggml_backend_buft_get_device(buft);
++                    }
++                    pinned_tasks.push_back({ (int) il, 1, g, layer.ffn_down_exps_ts[g],
++                        loc.file_idx, loc.base_offset, loc.slice_bytes, &ts.pinned_dn_src_locs[il][g] });
++                } else {
++                    layer.ffn_down_exps_ts[g] = nullptr;
++                }
++            }
++        }
++
++        if (!no_alloc) {
++            // Fill all pinned tensors via batched O_DIRECT reads (qd >= 32, zero page-cache bloat)
++            if (!pinned_tasks.empty()) {
++                const auto t_pin_start = std::chrono::steady_clock::now();
++                const uint32_t io_qd = std::max<uint32_t>(64u, (uint32_t) std::max(32, ts.direct_io_qd));
++
++                std::vector<ts_io_ctx_t *> shard_io(ts.cold_moe_shard_paths.size(), nullptr);
++                struct shard_io_guard {
++                    std::vector<ts_io_ctx_t *> & ctxs;
++                    void * stage_buf   = nullptr;
++                    void * straddle_buf = nullptr;
++                    ~shard_io_guard() {
++                        for (auto * c : ctxs) {
++                            if (c) ts_io_close(c);
++                        }
++                        if (stage_buf)    ts_io_free_aligned(stage_buf);
++                        if (straddle_buf) ts_io_free_aligned(straddle_buf);
++                    }
++                } io_guard { shard_io, nullptr, nullptr };
++
++                uint32_t max_io_align = 4096u;
++                std::string io_backend_name = "unknown";
++                bool all_direct = true;
++                for (size_t s = 0; s < ts.cold_moe_shard_paths.size(); ++s) {
++                    ts_io_open_opts_t opts{};
++                    opts.flags       = TS_IO_OPEN_DIRECT;
++                    opts.queue_depth = io_qd;
++                    opts.num_threads = 4;
++                    opts.align_bytes = 0;
++                    opts.crc_mode    = TS_CRC_HEADER_ONLY;
++                    shard_io[s] = ts_io_open(ts.cold_moe_shard_paths[s].c_str(), &opts);
++                    if (!shard_io[s]) {
++                        throw std::runtime_error(format(
++                            "TritSpeed pinned loader: ts_io_open failed for '%s'",
++                            ts.cold_moe_shard_paths[s].c_str()));
++                    }
++                    max_io_align = std::max<uint32_t>(max_io_align, ts_io_align_bytes(shard_io[s]));
++                    io_backend_name = ts_io_backend_name(ts_io_backend_active(shard_io[s]));
++                    if (!ts_io_is_direct(shard_io[s])) {
++                        all_direct = false;
++                    }
++                }
++
++                const size_t buf_align = std::max<size_t>(TS_SSD_ALIGN, (size_t) max_io_align);
++                size_t stage_cap    = 0;
++                size_t straddle_cap = 0;
++
++                auto ensure_stage = [&](size_t need) -> uint8_t * {
++                    if (need > stage_cap) {
++                        if (io_guard.stage_buf) {
++                            ts_io_free_aligned(io_guard.stage_buf);
++                            io_guard.stage_buf = nullptr;
++                        }
++                        const size_t alloc_sz = (size_t) ts_align_up_u64((uint64_t) need, (uint64_t) buf_align);
++                        io_guard.stage_buf = ts_io_alloc_aligned(alloc_sz, buf_align);
++                        if (!io_guard.stage_buf) {
++                            throw std::runtime_error(format("TritSpeed pinned loader: failed to allocate %zu B staging buffer", alloc_sz));
++                        }
++                        stage_cap = alloc_sz;
++                    }
++                    return static_cast<uint8_t *>(io_guard.stage_buf);
++                };
++
++                auto ensure_straddle = [&](size_t need) -> uint8_t * {
++                    if (need > straddle_cap) {
++                        if (io_guard.straddle_buf) {
++                            ts_io_free_aligned(io_guard.straddle_buf);
++                            io_guard.straddle_buf = nullptr;
++                        }
++                        const size_t alloc_sz = (size_t) ts_align_up_u64((uint64_t) need, (uint64_t) buf_align);
++                        io_guard.straddle_buf = ts_io_alloc_aligned(alloc_sz, buf_align);
++                        if (!io_guard.straddle_buf) {
++                            throw std::runtime_error(format("TritSpeed pinned loader: failed to allocate %zu B straddle buffer", alloc_sz));
++                        }
++                        straddle_cap = alloc_sz;
++                    }
++                    return static_cast<uint8_t *>(io_guard.straddle_buf);
++                };
++
++                struct read_job {
++                    uint64_t  file_offset = 0;
++                    uint8_t * dst         = nullptr;
++                    uint32_t  length      = 0;
++                };
++
++                auto exec_direct_jobs = [&](uint32_t file_idx, std::vector<read_job> & jobs) {
++                    ts_io_ctx_t * io = shard_io.at(file_idx);
++                    const uint32_t align = std::max<uint32_t>(4096u, ts_io_align_bytes(io));
++                    const uint64_t fsize = ts_io_file_size(io);
++
++                    std::vector<read_job> aligned_jobs;
++                    std::vector<read_job> unaligned_jobs;
++                    aligned_jobs.reserve(jobs.size());
++                    for (const auto & j : jobs) {
++                        const bool off_ok = (j.file_offset % align) == 0;
++                        const bool len_ok = (j.length % align) == 0;
++                        const bool dst_ok = (((uintptr_t) j.dst) % align) == 0;
++                        if (off_ok && len_ok && dst_ok) {
++                            aligned_jobs.push_back(j);
++                        } else {
++                            unaligned_jobs.push_back(j);
++                        }
++                    }
++
++                    // Sort aligned reads by ascending file offset and stream via sliding-window 2 MiB chunked Direct I/O
++                    std::sort(aligned_jobs.begin(), aligned_jobs.end(),
++                        [](const read_job & a, const read_job & b) { return a.file_offset < b.file_offset; });
++
++                    if (!aligned_jobs.empty()) {
++                        std::vector<ts_io_req_t> reqs(aligned_jobs.size());
++                        for (size_t idx = 0; idx < aligned_jobs.size(); ++idx) {
++                            const auto & j = aligned_jobs[idx];
++                            reqs[idx].file_offset = j.file_offset;
++                            reqs[idx].dst         = j.dst;
++                            reqs[idx].length      = j.length;
++                            reqs[idx].slab_index  = -1;
++                            reqs[idx].user_data   = static_cast<uint64_t>(idx);
++                        }
++                        ts_io_cqe_t err_cqe{};
++                        const int rc = ts_io_read_batch_blocking(
++                            io, reqs.data(), reqs.size(), TS_IO_DEFAULT_CHUNK_BYTES, &err_cqe);
++                        if (rc != TS_IO_OK) {
++                            throw std::runtime_error(format(
++                                "TritSpeed pinned loader: ts_io_read_batch_blocking failed (rc=%s, job=%" PRIu64 ", status=%s, bytes=%u)",
++                                ts_io_strerror(rc), err_cqe.user_data, ts_io_strerror(err_cqe.status), err_cqe.bytes_read));
++                        }
++                    }
++
++                    // Straddle-safe aligned staging fallback for tiny/unaligned test slices or 8 KiB slices on 16 KiB pages
++                    if (!unaligned_jobs.empty()) {
++                        FILE * fallback_fp = nullptr;
++                        for (const auto & j : unaligned_jobs) {
++                            const uint64_t a_off = j.file_offset & ~(uint64_t)(align - 1u);
++                            const uint32_t skip  = (uint32_t)(j.file_offset - a_off);
++                            const uint64_t a_len = ts_align_up_u64((uint64_t) skip + j.length, (uint64_t) align);
++                            if (a_off + a_len <= fsize) {
++                                uint8_t * sbuf = ensure_straddle((size_t) a_len);
++                                ts_io_req_t r{};
++                                r.file_offset = a_off;
++                                r.dst         = sbuf;
++                                r.length      = (uint32_t) a_len;
++                                r.slab_index  = -1;
++                                r.user_data   = a_len;
++                                const int rc = ts_io_submit_async(io, &r, 1);
++                                if (rc != TS_IO_OK) {
++                                    throw std::runtime_error(format("TritSpeed pinned loader: straddle submit failed (%s)", ts_io_strerror(rc)));
++                                }
++                                ts_io_cqe_t cqe{};
++                                const int wrc = ts_io_wait_one(io, &cqe);
++                                if (wrc != TS_IO_OK || cqe.status != TS_IO_OK || cqe.bytes_read < skip + j.length) {
++                                    throw std::runtime_error(format("TritSpeed pinned loader: straddle wait failed (%s)", ts_io_strerror(cqe.status)));
++                                }
++                                std::memcpy(j.dst, sbuf + skip, j.length);
++                            } else {
++                                if (!fallback_fp) {
++                                    fallback_fp = std::fopen(ts.cold_moe_shard_paths.at(file_idx).c_str(), "rb");
++                                    if (!fallback_fp) {
++                                        throw std::runtime_error("TritSpeed pinned loader: failed to open shard for unaligned tail read");
++                                    }
++                                }
++                                if (std::fseek(fallback_fp, (long) j.file_offset, SEEK_SET) != 0 ||
++                                    std::fread(j.dst, 1, j.length, fallback_fp) != j.length) {
++                                    std::fclose(fallback_fp);
++                                    throw std::runtime_error("TritSpeed pinned loader: unaligned tail read failed");
++                                }
++                            }
++                        }
++                        if (fallback_fp) {
++                            std::fclose(fallback_fp);
++                        }
++                    }
++                };
++
++                // Build reverse lookup (il, half, gear, ploc) -> expert_id only when --ts-expert-crc is enabled
++                std::vector<int32_t> rev_eid;
++                uint64_t total_pin_read_bytes = 0;
++
++                constexpr size_t k_stream_stage_bytes = 64u * 1024u * 1024u;
++                for (const auto & task : pinned_tasks) {
++                    const size_t n_pin = task.src_locs->size();
++                    const size_t sb    = task.slice_bytes;
++                    const size_t total_t_bytes = n_pin * sb;
++                    ggml_backend_buffer_type_t t_buft = ggml_backend_buffer_get_type(task.tensor->buffer);
++                    const char * bname = t_buft ? ggml_backend_buft_name(t_buft) : "";
++                    const bool is_repack = (bname != nullptr && std::strcmp(bname, "CPU_REPACK") == 0);
++
++                    if (ts.expert_crc && ts.has_expert_crc) {
++                        rev_eid.assign(n_pin, -1);
++                        const auto & ploc_vec = (task.half == 0) ? ts.pinned_local_gu : ts.pinned_local_dn;
++                        const size_t base_idx = (size_t) task.il * (size_t) hparams.n_expert;
++                        for (int64_t e = 0; e < hparams.n_expert; ++e) {
++                            const int32_t pl = ploc_vec[base_idx + (size_t) e];
++                            if (pl >= 0 && (size_t) pl < n_pin) {
++                                // Match gear via pinned_base_map_i32
++                                const int32_t code = ts.pinned_base_map_i32[task.il][(size_t) task.half * hparams.n_expert + (size_t) e];
++                                const int gid = llama_ts_exp_map_i32_gid(code);
++                                if (ts.gear_id_to_slot[gid] == task.gear) {
++                                    rev_eid[(size_t) pl] = (int32_t) e;
++                                }
++                            }
++                        }
++                    }
++
++                    auto check_crc = [&](size_t pl, const uint8_t * ptr) {
++                        if (!ts.expert_crc || !ts.has_expert_crc) return;
++                        const int32_t eid = (pl < rev_eid.size()) ? rev_eid[pl] : -1;
++                        if (eid < 0) return;
++                        const size_t idx = (size_t) task.il * (size_t) hparams.n_expert + (size_t) eid;
++                        const uint32_t expect = (task.half == 0) ? ts.expert_crc_gu[idx] : ts.expert_crc_dn[idx];
++                        const uint32_t actual = ts_crc32c_hw(ptr, sb);
++                        if (actual != expect) {
++                            throw std::runtime_error(format(
++                                "TritSpeed --ts-expert-crc mismatch on pinned slice: blk.%d exp.%d half=%d (got 0x%08x, expected 0x%08x)",
++                                task.il, eid, task.half, actual, expect));
++                        }
++                    };
++
++                    if (is_repack) {
++                        // CPU_REPACK requires offset == 0 && size == ggml_nbytes(tensor)
++                        uint8_t * buf = ensure_stage(total_t_bytes);
++                        std::vector<read_job> jobs(n_pin);
++                        for (size_t p = 0; p < n_pin; ++p) {
++                            jobs[p].file_offset = task.base_offset + (uint64_t)(*task.src_locs)[p] * sb;
++                            jobs[p].dst         = buf + p * sb;
++                            jobs[p].length      = (uint32_t) sb;
++                        }
++                        exec_direct_jobs(task.file_idx, jobs);
++                        for (size_t p = 0; p < n_pin; ++p) {
++                            check_crc(p, buf + p * sb);
++                        }
++                        ggml_backend_tensor_set(task.tensor, buf, 0, total_t_bytes);
++                    } else {
++                        // Stream in compact <= 64 MiB aligned batches to keep peak startup RAM minimal on GB10
++                        const size_t slice_stride = (size_t) ts_align_up_u64((uint64_t) sb, (uint64_t) buf_align);
++                        const size_t batch_slices = std::max<size_t>(1u, std::min<size_t>(n_pin, std::max<size_t>(1u, k_stream_stage_bytes / slice_stride)));
++                        uint8_t * buf = ensure_stage(batch_slices * slice_stride);
++                        std::vector<read_job> jobs;
++                        jobs.reserve(batch_slices);
++                        for (size_t p0 = 0; p0 < n_pin; p0 += batch_slices) {
++                            const size_t cnt = std::min(batch_slices, n_pin - p0);
++                            jobs.resize(cnt);
++                            for (size_t j = 0; j < cnt; ++j) {
++                                jobs[j].file_offset = task.base_offset + (uint64_t)(*task.src_locs)[p0 + j] * sb;
++                                jobs[j].dst         = buf + j * slice_stride;
++                                jobs[j].length      = (uint32_t) sb;
++                            }
++                            exec_direct_jobs(task.file_idx, jobs);
++                            for (size_t j = 0; j < cnt; ++j) {
++                                const uint8_t * sptr = buf + j * slice_stride;
++                                check_crc(p0 + j, sptr);
++                                ggml_backend_tensor_set(task.tensor, sptr, (p0 + j) * sb, sb);
++                            }
++                        }
++                    }
++                    total_pin_read_bytes += total_t_bytes;
++                }
++
++                const double pin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin_start).count();
++                const double pin_gib = (double) total_pin_read_bytes / (1024.0 * 1024.0 * 1024.0);
++                LLAMA_LOG_INFO("%s: O_DIRECT loaded %.2f GiB of pinned experts in %.2f s (%.2f GiB/s, backend=%s, direct=%d, qd=%u)\n",
++                    __func__, pin_gib, pin_s, pin_s > 1e-6 ? pin_gib / pin_s : 0.0,
++                    io_backend_name.c_str(), all_direct ? 1 : 0, io_qd);
++            }
++
++            // Build full disk descriptors for ALL experts of all active offload layers & create ts_residency
++            std::vector<llama_ts_cold_expert_desc> all_descs(layers.size() * (size_t) hparams.n_expert);
++            for (size_t il = 0; il < layers.size(); ++il) {
++                if (il >= ts.offload_layer_flags.size() || ts.offload_layer_flags[il] == 0) {
++                    continue;
++                }
++                const auto & layer = layers[il];
++                GGML_ASSERT(layer.ffn_exp_map != nullptr);
++                const int64_t n_exp = layer.ffn_exp_map->ne[0];
++                std::vector<int16_t> raw_map((size_t)(2 * n_exp), 0);
++                ggml_backend_tensor_get(layer.ffn_exp_map, raw_map.data(), 0, raw_map.size() * sizeof(int16_t));
++                for (int64_t e = 0; e < n_exp; ++e) {
++                    const int16_t c0 = raw_map[e];
++                    const int16_t c1 = raw_map[n_exp + e];
++                    const int s0 = ts.gear_id_to_slot[(c0 >> 12) & 0x7];
++                    const int l0 = c0 & 0xFFF;
++                    const int s1 = ts.gear_id_to_slot[(c1 >> 12) & 0x7];
++                    const int l1 = c1 & 0xFFF;
++                    if (s0 < 0 || s0 >= LLAMA_TS_GEAR_COUNT || s1 < 0 || s1 >= LLAMA_TS_GEAR_COUNT) {
++                        throw std::runtime_error(format("blk.%zu.ffn_exp_map[%" PRId64 "] invalid gear id", il, e));
++                    }
++                    if (!ts.cold_gu_locs[il][s0].present || !ts.cold_dn_locs[il][s1].present) {
++                        if (ts.cold_tier == LLAMA_TS_COLD_TIER_TSES) {
++                            continue; // Stripped .tses v2 mode: residency engine resolves offsets from tses_path
++                        }
++                        throw std::runtime_error(format("blk.%zu.ffn_exp_map[%" PRId64 "] missing GGUF gear tensor", il, e));
++                    }
++                    if (l0 >= ts.cold_gu_locs[il][s0].n_experts || l1 >= ts.cold_dn_locs[il][s1].n_experts) {
++                        throw std::runtime_error(format("blk.%zu.ffn_exp_map[%" PRId64 "] offload expert slot out of range", il, e));
++                    }
++                    const auto & gl = ts.cold_gu_locs[il][s0];
++                    const auto & dl = ts.cold_dn_locs[il][s1];
++                    auto & d = all_descs[il * (size_t) hparams.n_expert + (size_t) e];
++                    d.layer_id    = (uint32_t) il;
++                    d.expert_id   = (uint32_t) e;
++                    d.gu_type     = gl.type;
++                    d.dn_type     = dl.type;
++                    d.gu_file_idx = gl.file_idx;
++                    d.dn_file_idx = dl.file_idx;
++                    d.gu_offset   = gl.base_offset + (uint64_t) l0 * gl.slice_bytes;
++                    d.dn_offset   = dl.base_offset + (uint64_t) l1 * dl.slice_bytes;
++                    d.gu_bytes    = gl.slice_bytes;
++                    d.dn_bytes    = dl.slice_bytes;
++                    d.valid       = true;
++                }
++            }
++
++            if (!residency_compute_dev && first_offload_il >= 0 && (size_t) first_offload_il < pimpl->dev_layer.size()) {
++                residency_compute_dev = pimpl->dev_layer.at((size_t) first_offload_il).dev;
++            }
++
++            llama_ts_residency_config rcfg{};
++            rcfg.cold_tier                  = (ts.cold_tier == LLAMA_TS_COLD_TIER_TSES) ? LLAMA_TS_COLD_TIER_TSES : LLAMA_TS_COLD_TIER_GGUF;
++            rcfg.n_layers                   = (uint32_t) layers.size();
++            rcfg.n_experts                  = hparams.n_expert;
++            rcfg.n_embd                     = hparams.n_embd;
++            rcfg.n_ff_exp                   = hparams.n_ff_exp(std::max(0, first_offload_il))
++                ? hparams.n_ff_exp(std::max(0, first_offload_il))
++                : (hparams.n_ff(std::max(0, first_offload_il)) / std::max<uint32_t>(hparams.n_expert_used(), 1u));
++            rcfg.n_expert_used              = hparams.n_expert_used();
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                rcfg.gear_ids[g] = -1;
++                for (int gid = 0; gid < 8; ++gid) {
++                    if (ts.gear_id_to_slot[gid] == g) {
++                        rcfg.gear_ids[g] = gid;
++                        break;
++                    }
++                }
++            }
++            rcfg.compute_dev                = residency_compute_dev;
++            rcfg.prefer_cpu_repack          = params.use_extra_bufts;
++#if defined(LLAMA_TS_HAVE_CPU_VEC_DOT) && LLAMA_TS_HAVE_CPU_VEC_DOT
++            rcfg.cpu_repack_slice_fn        = &ggml_cpu_ts_repack_slice;
++#endif
++            rcfg.pinned_bytes               = ts.offload_pinned_budget_bytes;
++            rcfg.expert_budget_bytes        = ts.offload_expert_budget_bytes;
++            rcfg.arena_budget_bytes         = ts.offload_arena_budget_bytes;
++            rcfg.pin_ratio                  = ts.pin_ratio;
++            rcfg.window_prefetch_min_tokens = (uint32_t) std::max(1, ts.window_prefetch_min_tokens);
++            rcfg.queue_depth                = (uint32_t) std::max(1, ts.direct_io_qd);
++            rcfg.expert_crc                 = ts.expert_crc;
++            rcfg.direct_io_telemetry        = ts.direct_io_telemetry;
++            rcfg.tses_path                  = ts.tses_path;
++            rcfg.flash_router_path          = ts.flash_router_path;
++            rcfg.usage_path                 = ts.expert_usage_path;
++            rcfg.usage_out_path             = ts.expert_usage_out_path;
++            rcfg.telemetry_json_path        = ts.offload_telemetry_json_path;
++            rcfg.model_name                 = name;
++            if (ts.has_model_router_digest) {
++                rcfg.model_digest           = ts.model_router_digest;
++            }
++            rcfg.shard_paths                = ts.cold_moe_shard_paths;
++            rcfg.experts                    = std::move(all_descs);
++            rcfg.pinned_local_gu            = ts.pinned_local_gu;
++            rcfg.pinned_local_dn            = ts.pinned_local_dn;
++            if (ts.has_expert_crc) {
++                rcfg.expected_crc_gu        = ts.expert_crc_gu;
++                rcfg.expected_crc_dn        = ts.expert_crc_dn;
++            }
++            if (ts.has_loaded_usage_profile) {
++                rcfg.preloaded_usage_profile = &ts.loaded_usage_profile;
++            }
++
++            ts_residency = llama_ts_expert_residency::create(rcfg);
++        }
++    }
++
+     auto alloc_typed_tensor = [&](ggml_type ttype, const char * tname, int64_t ne0, int64_t ne1,
+                                   const void * host_data, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
+         ggml_init_params init_p = {
+@@ -3484,6 +4808,31 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+             }
+         }
+     }
++    if (ts_residency) {
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (ggml_tensor * a_gu = ts_residency->arena_gu(g); a_gu && a_gu->buffer) {
++                auto bt = ts_normalize_buft(ggml_backend_buffer_get_type(a_gu->buffer));
++                if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(bt)) {
++                    active_bufts.insert(ts_normalize_buft(ggml_backend_dev_buffer_type(dev)));
++                }
++                active_bufts.insert(bt);
++            }
++            if (ggml_tensor * a_dn = ts_residency->arena_dn(g); a_dn && a_dn->buffer) {
++                auto bt = ts_normalize_buft(ggml_backend_buffer_get_type(a_dn->buffer));
++                if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(bt)) {
++                    active_bufts.insert(ts_normalize_buft(ggml_backend_dev_buffer_type(dev)));
++                }
++                active_bufts.insert(bt);
++            }
++        }
++    }
++    if (ts.offload_residency_enabled) {
++        for (size_t il = 0; il < ts.offload_layer_flags.size() && il < pimpl->dev_layer.size(); ++il) {
++            if (ts.offload_layer_flags[il] != 0 && pimpl->dev_layer[il].dev) {
++                active_bufts.insert(ts_normalize_buft(ggml_backend_dev_buffer_type(pimpl->dev_layer[il].dev)));
++            }
++        }
++    }
+     if (active_bufts.empty()) {
+         active_bufts.insert(ggml_backend_cpu_buffer_type());
+     }
+@@ -3528,6 +4877,15 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+             ggml_backend_tensor_get(layer.ffn_exp_map, raw_map.data(), 0, raw_map.size() * sizeof(int16_t));
+         }
+ 
++        const bool is_residency_offload_layer =
++                ts.offload_residency_enabled &&
++                il < ts.offload_layer_flags.size() &&
++                ts.offload_layer_flags[il] != 0;
++        if (is_residency_offload_layer) {
++            // Dynamic I32 exp_map is generated per layer by llama_ts_build_expert_fetch_op
++            continue;
++        }
++
+         const bool is_cold_layer =
+                 ts.cold_moe_enabled &&
+                 il < ts.cold_moe_layer_flags.size() &&
+@@ -3810,7 +5168,7 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+             ts.cold_moe->flash_router_loaded() ? 1 : 0);
+     }
+ 
+-    if (!no_alloc && arch == LLM_ARCH_QWEN4EXP && ts.cold_tier == LLAMA_TS_COLD_TIER_RAM) {
++    if (!no_alloc && ts.cold_tier == LLAMA_TS_COLD_TIER_RAM) {
+         LLAMA_LOG_INFO("%s: --ts-cold-tier ram expert placement: hot_layer=%zu tensors (%.2f MiB, vram_budget=%.3f GiB), ram_offloaded=%zu tensors (%.2f MiB on host/CPU RAM)\n",
+             __func__,
+             ts.ram_tier_hot_gpu_tensors,
+@@ -3890,9 +5248,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+     }
+ 
+     // P0-5: --ts-cold-tier ram offloads cold MoE expert gears (tq1_0 + any gear overflowing --ts-vram-expert-gb)
+-    // to host/pinned CPU RAM so -ngl 999 never OOMs discrete 12-16 GB GPUs!
+-    if (arch == LLM_ARCH_QWEN4EXP &&
+-        ts.cold_tier == LLAMA_TS_COLD_TIER_RAM &&
++    // to host/pinned CPU RAM so -ngl 999 never OOMs discrete 12-16 GB GPUs (arch-agnostic for all MoE models)!
++    if (ts.cold_tier == LLAMA_TS_COLD_TIER_RAM &&
+         !(flags & llama_model_loader::TENSOR_SKIP) &&
+         (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS ||
+          tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
+@@ -5122,6 +6479,14 @@ llama_model_params llama_model_default_params() {
+         /*.ts_prefill_layer_major             =*/ false,
+         /*.ts_direct_io_telemetry             =*/ false,
+         /*.ts_draft_lm_head_approx            =*/ false,
++        /*.ts_expert_budget_gb                =*/ 0.0f,
++        /*.ts_arena_gb                        =*/ 0.0f,
++        /*.ts_pin_ratio                       =*/ -1.0f,
++        /*.ts_window_prefetch_min_tokens      =*/ 256,
++        /*.ts_expert_crc                      =*/ false,
++        /*.ts_expert_usage_path               =*/ nullptr,
++        /*.ts_expert_usage_out_path           =*/ nullptr,
++        /*.ts_offload_telemetry_json_path     =*/ nullptr,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index b393428..ba2ac2f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -5,6 +5,7 @@
+ #include "llama-graph.h"
+ #include "llama-hparams.h"
+ #include "llama-memory.h"
++#include "llama-ts-residency.h"
+ #include "llama-ts-runtime.h"
+ #include "llama-ts-svd-lmhead.h"
+ #include "llama-vocab.h"
+@@ -914,6 +915,41 @@ struct llama_tritspeed_v2 {
+     std::vector<float>                                           rot_in_signs_host;
+     std::vector<float>                                           rot_mid_signs_host;
+     std::shared_ptr<llama_ts_cold_moe_engine>                    cold_moe;
++
++    // GPU-fused SSD Expert Offloading (pinned subset + S3-FIFO / layer-window residency engine)
++    float       expert_budget_gb           = 0.0f;
++    float       arena_gb                   = 0.0f;
++    float       pin_ratio                  = -1.0f;
++    int32_t     window_prefetch_min_tokens = 256;
++    bool        expert_crc                 = false;
++    std::string expert_usage_path;
++    std::string expert_usage_out_path;
++    std::string offload_telemetry_json_path;
++    bool        legacy_cpu_cold_op         = false;
++
++    // Deterministic per-pass offload plan (reset at start of load_tensors for both no_alloc & alloc)
++    bool                                                                  offload_residency_enabled   = false;
++    bool                                                                  offload_plan_computed       = false;
++    uint64_t                                                              offload_expert_budget_bytes = 0;
++    uint64_t                                                              offload_pinned_budget_bytes = 0;
++    uint64_t                                                              offload_arena_budget_bytes  = 0;
++    std::vector<uint8_t>                                                  offload_layer_flags;
++    std::vector<uint32_t>                                                 offload_moe_block_indices;
++    std::vector<std::array<std::vector<int32_t>, LLAMA_TS_GEAR_COUNT>>    pinned_gu_src_locs;
++    std::vector<std::array<std::vector<int32_t>, LLAMA_TS_GEAR_COUNT>>    pinned_dn_src_locs;
++    std::vector<std::array<int32_t, LLAMA_TS_GEAR_COUNT>>                 n_pinned_gu;
++    std::vector<std::array<int32_t, LLAMA_TS_GEAR_COUNT>>                 n_pinned_dn;
++    std::vector<int32_t>                                                  pinned_local_gu; // [n_layers * n_expert], -1 = cold
++    std::vector<int32_t>                                                  pinned_local_dn; // [n_layers * n_expert], -1 = cold
++    std::vector<std::vector<int32_t>>                                     pinned_base_map_i32; // [il] -> [2 * n_expert]
++    std::vector<std::pair<uint32_t, uint32_t>>                            warm_arena_list;
++    std::vector<uint32_t>                                                 expert_crc_gu;
++    std::vector<uint32_t>                                                 expert_crc_dn;
++    bool                                                                  has_expert_crc              = false;
++    std::array<uint8_t, 32>                                               model_router_digest{};
++    bool                                                                  has_model_router_digest     = false;
++    llama_ts_usage_profile                                                loaded_usage_profile;
++    bool                                                                  has_loaded_usage_profile    = false;
+ };
+ 
+ struct llama_rope_params {
+@@ -948,6 +984,7 @@ struct llama_model {
+     llama_hadamard hdmd;
+ 
+     llama_tritspeed_v2 ts;
++    std::shared_ptr<llama_ts_expert_residency> ts_residency;
+ 
+     llama_x1_draft_head x1_dh;
+ 
+@@ -1272,8 +1309,19 @@ struct llama_model_base : public llama_model {
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard(bool no_alloc = false);
+ 
+-    // helpers: TritSpeed v2 metadata, sign verification, Hadamard replication & exp_map tables
++    // helpers: TritSpeed v2 metadata, sign verification, Hadamard replication, exp_map & pinned-subset SSD offload
+     void load_hparams_tritspeed(llama_model_loader & ml);
++    void load_ts_rot_signs(llama_model_loader & ml, int flags = 0);
++    bool load_ts_split_gear_layer(
++            llama_model_loader & ml,
++            llama_layer & layer,
++            int il,
++            int64_t n_embd_in,
++            int64_t n_ff_exp,
++            int64_t n_expert,
++            int flags,
++            bool is_mtp_layer = false);
++    void plan_ts_offload_residency(llama_model_loader & ml);
+     void load_tensors_tritspeed(bool no_alloc = false);
+ 
+     // helper: build optional vocab-shortlisted MTP draft head (X1_DRAFT_VOCAB)
+diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
+index 1d8c8d7..33ef5b5 100644
+--- a/src/models/glm5-next.cpp
++++ b/src/models/glm5-next.cpp
+@@ -73,6 +73,9 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+ 
++    // Optional TritSpeed v2 explicit I8 rotation signs (shared helper across MoE archs)
++    load_ts_rot_signs(ml);
++
+     for (int i = 0; i < n_layer_all; ++i) {
+         auto & layer = layers[i];
+ 
+@@ -163,9 +166,11 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
+             layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, flags);
+             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, flags);
+ 
+-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
+-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, flags);
+-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
++            if (!load_ts_split_gear_layer(ml, layer, i, n_embd, n_ff_exp, n_expert, flags, is_nextn)) {
++                layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
++                layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, flags);
++                layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, flags);
++            }
+ 
+             layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, flags);
+             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {        n_ff_exp * n_expert_shared, n_embd}, flags);
+@@ -527,6 +532,133 @@ ggml_tensor * llama_model_glm5_next::graph::build_hc_post(
+     return out;
+ }
+ 
++// GLM5-Next routed MoE builder: seamlessly supports TritSpeed split-gear + SSD residency offload
++// (with exact GLM sigmoid + e_score_correction_bias + optional groups + norm_topk_prob + routed_scaling_factor + swiglu_limit)
++// while falling back transparently to stock build_moe_ffn for standard GLM GGUFs.
++static ggml_tensor * glm5_next_build_moe_ffn(
++        const llm_graph_context & gctx,
++        ggml_tensor *             cur,
++        const llama_layer &       layer,
++        int                       il) {
++    const auto & hparams = gctx.hparams;
++    const bool use_ts_split_gear =
++            layer.ffn_exp_map != nullptr ||
++            (gctx.model.ts_residency != nullptr && gctx.model.ts_residency->is_layer_active((uint32_t) il));
++
++    if (!use_ts_split_gear) {
++        return gctx.build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                layer.ffn_up_exps,
++                layer.ffn_gate_exps,
++                layer.ffn_down_exps,
++                layer.ffn_exp_probs_b,
++                gctx.n_expert, gctx.n_expert_used,
++                LLM_FFN_SILU, hparams.expert_weights_norm,
++                hparams.expert_weights_scale,
++                (llama_expert_gating_func_type) hparams.expert_gating_func,
++                il);
++    }
++
++    ggml_context * ctx0 = gctx.ctx0;
++    ggml_cgraph  * gf   = gctx.gf;
++    const int64_t n_tokens_cur  = cur->ne[1];
++    const int64_t n_expert      = gctx.n_expert;
++    const int64_t n_expert_used = gctx.n_expert_used;
++    const auto gating_op = (llama_expert_gating_func_type) hparams.expert_gating_func;
++
++    // 1. Router logits & gating probabilities on UNROTATED input `cur`
++    ggml_tensor * logits = gctx.build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
++    gctx.cb(logits, "ffn_moe_logits", il);
++
++    ggml_tensor * probs = nullptr;
++    switch (gating_op) {
++        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
++            probs = ggml_soft_max(ctx0, logits);
++            break;
++        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
++            probs = ggml_sigmoid(ctx0, logits);
++            break;
++        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
++            probs = logits;
++            break;
++        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
++            probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits));
++            break;
++        default:
++            GGML_ABORT("glm5-next: unsupported expert_gating_func");
++    }
++    gctx.cb(probs, "ffn_moe_probs", il);
++
++    // 2. Auxiliary-loss-free bias (`e_score_correction_bias`); unbiased `probs` kept for weights
++    ggml_tensor * selection_probs = probs;
++    if (layer.ffn_exp_probs_b != nullptr) {
++        selection_probs = ggml_add(ctx0, probs, layer.ffn_exp_probs_b);
++        gctx.cb(selection_probs, "ffn_moe_probs_biased", il);
++    }
++
++    // 3. Optional grouped top-K masking (`n_expert_groups > 1`, exact match to build_moe_ffn)
++    if (hparams.n_expert_groups > 1 && n_tokens_cur > 0) {
++        const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
++        ggml_tensor * selection_groups = ggml_reshape_3d(ctx0, selection_probs, n_exp_per_group, hparams.n_expert_groups, n_tokens_cur);
++        ggml_tensor * group_scores = ggml_argsort_top_k(ctx0, selection_groups, 2);
++        group_scores = ggml_get_rows(ctx0,
++                ggml_reshape_4d(ctx0, selection_groups, 1, selection_groups->ne[0], selection_groups->ne[1], selection_groups->ne[2]),
++                group_scores);
++        group_scores = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2], group_scores->ne[3]));
++        group_scores = ggml_reshape_2d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2]);
++
++        ggml_tensor * expert_groups = ggml_argsort_top_k(ctx0, group_scores, hparams.n_group_used);
++        gctx.cb(expert_groups, "ffn_moe_group_topk", il);
++
++        selection_probs = ggml_get_rows(ctx0, selection_groups, expert_groups);
++        selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups);
++        selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens_cur);
++        gctx.cb(selection_probs, "ffn_moe_probs_masked", il);
++    }
++
++    // 4. Top-K selection & weight gather/normalization/scaling (routed_scaling_factor = 2.5)
++    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
++    gctx.cb(selected_experts, "ffn_moe_topk", il);
++
++    ggml_tensor * probs_3d = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens_cur);
++    ggml_tensor * weights  = ggml_get_rows(ctx0, probs_3d, selected_experts); // [1, n_expert_used, n_tokens]
++    gctx.cb(weights, "ffn_moe_weights", il);
++
++    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens_cur);
++        weights = ggml_soft_max(ctx0, weights);
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
++        gctx.cb(weights, "ffn_moe_weights_softmax", il);
++    }
++
++    if (hparams.expert_weights_norm) {
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens_cur);
++        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
++        gctx.cb(weights_sum, "ffn_moe_weights_sum", il);
++        if (hparams.expert_weights_norm_eps > 0.0f) {
++            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
++        } else {
++            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
++        }
++        gctx.cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
++        weights = ggml_div(ctx0, weights, weights_sum);
++        gctx.cb(weights, "ffn_moe_weights_norm", il);
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
++    }
++
++    if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
++        weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
++        gctx.cb(weights, "ffn_moe_weights_scaled", il);
++    }
++    ggml_build_forward_expand(gf, weights);
++
++    // 5. Shared TritSpeed split-gear + SSD residency MoE with GLM SwiGLU clamp (e.g. 10.0f)
++    const float swiglu_limit = (il >= 0 && (size_t) il < hparams.swiglu_clamp_exp.size())
++        ? hparams.swiglu_clamp_exp[il]
++        : 0.0f;
++    return gctx.build_ts_moe(cur, selected_experts, weights, il, swiglu_limit);
++}
++
+ // construct the graph helpers without building the trunk, so graph_mtp can reuse them
+ llama_model_glm5_next::graph::graph(const llm_graph_params & params, no_build) :
+     llm_build_delta_net_base(params) {
+@@ -614,17 +746,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+     cb(cur, "mtp_ffn_norm", il);
+ 
+-    ggml_tensor * moe_out = build_moe_ffn(cur,
+-            layer.ffn_gate_inp,
+-            layer.ffn_up_exps,
+-            layer.ffn_gate_exps,
+-            layer.ffn_down_exps,
+-            layer.ffn_exp_probs_b,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, hparams.expert_weights_norm,
+-            hparams.expert_weights_scale,
+-            (llama_expert_gating_func_type) hparams.expert_gating_func,
+-            il);
++    ggml_tensor * moe_out = glm5_next_build_moe_ffn(*this, cur, layer, il);
+     cb(moe_out, "mtp_ffn_moe_out", il);
+ 
+     ggml_tensor * ffn_shexp = build_ffn(cur,
+@@ -735,17 +857,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
+                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
+-            ggml_tensor * moe_out = build_moe_ffn(cur,
+-                    layer.ffn_gate_inp,
+-                    layer.ffn_up_exps,
+-                    layer.ffn_gate_exps,
+-                    layer.ffn_down_exps,
+-                    layer.ffn_exp_probs_b,
+-                    n_expert, n_expert_used,
+-                    LLM_FFN_SILU, hparams.expert_weights_norm,
+-                    hparams.expert_weights_scale,
+-                    (llama_expert_gating_func_type) hparams.expert_gating_func,
+-                    il);
++            ggml_tensor * moe_out = glm5_next_build_moe_ffn(*this, cur, layer, il);
+             cb(moe_out, "ffn_moe_out", il);
+ 
+             ggml_tensor * ffn_shexp = build_ffn(cur,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f67b4a2..add5c4e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -715,16 +715,6 @@ struct ts_ple_tsv5_reader {
+     }
+ };
+ 
+-static ggml_backend_buffer_type_t qwen4_ts_norm_buft(ggml_backend_buffer_type_t buft) {
+-    if (!buft) return ggml_backend_cpu_buffer_type();
+-    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+-            return ggml_backend_dev_buffer_type(dev);
+-        }
+-    }
+-    return buft;
+-}
+-
+ } // namespace
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+@@ -904,23 +894,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     const int trunk_flags = nf.trunk;
+     const int mtp_flags   = nf.mtp;
+ 
+-    // Reset --ts-cold-tier ram budget accounting cleanly per load_tensors pass (no_alloc & alloc)
+-    ts.ram_tier_hot_gpu_bytes   = 0;
+-    ts.ram_tier_offload_bytes   = 0;
+-    ts.ram_tier_hot_gpu_tensors = 0;
+-    ts.ram_tier_offload_tensors = 0;
+-    {
+-        float budget_gb = ts.vram_expert_gb;
+-#if defined(__APPLE__)
+-        if (ts.metal_expert_gb > 0.0f) {
+-            budget_gb = ts.metal_expert_gb;
+-        }
+-#endif
+-        ts.ram_tier_vram_budget_bytes = (budget_gb > 0.0f)
+-            ? static_cast<uint64_t>(static_cast<double>(budget_gb) * 1024.0 * 1024.0 * 1024.0)
+-            : 0u;
+-    }
+-
+     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+ 
+     // there is no output_norm: the final hyper-connection mixer carries it
+@@ -934,13 +907,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+     }
+ 
+-    // Optional TritSpeed v2 explicit I8 rotation signs & PLE rotation tensors (in Shard 1)
+-    if (const auto * w_in = ml.get_weight(tn(LLM_TENSOR_TS_ROT_IN_SIGNS).str().c_str())) {
+-        ts.rot_in_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_IN_SIGNS), { w_in->tensor->ne[0] }, 0);
+-    }
+-    if (const auto * w_mid = ml.get_weight(tn(LLM_TENSOR_TS_ROT_MID_SIGNS).str().c_str())) {
+-        ts.rot_mid_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_MID_SIGNS), { w_mid->tensor->ne[0] }, 0);
+-    }
++    // Optional TritSpeed v2 explicit I8 rotation signs (shared helper across MoE archs)
++    load_ts_rot_signs(ml);
+ 
+     // flat [ple_head_dim, n_rows] gather target
+     if (hparams.ple_n_heads > 0) {
+@@ -1124,136 +1092,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+ 
+-        const std::string exp_map_name = tn(LLM_TENSOR_FFN_EXP_MAP, il).str();
+-        if (const auto * w_em = ml.get_weight(exp_map_name.c_str())) {
+-            // TritSpeed v2 split_gear_fused routed experts (TQ1_0 / TS_LM9 / TS_LM16, or the true-ternary
+-            // TS_PTQ1_0 / TS_PTQ2_0 gears, which take slots 0 and 1), supporting W_gu >= 1. A slot's tensors may
+-            // carry any of its names; the tensor type is what MUL_MAT_ID runs (the fused 3-gear path checks types).
+-            static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][2] = {
+-                { "tq1_0", "ptq1_0" },
+-                { "lm9",   "ptq2_0" },
+-                { "lm16",  nullptr  },
+-            };
+-            // per slot and per projection: the name present (gate_up and down may use different names of one slot)
+-            const char * k_gu_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
+-            const char * k_dn_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
+-            bool ptq_present = false;
+-            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                for (int proj = 0; proj < 2; ++proj) {
+-                    const llm_tensor t = proj == 0 ? LLM_TENSOR_FFN_GATE_UP_EXPS : LLM_TENSOR_FFN_DOWN_EXPS;
+-                    int n_named = 0;
+-                    for (int alt = 0; alt < 2 && k_slot_sufs[g][alt] != nullptr; ++alt) {
+-                        const char * suf = k_slot_sufs[g][alt];
+-                        if (const auto * w = ml.get_weight(tn(t, suf, il).str().c_str())) {
+-                            (proj == 0 ? k_gu_sufs : k_dn_sufs)[g] = suf;
+-                            ++n_named;
+-                            ptq_present = ptq_present || w->tensor->type == GGML_TYPE_TS_PTQ1_0 ||
+-                                                         w->tensor->type == GGML_TYPE_TS_PTQ2_0;
+-                        }
+-                    }
+-                    if (n_named > 1) {
+-                        throw std::runtime_error(format("blk.%d split_gear_fused: the %s tensor of gear slot %d is present under two names",
+-                                                        il, proj == 0 ? "gate_up" : "down", g));
+-                    }
+-                }
+-            }
+-            const int64_t n_map_rows  = w_em->tensor->ne[1];
+-            const int64_t n_gu_slices = n_map_rows - 1;
+-            if (n_map_rows < 2 || ((2 * n_ff_exp) % n_gu_slices) != 0) {
+-                throw std::runtime_error(format(
+-                    "blk.%d %s invalid ne[1]=%" PRId64 " for 2*n_ff_exp=%" PRId64,
+-                    il, exp_map_name.c_str(), n_map_rows, 2 * n_ff_exp));
+-            }
+-            if (ptq_present && n_map_rows != 2) {
+-                // only the fused 3-gear op handles W_gu > 1, and it runs TQ1_0 / TS_LM9 / TS_LM16 only
+-                throw std::runtime_error(format(
+-                    "blk.%d split_gear_fused: TS_PTQ1_0 / TS_PTQ2_0 gears need one gate_up slice (%s ne[1] = 2), got %" PRId64,
+-                    il, exp_map_name.c_str(), n_map_rows));
+-            }
+-            const int64_t gu_slice_rows = (2 * n_ff_exp) / n_gu_slices;
+-            layer.ffn_exp_map = create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, il), { n_expert, n_map_rows }, flags);
+-
+-            const bool use_cold_moe =
+-                    !(flags & TENSOR_SKIP) &&
+-                    (ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF || ts.cold_tier == LLAMA_TS_COLD_TIER_TSES);
+-            if (use_cold_moe) {
+-                if (ts.cold_moe_layer_flags.size() < layers.size()) {
+-                    ts.cold_moe_layer_flags.resize(layers.size(), 0);
+-                    ts.cold_gu_locs.resize(layers.size());
+-                    ts.cold_dn_locs.resize(layers.size());
+-                }
+-                ts.cold_moe_enabled         = true;
+-                ts.cold_moe_layer_flags[il] = 1;
+-            }
+-
+-            auto register_shard_path = [&](uint16_t fidx) -> uint32_t {
+-                GGML_ASSERT(fidx < ml.files.size() && ml.files[fidx] != nullptr);
+-                const std::string spath = ml.files[fidx]->path();
+-                for (uint32_t i = 0; i < (uint32_t) ts.cold_moe_shard_paths.size(); ++i) {
+-                    if (ts.cold_moe_shard_paths[i] == spath) return i;
+-                }
+-                ts.cold_moe_shard_paths.push_back(spath);
+-                return (uint32_t) (ts.cold_moe_shard_paths.size() - 1u);
+-            };
+-
+-            const int exp_flags = use_cold_moe ? (flags | TENSOR_SKIP) : flags;
+-            int64_t total_gu = 0;
+-            int64_t total_dn = 0;
+-            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gu_sufs[g], il);
+-                const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_dn_sufs[g], il);
+-                if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
+-                    const int64_t ne_g = w_gu->tensor->ne[2];
+-                    if (use_cold_moe) {
+-                        const size_t total_b = ggml_nbytes(w_gu->tensor);
+-                        if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
+-                            throw std::runtime_error(format(
+-                                "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
+-                                il, tn_gu.str().c_str(), total_b, ne_g));
+-                        }
+-                        auto & loc = ts.cold_gu_locs[il][g];
+-                        loc.file_idx    = register_shard_path(w_gu->idx);
+-                        loc.base_offset = (uint64_t) w_gu->offs;
+-                        loc.slice_bytes = (uint32_t) (total_b / (size_t) ne_g);
+-                        loc.n_experts   = ne_g;
+-                        loc.type        = w_gu->tensor->type;
+-                        loc.present     = true;
+-                    }
+-                    layer.ffn_gate_up_exps_ts[g] = create_tensor(tn_gu, { n_embd, gu_slice_rows, ne_g }, exp_flags);
+-                    total_gu += ne_g;
+-                }
+-                if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
+-                    const int64_t ne_g = w_dn->tensor->ne[2];
+-                    if (use_cold_moe) {
+-                        const size_t total_b = ggml_nbytes(w_dn->tensor);
+-                        if (ne_g <= 0 || (total_b % (size_t) ne_g) != 0 || (total_b / (size_t) ne_g) > UINT32_MAX) {
+-                            throw std::runtime_error(format(
+-                                "blk.%d %s invalid split-gear slice geometry: nbytes=%zu ne[2]=%" PRId64,
+-                                il, tn_dn.str().c_str(), total_b, ne_g));
+-                        }
+-                        auto & loc = ts.cold_dn_locs[il][g];
+-                        loc.file_idx    = register_shard_path(w_dn->idx);
+-                        loc.base_offset = (uint64_t) w_dn->offs;
+-                        loc.slice_bytes = (uint32_t) (total_b / (size_t) ne_g);
+-                        loc.n_experts   = ne_g;
+-                        loc.type        = w_dn->tensor->type;
+-                        loc.present     = true;
+-                    }
+-                    layer.ffn_down_exps_ts[g] = create_tensor(tn_dn, { n_ff_exp, n_embd, ne_g }, exp_flags);
+-                    total_dn += ne_g;
+-                }
+-            }
+-            if (!(flags & TENSOR_SKIP)) {
+-                const bool allow_stripped_tses =
+-                        (ts.cold_tier == LLAMA_TS_COLD_TIER_TSES && total_gu == 0 && total_dn == 0);
+-                const int64_t expected_gu = n_expert * n_gu_slices;
+-                if (!allow_stripped_tses && (total_gu <= 0 || total_gu > expected_gu || total_dn <= 0 || total_dn > n_expert)) {
+-                    throw std::runtime_error(format(
+-                        "blk.%d split_gear_fused expert/slice count out of bounds: gate_up=%" PRId64 " (max %" PRId64 "), down=%" PRId64 " (max %" PRId64 ")",
+-                        il, total_gu, expected_gu, total_dn, n_expert));
+-                }
+-            }
+-        } else {
++        if (!load_ts_split_gear_layer(ml, layer, il, n_embd, n_ff_exp, n_expert, flags, il >= n_layer)) {
+             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+             create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+         }
+@@ -2393,307 +2232,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         cb(weights, "ffn_moe_weights_norm", il);
+         ggml_build_forward_expand(gf, weights);
+ 
+-        const bool is_cold_layer =
+-                model.ts.cold_moe_enabled &&
+-                (size_t) il < model.ts.cold_moe_layer_flags.size() &&
+-                model.ts.cold_moe_layer_flags[il] != 0;
+-
+-        if (is_cold_layer) {
+-            // Global S3-FIFO cold-expert streaming (2-SQE GGUF or 1-SQE .tses v2) + Layer-Major Prefill
+-            if (!res->ts_rt_ws) {
+-                res->ts_rt_ws = llama_ts_cold_moe_engine::create_workspace();
+-            }
+-            auto op_ctx = std::make_unique<llama_ts_s3fifo_moe_op_ctx>();
+-            op_ctx->engine   = model.ts.cold_moe.get();
+-            op_ctx->ws       = res->ts_rt_ws.get();
+-            op_ctx->layer_id = (uint32_t) il;
+-            llama_ts_s3fifo_moe_op_ctx * op_ctx_raw = op_ctx.get();
+-            res->ts_moe_op_ctxs.push_back(std::move(op_ctx));
+-
+-            ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+-            ggml_tensor * sel_c = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+-            ggml_tensor * wgt_c = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+-            ggml_tensor * moe_args[3] = { cur_c, sel_c, wgt_c };
+-            moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens_cur, 1, 1,
+-                    moe_args, 3, llama_ts_s3fifo_moe_custom_op, 1, op_ctx_raw);
+-            cb(moe_out, "ffn_moe_out", il);
+-        } else {
+-        // Resolve layer's active backend buffer type for replicated rotation signs/Hadamard
+-        ggml_backend_buffer_type_t layer_buft = ggml_backend_cpu_buffer_type();
+-        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-            if (layer.ffn_gate_up_exps_ts[g] && layer.ffn_gate_up_exps_ts[g]->buffer) {
+-                layer_buft = qwen4_ts_norm_buft(ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer));
+-                break;
+-            }
+-        }
+-
+-        // 2. Apply R_in (e.g. R2048) ONCE per layer: SIGN FLIP FIRST, strictly FP32 FWHT
+-        ggml_tensor * cur_rot = cur;
+-        if (!model.ts.rot_in_signs_f32.empty()) {
+-            auto it_in_s = model.ts.rot_in_signs_f32.find(layer_buft);
+-            auto it_in_h = model.ts.rot_in_hadamard.find(layer_buft);
+-            ggml_tensor * rot_in_s = (it_in_s != model.ts.rot_in_signs_f32.end())
+-                ? it_in_s->second : model.ts.rot_in_signs_f32.begin()->second;
+-            ggml_tensor * rot_in_h = (it_in_h != model.ts.rot_in_hadamard.end())
+-                ? it_in_h->second : model.ts.rot_in_hadamard.begin()->second;
+-            GGML_ASSERT(rot_in_s != nullptr && rot_in_h != nullptr);
+-            const int64_t rdim = rot_in_s->ne[0];
+-            GGML_ASSERT(n_embd % rdim == 0);
+-            ggml_tensor * x = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
+-            x = ggml_reshape_2d(ctx0, x, rdim, (n_embd / rdim) * n_tokens_cur);
+-            x = ggml_mul(ctx0, x, rot_in_s);                 // sign flip FIRST (FP32)
+-            x = llama_mul_mat_hadamard(ctx0, x, rot_in_h);   // FWHT_d / sqrt(d) (FP32)
+-            cur_rot = ggml_reshape_2d(ctx0, x, n_embd, n_tokens_cur);
+-            cb(cur_rot, "ffn_moe_rot_in", il);
+-        }
+-        cur_rot = ggml_reshape_3d(ctx0, cur_rot, n_embd, 1, n_tokens_cur);
+-
+-        // Flatten selected_experts once for per-gear map lookup
+-        ggml_tensor * sel_cont = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+-
+-        // Check if single-launch 3-gear MoE (GGML_OP_TS_MOE_3GEAR) is available on this layer's device (GPU or CPU)
+-        bool use_moe_3gear = false;
+-        ggml_tensor * w_gu_any = nullptr;
+-        ggml_tensor * w_dn_any = nullptr;
+-        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-            if (!w_gu_any && layer.ffn_gate_up_exps_ts[g]) w_gu_any = layer.ffn_gate_up_exps_ts[g];
+-            if (!w_dn_any && layer.ffn_down_exps_ts[g])    w_dn_any = layer.ffn_down_exps_ts[g];
+-        }
+-        if (ggml_ts_moe_3gear_enabled() &&
+-            layer.ffn_exp_map_dev != nullptr && layer.ffn_exp_map_dev->buffer != nullptr &&
+-            w_gu_any != nullptr && w_dn_any != nullptr &&
+-            (w_gu_any->ne[0] % 256 == 0) && (w_dn_any->ne[0] % 256 == 0)) {
+-            ggml_backend_dev_t layer_dev = ggml_backend_buft_get_device(layer_buft);
+-            if (layer_dev == nullptr && ggml_backend_buft_is_host(layer_buft)) {
+-                layer_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+-            }
+-            if (layer_dev != nullptr) {
+-                const bool is_cpu_dev = (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+-                auto same_dev_buft = [&](ggml_backend_buffer_t buf) -> bool {
+-                    if (!buf) return false;
+-                    ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(buf);
+-                    if (is_cpu_dev) {
+-                        ggml_backend_dev_t d = ggml_backend_buft_get_device(bt);
+-                        return (d == layer_dev) || ggml_backend_buft_is_host(bt);
+-                    }
+-                    return qwen4_ts_norm_buft(bt) == layer_buft;
+-                };
+-                bool all_same_buft = same_dev_buft(layer.ffn_exp_map_dev->buffer);
+-                auto valid_gear_type = [](int g, ggml_type t) -> bool {
+-                    if (g == 0) return t == GGML_TYPE_TQ1_0 || t == GGML_TYPE_TS_PTQ1_0;
+-                    if (g == 1) return t == GGML_TYPE_TS_LM9 || t == GGML_TYPE_TS_TQ2_0 || t == GGML_TYPE_TS_PTQ2_0;
+-                    if (g == 2) return t == GGML_TYPE_TS_LM16;
+-                    return false;
+-                };
+-                for (int g = 0; g < LLAMA_TS_GEAR_COUNT && all_same_buft; ++g) {
+-                    if (layer.ffn_gate_up_exps_ts[g]) {
+-                        if (!layer.ffn_gate_up_exps_ts[g]->buffer ||
+-                            !valid_gear_type(g, layer.ffn_gate_up_exps_ts[g]->type) ||
+-                            !same_dev_buft(layer.ffn_gate_up_exps_ts[g]->buffer)) {
+-                            all_same_buft = false;
+-                        }
+-                    }
+-                    if (layer.ffn_down_exps_ts[g]) {
+-                        if (!layer.ffn_down_exps_ts[g]->buffer ||
+-                            !valid_gear_type(g, layer.ffn_down_exps_ts[g]->type) ||
+-                            !same_dev_buft(layer.ffn_down_exps_ts[g]->buffer)) {
+-                            all_same_buft = false;
+-                        }
+-                    }
+-                }
+-                if (all_same_buft) {
+-                    // Lightweight backend support probe (zero graph allocation)
+-                    ggml_tensor probe = {};
+-                    probe.type = GGML_TYPE_F32;
+-                    probe.op   = GGML_OP_TS_MOE_3GEAR;
+-                    probe.ne[0] = (layer.ffn_exp_map_dev->ne[1] - 1) * w_gu_any->ne[1];
+-                    probe.ne[1] = n_expert_used;
+-                    probe.ne[2] = n_tokens_cur;
+-                    probe.ne[3] = 1;
+-                    int32_t p_mask = 0;
+-                    for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                        if (layer.ffn_gate_up_exps_ts[g]) p_mask |= (1 << g);
+-                    }
+-                    probe.src[0] = layer.ffn_gate_up_exps_ts[0] ? layer.ffn_gate_up_exps_ts[0] : w_gu_any;
+-                    probe.src[1] = layer.ffn_gate_up_exps_ts[1] ? layer.ffn_gate_up_exps_ts[1] : w_gu_any;
+-                    probe.src[2] = layer.ffn_gate_up_exps_ts[2] ? layer.ffn_gate_up_exps_ts[2] : w_gu_any;
+-                    probe.src[3] = layer.ffn_exp_map_dev;
+-                    probe.src[4] = cur_rot;
+-                    probe.src[5] = sel_cont;
+-                    probe.op_params[0] = GGML_TS_MOE_3GEAR_GATE_UP;
+-                    probe.op_params[4] = p_mask;
+-                    use_moe_3gear = ggml_backend_dev_supports_op(layer_dev, &probe);
+-                }
+-            }
+-        }
+-
+-        if (use_moe_3gear) {
+-            // Resolve dynamic gear IDs from tritspeed.exp_map_gear_ids (default: 0=tq1_0, 1=lm9, 2=lm16)
+-            int32_t gid_tq1 = -1, gid_lm9 = -1, gid_lm16 = -1;
+-            for (int gid = 0; gid < 8; ++gid) {
+-                if (model.ts.gear_id_to_slot[gid] == 0 && gid_tq1  < 0) gid_tq1  = gid;
+-                if (model.ts.gear_id_to_slot[gid] == 1 && gid_lm9  < 0) gid_lm9  = gid;
+-                if (model.ts.gear_id_to_slot[gid] == 2 && gid_lm16 < 0) gid_lm16 = gid;
+-            }
+-
+-            // 3. Single-launch 3-gear gate_up projection (0 empty CTAs, 0 3-way ADD buffers, W_gu >= 1)
+-            ggml_tensor * cur_rot_c = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
+-            ggml_tensor * gate_up = ggml_ts_moe_3gear_gate_up(
+-                ctx0,
+-                layer.ffn_gate_up_exps_ts[0],
+-                layer.ffn_gate_up_exps_ts[1],
+-                layer.ffn_gate_up_exps_ts[2],
+-                layer.ffn_exp_map_dev,
+-                cur_rot_c,
+-                sel_cont,
+-                gid_tq1, gid_lm9, gid_lm16);
+-            cb(gate_up, "ffn_moe_gate_up", il);
+-
+-            // 4+5. Zero-barrier fused SwiGLU + optional signs + R256/R512 FWHT (or fallback if other rdim / unrotated)
+-            const int64_t n_ff_e = gate_up->ne[0] / 2;
+-            ggml_tensor * mid_rot = nullptr;
+-            if (!model.ts.rot_mid_signs_f32.empty()) {
+-                auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
+-                ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
+-                    ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
+-                GGML_ASSERT(rot_mid_s != nullptr);
+-                bool use_swiglu_r256 = (rot_mid_s->ne[0] == 128 || rot_mid_s->ne[0] == 256 || rot_mid_s->ne[0] == 512) &&
+-                                       (n_ff_e % rot_mid_s->ne[0] == 0);
+-                if (use_swiglu_r256 && rot_mid_s->ne[0] == 128) {
+-                    ggml_backend_dev_t sw_dev = ggml_backend_buft_get_device(layer_buft);
+-                    if (sw_dev == nullptr && ggml_backend_buft_is_host(layer_buft)) {
+-                        sw_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+-                    }
+-                    if (sw_dev != nullptr) {
+-                        ggml_tensor sw_probe = {};
+-                        sw_probe.type = GGML_TYPE_F32;
+-                        sw_probe.op   = GGML_OP_TS_MOE_3GEAR;
+-                        sw_probe.ne[0] = n_ff_e;
+-                        sw_probe.ne[1] = gate_up->ne[1];
+-                        sw_probe.ne[2] = gate_up->ne[2];
+-                        sw_probe.ne[3] = gate_up->ne[3];
+-                        sw_probe.src[0] = gate_up;
+-                        sw_probe.src[1] = rot_mid_s;
+-                        sw_probe.op_params[0] = GGML_TS_MOE_3GEAR_SWIGLU_R256;
+-                        sw_probe.op_params[1] = 1;
+-                        use_swiglu_r256 = ggml_backend_dev_supports_op(sw_dev, &sw_probe);
+-                    }
+-                }
+-                if (use_swiglu_r256) {
+-                    mid_rot = ggml_ts_moe_3gear_swiglu_r256(ctx0, gate_up, rot_mid_s);
+-                    cb(mid_rot, "ffn_moe_rot_mid", il);
+-                } else {
+-                    auto it_mid_h = model.ts.rot_mid_hadamard.find(layer_buft);
+-                    ggml_tensor * rot_mid_h = (it_mid_h != model.ts.rot_mid_hadamard.end())
+-                        ? it_mid_h->second : model.ts.rot_mid_hadamard.begin()->second;
+-                    GGML_ASSERT(rot_mid_h != nullptr);
+-                    ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-                    ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-                    ggml_tensor * mid  = ggml_swiglu_split(ctx0, gate, up);
+-                    cb(mid, "ffn_moe_swiglu", il);
+-                    const int64_t rdim = rot_mid_s->ne[0];
+-                    GGML_ASSERT(n_ff_e % rdim == 0);
+-                    ggml_tensor * x = ggml_is_contiguous(mid) ? mid : ggml_cont(ctx0, mid);
+-                    x = ggml_reshape_2d(ctx0, x, rdim, (n_ff_e / rdim) * n_expert_used * n_tokens_cur);
+-                    x = ggml_mul(ctx0, x, rot_mid_s);
+-                    x = llama_mul_mat_hadamard(ctx0, x, rot_mid_h);
+-                    mid_rot = ggml_reshape_3d(ctx0, x, n_ff_e, n_expert_used, n_tokens_cur);
+-                    cb(mid_rot, "ffn_moe_rot_mid", il);
+-                }
+-            } else {
+-                ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-                ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-                mid_rot = ggml_swiglu_split(ctx0, gate, up);
+-                cb(mid_rot, "ffn_moe_swiglu", il);
+-            }
+-
+-            // 6+7. Single-launch 3-gear down projection + strict deterministic k=0..K-1 weighted reduce
+-            ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+-            ggml_tensor * wgt_c     = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+-            moe_out = ggml_ts_moe_3gear_down_reduce(
+-                ctx0,
+-                layer.ffn_down_exps_ts[0],
+-                layer.ffn_down_exps_ts[1],
+-                layer.ffn_down_exps_ts[2],
+-                layer.ffn_exp_map_dev,
+-                mid_rot_c,
+-                sel_cont,
+-                wgt_c,
+-                gid_tq1, gid_lm9, gid_lm16);
+-            cb(moe_out, "ffn_moe_out", il);
+-        } else {
+-        GGML_ASSERT(layer.ffn_exp_map->ne[1] == 2 && "W_gu > 1 split-slice experts require GGML_OP_TS_MOE_3GEAR");
+-        ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, sel_cont, n_expert_used * n_tokens_cur);
+-
+-        // 3. Mixed-gear gate_up dispatch (-1 sentinel skips non-matching slots with 0 FLOPs & exact 0.0f)
+-        //    ffn_exp_map_gu_i32 is I32 [1, n_expert] so ggml_get_rows natively returns I32 (zero ggml_cast ops!)
+-        ggml_tensor * local_ids_gu[LLAMA_TS_GEAR_COUNT] = { nullptr, nullptr, nullptr };
+-        ggml_tensor * gate_up = nullptr;
+-        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-            if (!layer.ffn_gate_up_exps_ts[g]) continue;
+-            GGML_ASSERT(layer.ffn_exp_map_gu_i32[g] != nullptr);
+-            ggml_tensor * mapped = ggml_get_rows(ctx0, layer.ffn_exp_map_gu_i32[g], flat_ids); // I32 [1, K*T]
+-            local_ids_gu[g] = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens_cur);
+-            ggml_tensor * gu_g = ggml_mul_mat_id(ctx0, layer.ffn_gate_up_exps_ts[g], cur_rot, local_ids_gu[g]);
+-            gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_g) : gu_g;
+-        }
+-        GGML_ASSERT(gate_up != nullptr);
+-        cb(gate_up, "ffn_moe_gate_up", il);
+-
+-        // 4. Contiguous half-split gate [0..I-1] and up [I..2I-1] -> SwiGLU
+-        const int64_t n_ff_e = gate_up->ne[0] / 2;
+-        ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-        ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
+-        ggml_tensor * mid  = ggml_swiglu_split(ctx0, gate, up); // [I, K, n_tokens]
+-        cb(mid, "ffn_moe_swiglu", il);
+-
+-        // 5. Apply R_mid (e.g. R256) on SwiGLU intermediate: SIGN FLIP FIRST, strictly FP32 FWHT
+-        ggml_tensor * mid_rot = mid;
+-        if (!model.ts.rot_mid_signs_f32.empty()) {
+-            auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
+-            auto it_mid_h = model.ts.rot_mid_hadamard.find(layer_buft);
+-            ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
+-                ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
+-            ggml_tensor * rot_mid_h = (it_mid_h != model.ts.rot_mid_hadamard.end())
+-                ? it_mid_h->second : model.ts.rot_mid_hadamard.begin()->second;
+-            GGML_ASSERT(rot_mid_s != nullptr && rot_mid_h != nullptr);
+-            const int64_t rdim = rot_mid_s->ne[0];
+-            GGML_ASSERT(n_ff_e % rdim == 0);
+-            ggml_tensor * x = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+-            x = ggml_reshape_2d(ctx0, x, rdim, (n_ff_e / rdim) * n_expert_used * n_tokens_cur);
+-            x = ggml_mul(ctx0, x, rot_mid_s);                 // sign flip FIRST (FP32)
+-            x = llama_mul_mat_hadamard(ctx0, x, rot_mid_h);   // FWHT_d / sqrt(d) (FP32)
+-            mid_rot = ggml_reshape_3d(ctx0, x, n_ff_e, n_expert_used, n_tokens_cur);
+-            cb(mid_rot, "ffn_moe_rot_mid", il);
+-        }
+-
+-        // 6. Mixed-gear down projection
+-        ggml_tensor * experts = nullptr;
+-        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-            if (!layer.ffn_down_exps_ts[g]) continue;
+-            GGML_ASSERT(layer.ffn_exp_map_dn_i32[g] != nullptr);
+-            ggml_tensor * ids_dn = (layer.ffn_exp_map_same_gu_dn && layer.ffn_exp_map_dn_i32[g] == layer.ffn_exp_map_gu_i32[g] && local_ids_gu[g])
+-                ? local_ids_gu[g]
+-                : ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[g], flat_ids), n_expert_used, n_tokens_cur);
+-            ggml_tensor * dn_g = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot, ids_dn);
+-            experts = experts ? ggml_add(ctx0, experts, dn_g) : dn_g;
+-        }
+-        GGML_ASSERT(experts != nullptr);
+-        cb(experts, "ffn_moe_down", il);
+-
+-        // 7. Apply router weights & strict deterministic slot-order k = 0..K-1 combine (0.000000 variance)
+-        experts = ggml_mul(ctx0, experts, weights);
+-        cb(experts, "ffn_moe_weighted", il);
+-        ggml_build_forward_expand(gf, experts);
+-
+-        moe_out = ggml_view_2d(ctx0, experts, n_embd, n_tokens_cur, experts->nb[2], 0);
+-        for (int64_t k = 1; k < n_expert_used; ++k) {
+-            ggml_tensor * ek = ggml_view_2d(ctx0, experts, n_embd, n_tokens_cur, experts->nb[2], k * experts->nb[1]);
+-            moe_out = ggml_add(ctx0, moe_out, ek);
+-        }
+-        cb(moe_out, "ffn_moe_out", il);
+-        }
+-        }
++        moe_out = build_ts_moe(cur, selected_experts, weights, il, /*swiglu_limit=*/0.0f);
+     } else {
+         moe_out =
+             build_moe_ffn(cur,
+diff --git a/tests/test-tritspeed-v2-runtime.cpp b/tests/test-tritspeed-v2-runtime.cpp
+index 81a39eb..55f7410 100644
+--- a/tests/test-tritspeed-v2-runtime.cpp
++++ b/tests/test-tritspeed-v2-runtime.cpp
+@@ -1538,42 +1538,60 @@ static int run_gguf_parity(const std::string & model_path, const std::string & t
+         return 0;
+     };
+ 
++    const uint64_t gguf_bytes = fs::file_size(model_path);
++    // Target ~50% of routed experts (~25% of total GGUF) + explicit arena share so both pinned & arena/window paths run!
++    const float expert_budget_gb = std::max(
++        0.0005f,
++        static_cast<float>((static_cast<double>(gguf_bytes) * 0.25) / (1024.0 * 1024.0 * 1024.0)));
++    const float arena_budget_gb = std::max(0.0002f, expert_budget_gb * 0.40f);
++
+     llama_model_params mp_ram = llama_model_default_params();
+     mp_ram.n_gpu_layers = 0;
+     mp_ram.ts_ple_mode  = LLAMA_TS_PLE_MODE_RAM;
+     mp_ram.ts_cold_tier = LLAMA_TS_COLD_TIER_NONE;
+     if (!tsv5_path.empty()) mp_ram.ts_ple_tsv5_path = tsv5_path.c_str();
+ 
+-    llama_model_params mp_nvme = llama_model_default_params();
+-    mp_nvme.n_gpu_layers                       = 0;
+-    mp_nvme.ts_ple_mode                        = LLAMA_TS_PLE_MODE_DIRECT;
+-    mp_nvme.ts_ple_cache_mb                    = 4;
+-    mp_nvme.ts_cold_tier                       = LLAMA_TS_COLD_TIER_GGUF;
+-    mp_nvme.ts_vram_expert_gb                  = 0.001f; // ~1 MiB -> forces S3-FIFO evictions!
+-    mp_nvme.ts_prefill_layer_major             = true;
+-    mp_nvme.ts_prefill_layer_major_min_tokens  = 2;      // engages Layer-Major on 5-token prefill!
+-    mp_nvme.ts_direct_io_qd                    = 32;
+-    mp_nvme.ts_direct_io_telemetry             = true;
+-    if (!tsv5_path.empty()) mp_nvme.ts_ple_tsv5_path = tsv5_path.c_str();
++    // Direct-NVMe-MoE (fused llama_ts_expert_residency) with RAM PLE for exact bitwise comparison vs Full-Resident-MoE
++    llama_model_params mp_nvme_moe = mp_ram;
++    mp_nvme_moe.ts_cold_tier                  = LLAMA_TS_COLD_TIER_GGUF;
++    mp_nvme_moe.ts_expert_budget_gb           = expert_budget_gb;
++    mp_nvme_moe.ts_arena_gb                   = arena_budget_gb;
++    mp_nvme_moe.ts_window_prefetch_min_tokens = 2; // engages double-buffered prompt window on 5-token prefill!
++    mp_nvme_moe.ts_direct_io_qd               = 32;
++    mp_nvme_moe.ts_direct_io_telemetry        = true;
++
++    // Combined Direct-NVMe PLE + Direct-NVMe-MoE (fused llama_ts_expert_residency)
++    llama_model_params mp_nvme = mp_nvme_moe;
++    mp_nvme.ts_ple_mode     = LLAMA_TS_PLE_MODE_DIRECT;
++    mp_nvme.ts_ple_cache_mb = 4;
+ 
+     llama_model_params mp_ram_exact = mp_ram;
+     mp_ram_exact.use_extra_bufts = false;
++
++    llama_model_params mp_nvme_moe_exact = mp_nvme_moe;
++    mp_nvme_moe_exact.use_extra_bufts        = false;
++    mp_nvme_moe_exact.ts_direct_io_telemetry = false;
++
+     llama_model_params mp_nvme_exact = mp_nvme;
+-    mp_nvme_exact.use_extra_bufts = false;
++    mp_nvme_exact.use_extra_bufts        = false;
+     mp_nvme_exact.ts_direct_io_telemetry = false;
+ 
+-    std::vector<float> logits_ram, logits_ram_exact, logits_nvme1, logits_nvme2, logits_nvme_exact;
++    std::vector<float> logits_ram, logits_ram_exact, logits_nvme_moe, logits_nvme_moe_exact, logits_nvme1, logits_nvme2, logits_nvme_exact;
+     int32_t t1_pre_ram = -1, t1_dec_ram = -1;
+     int32_t t1_pre_ex  = -1, t1_dec_ex  = -1;
++    int32_t t1_pre_nm  = -1, t1_dec_nm  = -1;
++    int32_t t1_pre_nme = -1, t1_dec_nme = -1;
+     int32_t t1_pre_nv1 = -1, t1_dec_nv1 = -1;
+     int32_t t1_pre_nv2 = -1, t1_dec_nv2 = -1;
+     int32_t t1_pre_nve = -1, t1_dec_nve = -1;
+ 
+-    if (run_eval(mp_ram,        logits_ram,        t1_pre_ram, t1_dec_ram) != 0) return 1;
+-    if (run_eval(mp_ram_exact,  logits_ram_exact,  t1_pre_ex,  t1_dec_ex)  != 0) return 1;
+-    if (run_eval(mp_nvme,       logits_nvme1,      t1_pre_nv1, t1_dec_nv1) != 0) return 1;
+-    if (run_eval(mp_nvme,       logits_nvme2,      t1_pre_nv2, t1_dec_nv2) != 0) return 1;
+-    if (run_eval(mp_nvme_exact, logits_nvme_exact, t1_pre_nve, t1_dec_nve) != 0) return 1;
++    if (run_eval(mp_ram,            logits_ram,            t1_pre_ram, t1_dec_ram) != 0) return 1;
++    if (run_eval(mp_ram_exact,      logits_ram_exact,      t1_pre_ex,  t1_dec_ex)  != 0) return 1;
++    if (run_eval(mp_nvme_moe,       logits_nvme_moe,       t1_pre_nm,  t1_dec_nm)  != 0) return 1;
++    if (run_eval(mp_nvme_moe_exact, logits_nvme_moe_exact, t1_pre_nme, t1_dec_nme) != 0) return 1;
++    if (run_eval(mp_nvme,           logits_nvme1,          t1_pre_nv1, t1_dec_nv1) != 0) return 1;
++    if (run_eval(mp_nvme,           logits_nvme2,          t1_pre_nv2, t1_dec_nv2) != 0) return 1;
++    if (run_eval(mp_nvme_exact,     logits_nvme_exact,     t1_pre_nve, t1_dec_nve) != 0) return 1;
+ 
+     auto max_diff_vec = [](const std::vector<float> & a, const std::vector<float> & b) {
+         float m = 0.0f;
+@@ -1581,15 +1599,21 @@ static int run_gguf_parity(const std::string & model_path, const std::string & t
+         return m;
+     };
+     const size_t nv = logits_ram_exact.size() / 2;
++
++    // Direct-NVMe-MoE vs Full-Resident-MoE (Spec §9: EXACT bitwise equality == 0.0f!)
+     float max_pre_diff = 0.0f;
+     float max_dec_diff = 0.0f;
++    float max_repack_pre_diff = 0.0f;
++    float max_repack_dec_diff = 0.0f;
+     for (size_t i = 0; i < nv; ++i) {
+-        max_pre_diff = std::max(max_pre_diff, std::fabs(logits_ram_exact[i]      - logits_nvme_exact[i]));
+-        max_dec_diff = std::max(max_dec_diff, std::fabs(logits_ram_exact[nv + i] - logits_nvme_exact[nv + i]));
++        max_pre_diff        = std::max(max_pre_diff,        std::fabs(logits_ram_exact[i]      - logits_nvme_moe_exact[i]));
++        max_dec_diff        = std::max(max_dec_diff,        std::fabs(logits_ram_exact[nv + i] - logits_nvme_moe_exact[nv + i]));
++        max_repack_pre_diff = std::max(max_repack_pre_diff, std::fabs(logits_ram[i]            - logits_nvme_moe[i]));
++        max_repack_dec_diff = std::max(max_repack_dec_diff, std::fabs(logits_ram[nv + i]       - logits_nvme_moe[nv + i]));
+     }
+     const float max_nvme_det = max_diff_vec(logits_nvme1, logits_nvme2);
+ 
+-    // Also verify Direct-NVMe PLE alone achieves <= 1e-5 parity vs RAM PLE
++    // Also verify Direct-NVMe PLE alone achieves <= 1e-5 parity vs RAM PLE, and bit-exact 0.0f vs Direct-NVMe PLE+MoE
+     llama_model_params mp_ple_only = mp_ram_exact;
+     mp_ple_only.ts_ple_mode     = LLAMA_TS_PLE_MODE_DIRECT;
+     mp_ple_only.ts_ple_cache_mb = 4;
+@@ -1597,6 +1621,7 @@ static int run_gguf_parity(const std::string & model_path, const std::string & t
+     int32_t t1_pre_po = -1, t1_dec_po = -1;
+     if (run_eval(mp_ple_only, logits_ple_only, t1_pre_po, t1_dec_po) != 0) return 1;
+     const float max_ple_only_diff = max_diff_vec(logits_ram_exact, logits_ple_only);
++    const float max_ple_nvme_moe_diff = max_diff_vec(logits_ple_only, logits_nvme_exact);
+ 
+     // P0-5 / P2-5: Smoke-test --ts-ple-mode uva + --ts-cold-tier ram (host-RAM placement + budget offload)
+     llama_model_params mp_uva_ram = mp_ram_exact;
+@@ -1608,22 +1633,35 @@ static int run_gguf_parity(const std::string & model_path, const std::string & t
+     if (run_eval(mp_uva_ram, logits_uva_ram, t1_pre_ur, t1_dec_ur) != 0) return 1;
+     const float max_uva_ram_diff = max_diff_vec(logits_ram_exact, logits_uva_ram);
+ 
+-    CHECK(t1_pre_ram == t1_pre_nv1 && t1_dec_ram == t1_dec_nv1 &&
+-          t1_pre_ex  == t1_pre_nve && t1_dec_ex  == t1_dec_nve &&
+-          t1_pre_ex  == t1_pre_po  && t1_dec_ex  == t1_dec_po  &&
++    CHECK(t1_pre_ram == t1_pre_nm  && t1_dec_ram == t1_dec_nm  &&
++          t1_pre_ex  == t1_pre_nme && t1_dec_ex  == t1_dec_nme &&
++          t1_pre_po  == t1_pre_nve && t1_dec_po  == t1_dec_nve &&
++          t1_pre_nv1 == t1_pre_nv2 && t1_dec_nv1 == t1_dec_nv2 &&
+           t1_pre_ex  == t1_pre_ur  && t1_dec_ex  == t1_dec_ur,
+-          "Top-1 token mismatch RAM (%d,%d) vs Direct-NVMe (%d,%d) / UVA+RAM (%d,%d)",
+-          t1_pre_ram, t1_dec_ram, t1_pre_nv1, t1_dec_nv1, t1_pre_ur, t1_dec_ur);
++          "Top-1 token mismatch RAM(%d,%d) vs NVMeMoE(%d,%d) | RawRAM(%d,%d) vs RawNVMeMoE(%d,%d) | PLE(%d,%d) vs PLE+MoE(%d,%d) | UVA(%d,%d)",
++          t1_pre_ram, t1_dec_ram, t1_pre_nm, t1_dec_nm,
++          t1_pre_ex, t1_dec_ex, t1_pre_nme, t1_dec_nme,
++          t1_pre_po, t1_dec_po, t1_pre_nve, t1_dec_nve,
++          t1_pre_ur, t1_dec_ur);
+     CHECK(max_nvme_det == 0.0f, "Direct-NVMe run not deterministic: det_diff=%.6f", max_nvme_det);
++    CHECK(max_pre_diff == 0.0f && max_dec_diff == 0.0f,
++          "Full-Resident-MoE vs Direct-NVMe-MoE not bit-exact (Spec §9): pre_diff=%.6e dec_diff=%.6e",
++          max_pre_diff, max_dec_diff);
++    CHECK(max_repack_pre_diff == 0.0f && max_repack_dec_diff == 0.0f,
++          "Full-Resident-MoE vs Direct-NVMe-MoE (CPU_REPACK) not bit-exact (Spec §9): pre_diff=%.6e dec_diff=%.6e",
++          max_repack_pre_diff, max_repack_dec_diff);
++    CHECK(max_ple_nvme_moe_diff == 0.0f,
++          "Direct-NVMe PLE + Resident-MoE vs Direct-NVMe PLE + Direct-NVMe-MoE not bit-exact: diff=%.6e",
++          max_ple_nvme_moe_diff);
+     CHECK(max_ple_only_diff <= 1e-5f, "Direct-NVMe PLE-only logit diff too large: %.6e", max_ple_only_diff);
+     CHECK(max_uva_ram_diff <= 1e-5f, "UVA PLE + RAM cold-tier logit diff too large: %.6e", max_uva_ram_diff);
+-    CHECK(max_pre_diff <= 1e-4f, "RAM vs Direct-NVMe prefill logit diff too large: %.6e", max_pre_diff);
+-    // Note: Qwen4's PLE gate uses sgn(s)*sqrt(clamp(|s|, 1e-6, INF)) which has a 2e-3 step discontinuity
+-    // at s == 0; 1e-6 FP32 FWHT vs dense-H rounding can cross s == 0 on synthetic random weights.
+-    CHECK(max_dec_diff <= 1e-2f, "RAM vs Direct-NVMe decode logit diff too large: %.6e", max_dec_diff);
+ 
+-    printf("[PASS] e2e_ram_vs_direct_nvme_s3fifo: top1=(%d,%d), ple_diff=%.6f, pre_diff=%.6f, dec_diff=%.6f, nvme_det_diff=%.6f, no_alloc_fit=OK, uva_ram_diff=%.6f\n",
+-           t1_pre_nv1, t1_dec_nv1, max_ple_only_diff, max_pre_diff, max_dec_diff, max_nvme_det, max_uva_ram_diff);
++    printf("[PASS] e2e_ram_vs_direct_nvme_s3fifo: top1=(%d,%d), budget=%.4f GiB (arena=%.4f GiB), "
++           "pre_diff=%.1f, dec_diff=%.1f, repack_diff=(%.1f,%.1f), ple_nvme_moe_diff=%.1f, "
++           "ple_diff=%.6f, nvme_det_diff=%.1f, no_alloc_fit=OK, uva_ram_diff=%.6f\n",
++           t1_pre_nv1, t1_dec_nv1, expert_budget_gb, arena_budget_gb,
++           max_pre_diff, max_dec_diff, max_repack_pre_diff, max_repack_dec_diff, max_ple_nvme_moe_diff,
++           max_ple_only_diff, max_nvme_det, max_uva_ram_diff);
+     llama_backend_free();
+     return 0;
+ }
+-- 
+2.56.0
+
