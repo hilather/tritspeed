@@ -1,0 +1,4008 @@
+From 7d119e91e02cd9eaaf72ba581a23deca5c9bfbb4 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:48:44 -0500
+Subject: [PATCH 44/45] V2-35: Add SSD expert residency engine & CLI params
+ extended for TQ1/PTQ1/LM9/TQ2/PTQ2/LM16
+
+---
+ common/arg.cpp             |   75 +
+ common/common.cpp          |    8 +
+ common/common.h            |    8 +
+ include/llama.h            |   10 +
+ src/CMakeLists.txt         |    1 +
+ src/llama-ts-residency.cpp | 3498 ++++++++++++++++++++++++++++++++++++
+ src/llama-ts-residency.h   |  320 ++++
+ 7 files changed, 3920 insertions(+)
+ create mode 100644 src/llama-ts-residency.cpp
+ create mode 100644 src/llama-ts-residency.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 9080dcb..1b501ae 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2823,6 +2823,81 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.ts_direct_io_telemetry = true;
+         }
+     ).set_env("TRITSPEED_DIRECT_IO_TELEMETRY"));
++    add_opt(common_arg(
++        {"--ts-expert-budget-gb"}, "F",
++        "total routed-expert memory budget in GiB (pinned + GPU-visible arena; 0.0 = unset / all pinned, no offload)",
++        [](common_params & params, const std::string & value) {
++            float v = std::stof(value);
++            if (!std::isfinite(v) || v < 0.0f) {
++                throw std::invalid_argument("--ts-expert-budget-gb must be >= 0.0");
++            }
++            params.ts_expert_budget_gb = v;
++        }
++    ).set_env("TRITSPEED_EXPERT_BUDGET_GB"));
++    add_opt(common_arg(
++        {"--ts-expert-usage"}, "PATH",
++        "optional TSUSAGE1 expert usage profile path for load-time hits/byte pinning and warm-start",
++        [](common_params & params, const std::string & value) {
++            params.ts_expert_usage_path = value;
++        }
++    ).set_env("TRITSPEED_EXPERT_USAGE"));
++    add_opt(common_arg(
++        {"--ts-expert-usage-out"}, "PATH",
++        "optional TSUSAGE1 output path to write expert pick counts at exit",
++        [](common_params & params, const std::string & value) {
++            params.ts_expert_usage_out_path = value;
++        }
++    ).set_env("TRITSPEED_EXPERT_USAGE_OUT"));
++    add_opt(common_arg(
++        {"--ts-arena-gb"}, "F",
++        "GPU-visible arena share of the expert budget in GiB (0.0 = auto: max(layer window, 5% of budget))",
++        [](common_params & params, const std::string & value) {
++            float v = std::stof(value);
++            if (!std::isfinite(v) || v < 0.0f) {
++                throw std::invalid_argument("--ts-arena-gb must be >= 0.0");
++            }
++            params.ts_arena_gb = v;
++        }
++    ).set_env("TRITSPEED_ARENA_GB"));
++    add_opt(common_arg(
++        {"--ts-pin-ratio"}, "F",
++        "fraction of expert budget statically pinned ('auto' or -1.0 = domain-adaptive; 0.0..1.0 explicit)",
++        [](common_params & params, const std::string & value) {
++            if (value == "auto") {
++                params.ts_pin_ratio = -1.0f;
++                return;
++            }
++            float v = std::stof(value);
++            if (!std::isfinite(v) || (v < 0.0f && v != -1.0f) || v > 1.0f) {
++                throw std::invalid_argument("--ts-pin-ratio must be 'auto', -1.0, or in [0.0, 1.0]");
++            }
++            params.ts_pin_ratio = v;
++        }
++    ).set_env("TRITSPEED_PIN_RATIO"));
++    add_opt(common_arg(
++        {"--ts-window-prefetch-min-tokens"}, "N",
++        "micro-batch token threshold from which the whole next layer is read ahead into the double-buffered window (default: 256)",
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("--ts-window-prefetch-min-tokens must be >= 1");
++            }
++            params.ts_window_prefetch_min_tokens = value;
++        }
++    ).set_env("TRITSPEED_WINDOW_PREFETCH_MIN_TOKENS"));
++    add_opt(common_arg(
++        {"--ts-expert-crc"},
++        "verify CRC32C on every fetched expert slice and abort loudly on mismatch (default: disabled)",
++        [](common_params & params) {
++            params.ts_expert_crc = true;
++        }
++    ).set_env("TRITSPEED_EXPERT_CRC"));
++    add_opt(common_arg(
++        {"--ts-offload-telemetry-json"}, "PATH",
++        "write 1-line structured JSON offload telemetry at exit (use '-' for stderr)",
++        [](common_params & params, const std::string & value) {
++            params.ts_offload_telemetry_json_path = value;
++        }
++    ).set_env("TRITSPEED_OFFLOAD_TELEMETRY_JSON"));
+     add_opt(common_arg(
+         {"--ts-svd-lm-head"}, "PATH",
+         "optional provably exact Cauchy-Schwarz SVD lm_head sidecar (TSSVDLH2) for fast exact decode.\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index e38dfdd..55a426d 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1740,6 +1740,14 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.ts_prefill_layer_major_min_tokens = params.ts_prefill_layer_major_min_tokens;
+     mparams.ts_direct_io_qd                   = params.ts_direct_io_qd;
+     mparams.ts_direct_io_telemetry            = params.ts_direct_io_telemetry;
++    mparams.ts_expert_budget_gb               = params.ts_expert_budget_gb;
++    mparams.ts_arena_gb                       = params.ts_arena_gb;
++    mparams.ts_pin_ratio                      = params.ts_pin_ratio;
++    mparams.ts_window_prefetch_min_tokens     = params.ts_window_prefetch_min_tokens;
++    mparams.ts_expert_crc                     = params.ts_expert_crc;
++    mparams.ts_expert_usage_path              = params.ts_expert_usage_path.empty()           ? nullptr : params.ts_expert_usage_path.c_str();
++    mparams.ts_expert_usage_out_path          = params.ts_expert_usage_out_path.empty()       ? nullptr : params.ts_expert_usage_out_path.c_str();
++    mparams.ts_offload_telemetry_json_path    = params.ts_offload_telemetry_json_path.empty() ? nullptr : params.ts_offload_telemetry_json_path.c_str();
+ 
+     // Auto-sync SVD lm_head pruning thresholds with active sampling parameters & guard against
+     // full-vocab features that are mathematically incompatible with -INF logit pruning.
+diff --git a/common/common.h b/common/common.h
+index 0117a3b..0bb99fc 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -537,6 +537,14 @@ struct common_params {
+     std::string             ts_flash_router_path;
+     int32_t                 ts_direct_io_qd                   = 32;
+     bool                    ts_direct_io_telemetry            = false;
++    float                   ts_expert_budget_gb               = 0.0f;
++    float                   ts_arena_gb                       = 0.0f;
++    float                   ts_pin_ratio                      = -1.0f;
++    int32_t                 ts_window_prefetch_min_tokens     = 256;
++    bool                    ts_expert_crc                     = false;
++    std::string             ts_expert_usage_path;
++    std::string             ts_expert_usage_out_path;
++    std::string             ts_offload_telemetry_json_path;
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index 06dca33..bddcf90 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -408,6 +408,16 @@ extern "C" {
+         bool ts_prefill_layer_major; // enable layer-major cache-bypass prefill scheduler
+         bool ts_direct_io_telemetry; // print NVMe / S3-FIFO / PLE cache telemetry on model free
+         bool ts_draft_lm_head_approx; // opt-in Stage 1+2 SVD approx mode for MTP draft head ONLY (main model stays exact!)
++
++        // TritSpeed SSD Expert Offloading (fused-op residency engine; appended at end to preserve positional init order)
++        float        ts_expert_budget_gb;            // Total routed-expert memory budget in GiB (pinned + arena; 0.0f = all pinned / no offload)
++        float        ts_arena_gb;                    // Arena share of expert budget in GiB (0.0f = auto)
++        float        ts_pin_ratio;                   // Fraction of expert budget statically pinned (-1.0f = auto domain-adaptive; 0.0..1.0 explicit)
++        int32_t      ts_window_prefetch_min_tokens;  // Micro-batch threshold for whole-layer read-ahead window (default: 256)
++        bool         ts_expert_crc;                  // Verify CRC32C on every fetched expert slice (default: false)
++        const char * ts_expert_usage_path;           // Optional TSUSAGE1 expert usage profile path for load-time pinning & warm-start
++        const char * ts_expert_usage_out_path;       // Optional TSUSAGE1 output path to dump pick counts at exit
++        const char * ts_offload_telemetry_json_path; // Optional path ("-" = stderr) for 1-line JSON offload telemetry at exit
+     };
+ 
+     struct llama_sampler_seq_config {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index c15e5ea..2c7294a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(LLAMA_CORE_SOURCES
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
++    llama-ts-residency.cpp
+     llama-ts-runtime.cpp
+     llama-ts-svd-lmhead.cpp
+     llama-vocab.cpp
+diff --git a/src/llama-ts-residency.cpp b/src/llama-ts-residency.cpp
+new file mode 100644
+index 0000000..f2be8ce
+--- /dev/null
++++ b/src/llama-ts-residency.cpp
+@@ -0,0 +1,3498 @@
++#include "llama-ts-residency.h"
++#include "llama-impl.h"
++
++#include "tritspeed_common.h"
++#include "tritspeed_direct_io.h"
++#include "tritspeed/tritspeed_usage_profile.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <limits>
++#include <mutex>
++#include <numeric>
++#include <sstream>
++#include <stdexcept>
++#include <unordered_map>
++#include <utility>
++
++#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
++#    include <unistd.h>
++#endif
++
++namespace {
++
++using SteadyClock = std::chrono::steady_clock;
++
++static inline uint64_t now_ns() noexcept {
++    return static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count());
++}
++
++static inline uint64_t align_up_u64(uint64_t x, uint64_t a) noexcept {
++    return (a > 1u) ? ((x + a - 1u) & ~(a - 1u)) : x;
++}
++
++static inline size_t align_up_sz(size_t x, size_t a) noexcept {
++    return (a > 1u) ? ((x + a - 1u) & ~(a - 1u)) : x;
++}
++
++static constexpr size_t k_max_uring_slab_bytes = 512ull * 1024ull * 1024ull; // Linux IORING_REGISTER_BUFFERS <= 1 GiB/iovec
++static constexpr size_t k_io_chunk_bytes       = 2ull * 1024ull * 1024ull;   // Stage 0 optimal 2 MiB NVMe chunk size
++static constexpr uint64_t k_mem_safety_margin  = 1536ull * 1024ull * 1024ull; // 1.5 GiB (§6)
++
++static inline int ggml_type_to_gear_slot(ggml_type t) noexcept {
++    switch (t) {
++        case GGML_TYPE_TQ1_0:
++        case GGML_TYPE_TS_PTQ1_0: return LLAMA_TS_RES_GEAR_TQ1_0;
++        case GGML_TYPE_TS_LM9:
++        case GGML_TYPE_TS_TQ2_0:
++        case GGML_TYPE_TS_PTQ2_0: return LLAMA_TS_RES_GEAR_LM9;
++        case GGML_TYPE_TS_LM16:   return LLAMA_TS_RES_GEAR_LM16;
++        default:                  return -1;
++    }
++}
++
++static inline int ts_packing_to_gear_slot(uint8_t packing) noexcept {
++    switch (static_cast<ts_packing_t>(packing)) {
++        case TS_PACK_TQ1_0:
++        case TS_PACK_PTQ1_0:  return LLAMA_TS_RES_GEAR_TQ1_0;
++        case TS_PACK_TS_LM9:
++        case TS_PACK_PTQ2_0:  return LLAMA_TS_RES_GEAR_LM9;
++        case TS_PACK_TS_LM16: return LLAMA_TS_RES_GEAR_LM16;
++        default:              return -1;
++    }
++}
++
++static inline ggml_type ts_packing_to_ggml_type(uint8_t packing) noexcept {
++    switch (static_cast<ts_packing_t>(packing)) {
++        case TS_PACK_TQ1_0:   return GGML_TYPE_TQ1_0;
++        case TS_PACK_PTQ1_0:  return GGML_TYPE_TS_PTQ1_0;
++        case TS_PACK_TS_LM9:  return GGML_TYPE_TS_LM9;
++        case TS_PACK_PTQ2_0:  return GGML_TYPE_TS_PTQ2_0;
++        case TS_PACK_TS_LM16: return GGML_TYPE_TS_LM16;
++        default:              return GGML_TYPE_COUNT;
++    }
++}
++
++static inline const char * half_name(uint8_t h) noexcept {
++    return (h == LLAMA_TS_RES_HALF_GU) ? "gate_up" : "down";
++}
++
++static inline const char * backend_mode_to_str(llama_ts_arena_backend_mode m) noexcept {
++    switch (m) {
++        case llama_ts_arena_backend_mode::CPU_HOST_DIRECT:     return "cpu_host_direct";
++        case llama_ts_arena_backend_mode::CPU_REPACK_STAGED:   return "cpu_repack_staged";
++        case llama_ts_arena_backend_mode::GPU_UNIFIED_HOST:    return "gpu_unified_host";
++        case llama_ts_arena_backend_mode::GPU_MAPPED_HOST_PTR: return "gpu_mapped_host_ptr";
++        case llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED: return "gpu_discrete_staged";
++        default:                                               return "unknown";
++    }
++}
++
++static std::string json_escape(const std::string & s) {
++    std::string out;
++    out.reserve(s.size() + 8);
++    for (unsigned char c : s) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b";  break;
++            case '\f': out += "\\f";  break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (c < 0x20u) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                    out += buf;
++                } else {
++                    out.push_back(static_cast<char>(c));
++                }
++                break;
++        }
++    }
++    return out;
++}
++
++static std::string hex_digest(const std::array<uint8_t, 32> & d) {
++    static const char k_hex[] = "0123456789abcdef";
++    std::string out;
++    out.resize(64);
++    for (size_t i = 0; i < 32; ++i) {
++        out[2 * i]     = k_hex[(d[i] >> 4) & 0xFu];
++        out[2 * i + 1] = k_hex[d[i] & 0xFu];
++    }
++    return out;
++}
++
++static std::string query_hostname() {
++#if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
++    char buf[256] = {};
++    if (gethostname(buf, sizeof(buf) - 1) == 0) {
++        buf[sizeof(buf) - 1] = '\0';
++        return std::string(buf);
++    }
++#endif
++    return "unknown";
++}
++
++struct LinuxMemInfo {
++    uint64_t mem_available_bytes = 0;
++    uint64_t page_cache_bytes    = 0; // Cached + Buffers
++    bool     valid               = false;
++};
++
++static LinuxMemInfo query_linux_meminfo() {
++    LinuxMemInfo info{};
++#if defined(__linux__)
++    std::ifstream f("/proc/meminfo");
++    if (!f.is_open()) return info;
++    std::string line;
++    uint64_t cached_kb  = 0;
++    uint64_t buffers_kb = 0;
++    while (std::getline(f, line)) {
++        uint64_t val_kb = 0;
++        if (std::sscanf(line.c_str(), "MemAvailable: %" SCNu64 " kB", &val_kb) == 1) {
++            info.mem_available_bytes = val_kb * 1024ull;
++            info.valid = true;
++        } else if (std::sscanf(line.c_str(), "Cached: %" SCNu64 " kB", &val_kb) == 1) {
++            cached_kb = val_kb;
++        } else if (std::sscanf(line.c_str(), "Buffers: %" SCNu64 " kB", &val_kb) == 1) {
++            buffers_kb = val_kb;
++        }
++    }
++    info.page_cache_bytes = (cached_kb + buffers_kb) * 1024ull;
++#endif
++    return info;
++}
++
++static uint64_t query_peak_rss_bytes() {
++#if defined(__linux__)
++    std::ifstream f("/proc/self/status");
++    if (!f.is_open()) return 0;
++    std::string line;
++    while (std::getline(f, line)) {
++        uint64_t val_kb = 0;
++        if (std::sscanf(line.c_str(), "VmHWM: %" SCNu64 " kB", &val_kb) == 1) {
++            return val_kb * 1024ull;
++        }
++    }
++#endif
++    return 0;
++}
++
++// ----------------------------------------------------------------------------
++// Hardened Per-(Half, Gear) S3-FIFO Cache with:
++//   - Per-slot `lock_count` (never evicted while any context holds a lock)
++//   - Per-slot `io_inflight` (never evicted while DMA/prefetch is writing it)
++//   - Bounded eviction scan (never spins forever when all slots are locked)
++//   - Warm-start insertion directly into Main queue (freq = 3)
++//   - Periodic frequency aging (`decay_frequencies()`)
++//   - Prefill `touch_bypass()` (updates freq/ghost with ZERO evictions)
++//   - Exact `prefetch_used` / `prefetch_wasted` tracking
++// ----------------------------------------------------------------------------
++class LockedS3FifoCache {
++public:
++    enum class Loc : uint8_t {
++        FREE     = 0,
++        INFLIGHT = 1,
++        SMALL    = 2,
++        MAIN     = 3,
++    };
++
++    struct Slot {
++        uint32_t flat_id        = UINT32_MAX;
++        uint32_t lock_count     = 0;
++        uint32_t io_inflight    = 0;
++        uint8_t  freq           = 0;
++        Loc      loc            = Loc::FREE;
++        bool     ready          = false;
++        bool     was_prefetched = false;
++        int32_t  prev           = -1;
++        int32_t  next           = -1;
++    };
++
++    struct Queue {
++        int32_t  head  = -1;
++        int32_t  tail  = -1;
++        uint32_t count = 0;
++    };
++
++    void init(uint32_t total_flat_ids, uint32_t capacity, uint8_t max_freq = 3) {
++        cap_         = capacity;
++        max_freq_    = max_freq;
++        small_cap_   = (capacity >= 2u) ? std::max<uint32_t>(1u, capacity / 10u) : capacity;
++        main_cap_    = capacity - small_cap_;
++        ghost_cap_   = std::max<uint32_t>(1u, capacity);
++        small_q_     = {};
++        main_q_      = {};
++        evictions_   = 0;
++        bypass_cnt_  = 0;
++        aging_cnt_   = 0;
++
++        slots_.assign(capacity, Slot{});
++        free_stack_.resize(capacity);
++        for (uint32_t i = 0; i < capacity; ++i) {
++            free_stack_[i] = capacity - 1u - i; // pop yields 0, 1, 2, ...
++        }
++        flat_to_slot_.assign(total_flat_ids, -1);
++        ghost_ring_.assign(ghost_cap_, UINT32_MAX);
++        ghost_pos_.assign(total_flat_ids, -1);
++        ghost_head_  = 0;
++        ghost_count_ = 0;
++    }
++
++    uint32_t capacity() const noexcept { return cap_; }
++    uint32_t free_count() const noexcept { return static_cast<uint32_t>(free_stack_.size()); }
++    uint32_t small_cap() const noexcept { return small_cap_; }
++    uint32_t main_cap() const noexcept { return main_cap_; }
++    uint64_t evictions() const noexcept { return evictions_; }
++    uint64_t bypass_touches() const noexcept { return bypass_cnt_; }
++    uint64_t aging_passes() const noexcept { return aging_cnt_; }
++    void reset_counters() noexcept { evictions_ = 0; bypass_cnt_ = 0; aging_cnt_ = 0; }
++
++    // Read-only probe: returns slot index >= 0 if present & ready, else -1
++    int32_t probe_ready(uint32_t flat_id) const noexcept {
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return -1;
++        const int32_t s = flat_to_slot_[flat_id];
++        if (s < 0 || !slots_[static_cast<size_t>(s)].ready) return -1;
++        return s;
++    }
++
++    // Read-only probe: returns slot index >= 0 if present OR in-flight, else -1
++    int32_t probe_any(uint32_t flat_id) const noexcept {
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return -1;
++        return flat_to_slot_[flat_id];
++    }
++
++    bool is_slot_ready(uint32_t slot_idx) const noexcept {
++        return slot_idx < slots_.size() && slots_[slot_idx].ready;
++    }
++
++    bool is_slot_inflight(uint32_t slot_idx) const noexcept {
++        return slot_idx < slots_.size() && slots_[slot_idx].io_inflight > 0u;
++    }
++
++    // Demand lookup: bumps freq and returns slot index >= 0 on ready hit.
++    // Sets `out_consumed_prefetch = true` if this hit was the first demand use of a prefetched entry.
++    int32_t lookup_ready(uint32_t flat_id, bool * out_consumed_prefetch = nullptr) noexcept {
++        if (out_consumed_prefetch) *out_consumed_prefetch = false;
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return -1;
++        const int32_t s = flat_to_slot_[flat_id];
++        if (s < 0) return -1;
++        Slot & sl = slots_[static_cast<size_t>(s)];
++        if (!sl.ready) return -1;
++        if (sl.freq < max_freq_) {
++            ++sl.freq;
++        }
++        if (sl.was_prefetched) {
++            sl.was_prefetched = false;
++            if (out_consumed_prefetch) *out_consumed_prefetch = true;
++        }
++        return s;
++    }
++
++    void lock_slot(uint32_t slot_idx) noexcept {
++        if (slot_idx < slots_.size()) {
++            ++slots_[slot_idx].lock_count;
++        }
++    }
++
++    void unlock_slot(uint32_t slot_idx) noexcept {
++        if (slot_idx < slots_.size() && slots_[slot_idx].lock_count > 0u) {
++            --slots_[slot_idx].lock_count;
++        }
++    }
++
++    // Reserve a slot (free or evicted victim) for loading `flat_id`.
++    // Marks `io_inflight = 1`, `ready = false`. Caller MUST either call `commit_loaded` or `abort_reserved`.
++    bool reserve_for_load(
++            uint32_t   flat_id,
++            bool       is_prefetch,
++            uint32_t & out_slot,
++            bool &     out_wasted_prefetch) noexcept {
++        out_wasted_prefetch = false;
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return false;
++        if (flat_to_slot_[flat_id] >= 0) return false; // already resident or in-flight
++
++        int32_t victim = -1;
++        if (!free_stack_.empty()) {
++            victim = static_cast<int32_t>(free_stack_.back());
++            free_stack_.pop_back();
++        } else {
++            victim = evict_one(out_wasted_prefetch);
++            if (victim < 0) {
++                return false; // all slots locked or in-flight
++            }
++        }
++
++        Slot & sl = slots_[static_cast<size_t>(victim)];
++        sl.flat_id        = flat_id;
++        sl.lock_count     = 0;
++        sl.io_inflight    = 1;
++        sl.freq           = 0;
++        sl.loc            = Loc::INFLIGHT;
++        sl.ready          = false;
++        sl.was_prefetched = is_prefetch;
++        sl.prev           = -1;
++        sl.next           = -1;
++        flat_to_slot_[flat_id] = victim;
++        out_slot = static_cast<uint32_t>(victim);
++        return true;
++    }
++
++    // Complete a reserved slot and insert into Small or Main queue.
++    void commit_loaded(uint32_t slot_idx, bool force_main_warm = false, uint8_t warm_freq = 3) noexcept {
++        if (slot_idx >= slots_.size()) return;
++        Slot & sl = slots_[slot_idx];
++        if (sl.io_inflight > 0u) --sl.io_inflight;
++        sl.ready = true;
++        if (sl.loc != Loc::INFLIGHT) return;
++
++        if (force_main_warm) {
++            sl.freq = std::min<uint8_t>(warm_freq, max_freq_);
++            q_push_back(main_q_, static_cast<int32_t>(slot_idx), Loc::MAIN);
++            return;
++        }
++
++        const bool from_ghost = ghost_consume(sl.flat_id);
++        sl.freq = 0;
++        if ((from_ghost || small_cap_ == 0u) && main_cap_ > 0u) {
++            q_push_back(main_q_, static_cast<int32_t>(slot_idx), Loc::MAIN);
++        } else {
++            q_push_back(small_q_, static_cast<int32_t>(slot_idx), Loc::SMALL);
++        }
++    }
++
++    // Cancel a reserved slot (e.g. prefetch could not be submitted) and return it to free_stack_.
++    void abort_reserved(uint32_t slot_idx) noexcept {
++        if (slot_idx >= slots_.size()) return;
++        Slot & sl = slots_[slot_idx];
++        if (sl.flat_id < flat_to_slot_.size() && flat_to_slot_[sl.flat_id] == static_cast<int32_t>(slot_idx)) {
++            flat_to_slot_[sl.flat_id] = -1;
++        }
++        sl = Slot{};
++        free_stack_.push_back(slot_idx);
++    }
++
++    // Prefill bypass: record activity without evicting any decode cache entries.
++    void touch_bypass(uint32_t flat_id) noexcept {
++        ++bypass_cnt_;
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return;
++        const int32_t s = flat_to_slot_[flat_id];
++        if (s >= 0) {
++            Slot & sl = slots_[static_cast<size_t>(s)];
++            if (sl.ready && sl.freq < max_freq_) {
++                ++sl.freq;
++            }
++            return;
++        }
++        ghost_insert(flat_id);
++    }
++
++    // Periodic frequency aging so stale hot experts can adapt to domain shifts.
++    void decay_frequencies() noexcept {
++        ++aging_cnt_;
++        for (int32_t cur = small_q_.head; cur >= 0; cur = slots_[static_cast<size_t>(cur)].next) {
++            slots_[static_cast<size_t>(cur)].freq >>= 1;
++        }
++        for (int32_t cur = main_q_.head; cur >= 0; cur = slots_[static_cast<size_t>(cur)].next) {
++            slots_[static_cast<size_t>(cur)].freq >>= 1;
++        }
++    }
++
++private:
++    void q_push_back(Queue & q, int32_t idx, Loc loc) noexcept {
++        Slot & sl = slots_[static_cast<size_t>(idx)];
++        sl.loc  = loc;
++        sl.prev = q.tail;
++        sl.next = -1;
++        if (q.tail >= 0) {
++            slots_[static_cast<size_t>(q.tail)].next = idx;
++        } else {
++            q.head = idx;
++        }
++        q.tail = idx;
++        ++q.count;
++    }
++
++    int32_t q_pop_front(Queue & q) noexcept {
++        if (q.head < 0) return -1;
++        const int32_t idx = q.head;
++        Slot & sl = slots_[static_cast<size_t>(idx)];
++        q.head = sl.next;
++        if (q.head >= 0) {
++            slots_[static_cast<size_t>(q.head)].prev = -1;
++        } else {
++            q.tail = -1;
++        }
++        sl.prev = -1;
++        sl.next = -1;
++        --q.count;
++        return idx;
++    }
++
++    void ghost_insert(uint32_t flat_id) noexcept {
++        if (ghost_cap_ == 0u || flat_id >= ghost_pos_.size()) return;
++        if (ghost_pos_[flat_id] >= 0) return; // already in ghost
++        const uint32_t pos = ghost_head_;
++        const uint32_t old = ghost_ring_[pos];
++        if (old != UINT32_MAX && old < ghost_pos_.size() && ghost_pos_[old] == static_cast<int32_t>(pos)) {
++            ghost_pos_[old] = -1;
++        }
++        ghost_ring_[pos]    = flat_id;
++        ghost_pos_[flat_id] = static_cast<int32_t>(pos);
++        ghost_head_         = (ghost_head_ + 1u) % ghost_cap_;
++        if (ghost_count_ < ghost_cap_) ++ghost_count_;
++    }
++
++    bool ghost_consume(uint32_t flat_id) noexcept {
++        if (ghost_cap_ == 0u || flat_id >= ghost_pos_.size()) return false;
++        const int32_t pos = ghost_pos_[flat_id];
++        if (pos < 0) return false;
++        ghost_ring_[static_cast<size_t>(pos)] = UINT32_MAX;
++        ghost_pos_[flat_id] = -1;
++        return true;
++    }
++
++    int32_t evict_from_small(bool & out_wasted_prefetch) noexcept {
++        uint32_t scanned = 0;
++        const uint32_t limit = small_q_.count;
++        while (small_q_.count > 0u && scanned < limit) {
++            ++scanned;
++            const int32_t idx = q_pop_front(small_q_);
++            if (idx < 0) break;
++            Slot & sl = slots_[static_cast<size_t>(idx)];
++            if (sl.lock_count > 0u || sl.io_inflight > 0u) {
++                q_push_back(small_q_, idx, Loc::SMALL);
++                continue;
++            }
++            if (sl.freq > 0u && main_cap_ > 0u) {
++                sl.freq = 0;
++                q_push_back(main_q_, idx, Loc::MAIN);
++                if (main_q_.count > main_cap_) {
++                    int32_t mv = evict_from_main(out_wasted_prefetch);
++                    if (mv >= 0) return mv;
++                }
++            } else {
++                const uint32_t old_fid = sl.flat_id;
++                out_wasted_prefetch = sl.was_prefetched;
++                if (old_fid < flat_to_slot_.size()) {
++                    flat_to_slot_[old_fid] = -1;
++                }
++                ghost_insert(old_fid);
++                sl.loc = Loc::FREE;
++                ++evictions_;
++                return idx;
++            }
++        }
++        return -1;
++    }
++
++    int32_t evict_from_main(bool & out_wasted_prefetch) noexcept {
++        if (main_q_.count == 0u) return -1;
++        const uint32_t max_steps = main_q_.count * (static_cast<uint32_t>(max_freq_) + 1u);
++        uint32_t steps = 0;
++        while (main_q_.count > 0u && steps < max_steps) {
++            ++steps;
++            const int32_t idx = q_pop_front(main_q_);
++            if (idx < 0) break;
++            Slot & sl = slots_[static_cast<size_t>(idx)];
++            if (sl.lock_count > 0u || sl.io_inflight > 0u) {
++                q_push_back(main_q_, idx, Loc::MAIN);
++                continue;
++            }
++            if (sl.freq > 0u) {
++                --sl.freq;
++                q_push_back(main_q_, idx, Loc::MAIN);
++            } else {
++                const uint32_t old_fid = sl.flat_id;
++                out_wasted_prefetch = sl.was_prefetched;
++                if (old_fid < flat_to_slot_.size()) {
++                    flat_to_slot_[old_fid] = -1;
++                }
++                sl.loc = Loc::FREE;
++                ++evictions_;
++                return idx;
++            }
++        }
++        return -1;
++    }
++
++    int32_t evict_one(bool & out_wasted_prefetch) noexcept {
++        if (small_q_.count >= small_cap_ && small_q_.count > 0u) {
++            int32_t v = evict_from_small(out_wasted_prefetch);
++            if (v >= 0) return v;
++        }
++        int32_t v = evict_from_main(out_wasted_prefetch);
++        if (v >= 0) return v;
++        return evict_from_small(out_wasted_prefetch);
++    }
++
++    uint32_t cap_         = 0;
++    uint32_t small_cap_   = 0;
++    uint32_t main_cap_    = 0;
++    uint32_t ghost_cap_   = 0;
++    uint8_t  max_freq_    = 3;
++    uint64_t evictions_   = 0;
++    uint64_t bypass_cnt_  = 0;
++    uint64_t aging_cnt_   = 0;
++
++    std::vector<Slot>     slots_;
++    std::vector<uint32_t> free_stack_;
++    std::vector<int32_t>  flat_to_slot_;
++    Queue                 small_q_{};
++    Queue                 main_q_{};
++
++    std::vector<uint32_t> ghost_ring_;
++    std::vector<int32_t>  ghost_pos_;
++    uint32_t              ghost_head_  = 0;
++    uint32_t              ghost_count_ = 0;
++};
++
++// ----------------------------------------------------------------------------
++// Registered io_uring 512 MiB Slab Lookup
++// ----------------------------------------------------------------------------
++struct RegisteredSlabRegion {
++    uintptr_t base       = 0;
++    size_t    length     = 0;
++    int32_t   slab_index = -1;
++};
++
++static int32_t find_registered_slab(
++        const std::vector<RegisteredSlabRegion> & regions,
++        const void *                              dst,
++        size_t                                    len) noexcept {
++    const uintptr_t p = reinterpret_cast<uintptr_t>(dst);
++    for (const auto & r : regions) {
++        if (p >= r.base && (p - r.base) + len <= r.length) {
++            return r.slab_index;
++        }
++    }
++    return -1;
++}
++
++// ----------------------------------------------------------------------------
++// Double-Buffered Prompt Layer Window State
++// ----------------------------------------------------------------------------
++struct WindowHalfState {
++    int32_t  bound_layer    = -1;
++    uint32_t lock_count     = 0;
++    uint32_t inflight_count = 0;
++    uint32_t next_free[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    std::vector<int32_t> exp_to_slot[LLAMA_TS_RES_HALF_COUNT];    // [n_experts] -> local window slot or -1
++    std::vector<uint8_t> exp_ready[LLAMA_TS_RES_HALF_COUNT];      // [n_experts] -> 0/1
++    std::vector<uint8_t> exp_prefetched[LLAMA_TS_RES_HALF_COUNT]; // [n_experts] -> 0/1 (unconsumed prefetch)
++
++    void init(uint32_t n_experts) {
++        bound_layer    = -1;
++        lock_count     = 0;
++        inflight_count = 0;
++        for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++            for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                next_free[h][g] = 0;
++            }
++            exp_to_slot[h].assign(n_experts, -1);
++            exp_ready[h].assign(n_experts, 0);
++            exp_prefetched[h].assign(n_experts, 0);
++        }
++    }
++
++    uint64_t reset_for_layer(int32_t new_layer) {
++        uint64_t wasted = 0;
++        for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++            for (size_t e = 0; e < exp_prefetched[h].size(); ++e) {
++                if (exp_prefetched[h][e]) ++wasted;
++            }
++            for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                next_free[h][g] = 0;
++            }
++            std::fill(exp_to_slot[h].begin(), exp_to_slot[h].end(), -1);
++            std::fill(exp_ready[h].begin(), exp_ready[h].end(), 0);
++            std::fill(exp_prefetched[h].begin(), exp_prefetched[h].end(), 0);
++        }
++        bound_layer = new_layer;
++        return wasted;
++    }
++};
++
++struct ContextLocks {
++    struct S3Lock {
++        uint8_t  half    = 0;
++        uint8_t  gear    = 0;
++        uint32_t s3_slot = 0;
++    };
++    std::vector<S3Lock> s3_locks;
++    uint8_t             win_locked_mask = 0;
++};
++
++struct SliceReadTask {
++    uint32_t layer          = 0;
++    uint32_t expert         = 0;
++    uint8_t  half           = 0;
++    uint8_t  gear           = 0;
++    bool     is_window      = false;
++    uint8_t  win_buf        = 0;
++    uint32_t local_slot     = 0; // s3_slot if !is_window, else window local slot
++    uint32_t arena_slot     = 0; // global slot inside arena tensor
++    uint32_t file_idx       = 0;
++    uint64_t file_offset    = 0;
++    uint32_t slice_bytes    = 0;
++    uint32_t expected_crc   = 0;
++    bool     has_crc        = false;
++    bool     needs_staging  = false;
++    bool     is_tses        = false;
++    void *   arena_dst_ptr  = nullptr; // direct pointer if host-accessible
++    // Straddle-safe staging fields
++    uint64_t aligned_off    = 0;
++    uint32_t head_skip      = 0;
++    uint32_t aligned_len    = 0;
++    int32_t  stage_slot     = -1;
++    // Chunk tracking
++    uint32_t chunks_total   = 0;
++    uint32_t chunks_done    = 0;
++    uint64_t bytes_received = 0;
++};
++
++struct InflightPrefetch {
++    uint32_t gen              = 0;
++    SliceReadTask task;
++    bool     active           = false;
++    bool     used_by_demand   = false;
++    uint64_t next_chunk_off   = 0; // byte offset within read for incremental chunk submission
++    uint32_t chunks_submitted = 0;
++};
++
++// Discover CPU_REPACK buffer type via ggml_backend_dev_get_extra_bufts (no private headers needed)
++static ggml_backend_buffer_type_t find_cpu_repack_buft(ggml_backend_dev_t cpu_dev) {
++    if (!cpu_dev) return nullptr;
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu_dev);
++    if (!reg) return nullptr;
++    auto fn = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
++        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts"));
++    if (!fn) return nullptr;
++    ggml_backend_buffer_type_t * bufts = fn(cpu_dev);
++    while (bufts && *bufts) {
++        const char * name = ggml_backend_buft_name(*bufts);
++        if (name && std::strcmp(name, "CPU_REPACK") == 0) {
++            return *bufts;
++        }
++        ++bufts;
++    }
++    return nullptr;
++}
++
++} // namespace
++
++// ============================================================================
++// TSUSAGE1 v1 Reader / Writer & Hits/Byte Selector (delegated to PR-A)
++// ============================================================================
++
++bool llama_ts_usage_profile_load(
++        const char *             path,
++        llama_ts_usage_profile & out,
++        std::string *            err) {
++    out = {};
++    ts_usage_profile raw{};
++    if (!ts_usage_profile_load(path, raw, err)) {
++        return false;
++    }
++    out.n_layers          = raw.n_layers;
++    out.n_experts         = raw.n_experts;
++    out.n_tokens          = raw.n_tokens;
++    std::memcpy(out.model_digest.data(), raw.model_digest, 32);
++    out.block_indices     = std::move(raw.block_indices);
++    out.counts_gen        = std::move(raw.counts_gen);
++    out.counts_prompt     = std::move(raw.counts_prompt);
++    out.crc_gu            = std::move(raw.crc_gu);
++    out.crc_dn            = std::move(raw.crc_dn);
++    out.has_prompt_counts = raw.has_prompt_counts;
++    out.has_expert_crc    = raw.has_expert_crc;
++    return true;
++}
++
++bool llama_ts_usage_profile_save(
++        const char *                   path,
++        const llama_ts_usage_profile & prof,
++        std::string *                  err) {
++    ts_usage_profile raw{};
++    raw.n_layers          = prof.n_layers;
++    raw.n_experts         = prof.n_experts;
++    raw.n_tokens          = prof.n_tokens;
++    std::memcpy(raw.model_digest, prof.model_digest.data(), 32);
++    raw.block_indices     = prof.block_indices;
++    raw.counts_gen        = prof.counts_gen;
++    raw.counts_prompt     = prof.counts_prompt;
++    raw.crc_gu            = prof.crc_gu;
++    raw.crc_dn            = prof.crc_dn;
++    raw.has_prompt_counts = prof.has_prompt_counts;
++    raw.has_expert_crc    = prof.has_expert_crc;
++    return ts_usage_profile_save(path, raw, err);
++}
++
++void llama_ts_select_experts_by_hits_per_byte(
++        const std::vector<llama_ts_expert_candidate> & cands,
++        uint64_t                                       pin_budget_bytes,
++        uint64_t                                       warm_budget_bytes,
++        std::vector<uint8_t> &                         out_tier) {
++    std::vector<ts_expert_candidate> raw_cands;
++    raw_cands.reserve(cands.size());
++    for (const auto & c : cands) {
++        ts_expert_candidate rc{};
++        rc.layer_idx = c.layer_idx;
++        rc.expert_id = c.expert_id;
++        rc.count     = c.count;
++        rc.bytes     = c.bytes;
++        rc.gear_gu   = c.gear_gu;
++        rc.gear_dn   = c.gear_dn;
++        raw_cands.push_back(rc);
++    }
++    ts_select_experts_by_hits_per_byte(raw_cands, pin_budget_bytes, warm_budget_bytes, out_tier);
++}
++
++// ============================================================================
++// Core Residency Engine Implementation (`llama_ts_expert_residency::impl`)
++// ============================================================================
++
++struct llama_ts_expert_residency::impl {
++    mutable std::mutex mu;
++    llama_ts_residency_config cfg;
++    llama_ts_expert_residency * self = nullptr;
++
++    llama_ts_arena_backend_mode backend_mode = llama_ts_arena_backend_mode::CPU_HOST_DIRECT;
++    bool arena_host_writable                 = true;
++    bool arena_gear_repacked[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    ggml_type gear_ggml_types[LLAMA_TS_RES_GEAR_COUNT] = {
++        GGML_TYPE_TQ1_0,
++        GGML_TYPE_TS_LM9,
++        GGML_TYPE_TS_LM16,
++    };
++
++    // Backing I/O: dedicated demand & prefetch contexts per shard (and optional .tses v2)
++    std::vector<ts_io_ctx_t *> demand_ios;
++    std::vector<ts_io_ctx_t *> prefetch_ios;
++    tritspeed::TsesV2Reader    tses_reader;
++    ts_io_ctx_t *              tses_prefetch_io = nullptr;
++    tritspeed::FlashRouterPredictor flash_router;
++
++    uint32_t io_align      = 4096u;
++    uint32_t max_qd        = 32u;
++    uint32_t prefetch_qd   = 256u;
++    bool     is_direct_io  = false;
++    std::string io_backend_name;
++
++    // Arena ggml context, tensors, and backend buffers: [half][gear]
++    struct ggml_context * arena_ggml_ctx = nullptr;
++    struct ggml_tensor *  arena_tensors[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    ggml_backend_buffer_t arena_buffers[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    void *                arena_raw_allocs[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    size_t                arena_alloc_bytes[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++
++    uint32_t slice_bytes[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint32_t s3_slots[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint32_t win_half[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint32_t total_slots[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint32_t window_buffers = 0;
++    uint64_t total_arena_bytes = 0;
++
++    // Staging pool (used for GPU_DISCRETE_STAGED, CPU_REPACK_STAGED, .tses, and straddle-unaligned reads)
++    ggml_backend_buffer_t stage_backend_buf = nullptr;
++    void *                stage_raw_alloc   = nullptr;
++    void *                stage_base        = nullptr;
++    size_t                stage_slot_bytes  = 0;
++    uint32_t              stage_n_slots     = 0;
++    uint32_t              stage_demand_slots   = 0;
++    uint32_t              stage_prefetch_slots = 0;
++    std::vector<uint8_t>  stage_prefetch_in_use;
++
++    // Registered io_uring 512 MiB slab regions
++    std::vector<RegisteredSlabRegion> reg_regions;
++
++    // Per-layer / per-expert static metadata
++    std::vector<uint8_t> layer_active;      // [n_layers]
++    std::vector<int32_t> next_active_layer; // [n_layers] -> next active layer > il, or -1
++    std::vector<uint32_t> layer_active_ord; // [n_layers] -> 0, 1, 2... ordinal among active layers
++    uint32_t             n_active_layers = 0;
++    std::vector<std::array<int32_t, LLAMA_TS_RES_GEAR_COUNT>> n_pinned_gu; // [n_layers][3]
++    std::vector<std::array<int32_t, LLAMA_TS_RES_GEAR_COUNT>> n_pinned_dn; // [n_layers][3]
++    std::vector<int32_t> base_exp_map;     // [n_layers * 2 * n_experts]
++    std::vector<int8_t>  exp_gear[LLAMA_TS_RES_HALF_COUNT];   // [n_layers * n_experts] -> 0..2 or -1
++    std::vector<uint8_t> exp_pinned[LLAMA_TS_RES_HALF_COUNT]; // [n_layers * n_experts] -> 0/1
++
++    // Expected CRC32C tables (loaded from usage_path or cfg.expected_crc_*)
++    std::vector<uint32_t> crc_gu;
++    std::vector<uint32_t> crc_dn;
++    bool                  has_crc_table = false;
++
++    // Live usage pick counters (exported via --ts-expert-usage-out)
++    std::vector<uint64_t> counts_gen;    // [n_layers * n_experts]
++    std::vector<uint64_t> counts_prompt; // [n_layers * n_experts]
++
++    // S3-FIFO caches per (half, gear)
++    LockedS3FifoCache s3[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT];
++
++    // Double-buffered layer window (up to 2 halves)
++    WindowHalfState window[2];
++
++    // Per-context active slot locks + O(1) single-context hot cache
++    std::unordered_map<uint64_t, ContextLocks> ctx_locks;
++    uint64_t       last_ctx_id    = 0;
++    ContextLocks * last_ctx_locks = nullptr;
++
++    // Stable persistent op_ctx storage per ctx_id (never reallocated once created!)
++    std::unordered_map<uint64_t, std::unique_ptr<std::vector<llama_ts_expert_fetch_op_ctx>>> op_ctxs;
++
++    // O(1) In-flight async prefetch slot table (direct user_data indexing + flat dedup map)
++    std::vector<InflightPrefetch> pf_slots;
++    std::vector<uint32_t>         pf_free_slots;
++    std::vector<uint32_t>         pf_unsubmitted;
++    std::vector<uint32_t>         pf_win_slots[2];
++    std::vector<int32_t>          inflight_pf_slot[LLAMA_TS_RES_HALF_COUNT]; // [n_layers * n_experts] -> pf_slot or -1
++    uint32_t                      pf_active_count = 0;
++    uint32_t                      next_pf_gen     = 1;
++    std::vector<size_t>           prefetch_inflight_per_shard;
++
++    // Previous-token picks per layer for L+1 generation prefetch
++    std::vector<std::vector<uint32_t>> prev_gen_picks; // [n_layers]
++
++    // Hot-path reusable scratch buffers (zero heap allocs in steady state!)
++    struct MissItem {
++        uint32_t expert = 0;
++        uint8_t  half   = 0;
++        uint8_t  gear   = 0;
++    };
++    struct ReadaheadCand {
++        uint32_t expert   = 0;
++        uint8_t  half     = 0;
++        uint8_t  gear     = 0;
++        uint32_t file_idx = 0;
++        uint64_t sort_off = 0;
++    };
++    struct PendingChunk {
++        size_t   wave_pos     = 0;
++        uint32_t shard        = 0;
++        uint64_t file_offset  = 0;
++        void *   dst          = nullptr;
++        uint32_t length       = 0;
++        uint32_t min_required = 0; // exact chunk len except possibly last straddle chunk at EOF
++    };
++
++    std::vector<uint32_t>      scratch_unique_exps;
++    std::vector<uint32_t>      scratch_seen_gen;
++    uint32_t                   scratch_seen_epoch = 1;
++    std::vector<uint32_t>      scratch_missed_gen;
++    uint32_t                   scratch_missed_epoch = 1;
++    std::vector<MissItem>      scratch_misses;
++    std::vector<SliceReadTask> scratch_demand_tasks;
++    std::vector<SliceReadTask> scratch_gen_pf_plan;
++    std::vector<ReadaheadCand> scratch_readahead_cands;
++    std::vector<size_t>        scratch_wave_indices;
++    std::vector<PendingChunk>  scratch_chunks;
++    std::vector<size_t>        scratch_shard_inflight;
++    std::vector<ts_io_req_t>   scratch_submit_batch;
++
++    // Telemetry & memory baseline + once-flags (prevents double exit writes)
++    llama_ts_residency_stats stats;
++    uint64_t init_page_cache_bytes = 0;
++    uint64_t gen_aging_counter     = 0;
++    uint64_t gen_aging_interval    = 0;
++    mutable bool usage_saved       = false;
++    mutable bool telemetry_emitted = false;
++    mutable bool summary_printed   = false;
++
++    ~impl() {
++        // 1. Drain ALL in-flight prefetches before releasing any memory!
++        drain_all_prefetches_noexcept();
++
++        // 2. Save usage profile and emit telemetry ONCE on exit
++        try {
++            if (!cfg.usage_out_path.empty() && !usage_saved) {
++                if (save_usage_profile_locked(cfg.usage_out_path.c_str())) {
++                    usage_saved = true;
++                }
++            }
++            if (!cfg.telemetry_json_path.empty() && !telemetry_emitted) {
++                if (emit_telemetry_json_locked(cfg.telemetry_json_path.c_str())) {
++                    telemetry_emitted = true;
++                }
++            }
++            if (cfg.direct_io_telemetry && !summary_printed) {
++                LLAMA_LOG_INFO("%s\n", format_telemetry_summary_locked().c_str());
++                summary_printed = true;
++            }
++        } catch (...) {
++            // Never throw from destructor
++        }
++
++        // 3. Close I/O contexts BEFORE freeing registered slabs!
++        for (ts_io_ctx_t * io : prefetch_ios) {
++            if (io) ts_io_close(io);
++        }
++        prefetch_ios.clear();
++        for (ts_io_ctx_t * io : demand_ios) {
++            if (io) ts_io_close(io);
++        }
++        demand_ios.clear();
++        if (tses_prefetch_io) {
++            ts_io_close(tses_prefetch_io);
++            tses_prefetch_io = nullptr;
++        }
++        tses_reader.close();
++
++        // 4. Free backend buffers BEFORE freeing any host-wrapped pointers & ggml_context!
++        for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++            for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                if (arena_buffers[h][g]) {
++                    ggml_backend_buffer_free(arena_buffers[h][g]);
++                    arena_buffers[h][g] = nullptr;
++                }
++                if (arena_raw_allocs[h][g]) {
++                    ts_io_free_aligned(arena_raw_allocs[h][g]);
++                    arena_raw_allocs[h][g] = nullptr;
++                }
++            }
++        }
++        if (stage_backend_buf) {
++            ggml_backend_buffer_free(stage_backend_buf);
++            stage_backend_buf = nullptr;
++        }
++        if (stage_raw_alloc) {
++            ts_io_free_aligned(stage_raw_alloc);
++            stage_raw_alloc = nullptr;
++        }
++        if (arena_ggml_ctx) {
++            ggml_free(arena_ggml_ctx);
++            arena_ggml_ctx = nullptr;
++        }
++    }
++
++    // ------------------------------------------------------------------------
++    // Helpers
++    // ------------------------------------------------------------------------
++
++    inline uint32_t flat_id_of(uint32_t il, uint32_t e) const noexcept {
++        return il * cfg.n_experts + e;
++    }
++
++    inline void * arena_slot_host_ptr(uint8_t h, uint8_t g, uint32_t arena_slot) const noexcept {
++        if (!arena_host_writable || !arena_tensors[h][g] || !arena_tensors[h][g]->data) return nullptr;
++        return static_cast<uint8_t *>(arena_tensors[h][g]->data) +
++               static_cast<size_t>(arena_slot) * static_cast<size_t>(slice_bytes[h][g]);
++    }
++
++    inline void * stage_slot_ptr(int32_t slot) const noexcept {
++        if (slot < 0 || static_cast<uint32_t>(slot) >= stage_n_slots || !stage_base) return nullptr;
++        return static_cast<uint8_t *>(stage_base) + static_cast<size_t>(slot) * stage_slot_bytes;
++    }
++
++    int32_t acquire_prefetch_stage_slot() noexcept {
++        for (uint32_t i = 0; i < stage_prefetch_slots; ++i) {
++            if (!stage_prefetch_in_use[i]) {
++                stage_prefetch_in_use[i] = 1;
++                return static_cast<int32_t>(stage_demand_slots + i);
++            }
++        }
++        return -1;
++    }
++
++    void release_prefetch_stage_slot(int32_t slot) noexcept {
++        if (slot >= static_cast<int32_t>(stage_demand_slots) &&
++            static_cast<uint32_t>(slot) < stage_n_slots) {
++            stage_prefetch_in_use[static_cast<size_t>(slot) - stage_demand_slots] = 0;
++        }
++    }
++
++    bool prepare_slice_task(
++            uint32_t        il,
++            uint32_t        e,
++            uint8_t         h,
++            uint8_t         g,
++            bool            is_window,
++            uint8_t         win_b,
++            uint32_t        local_slot,
++            SliceReadTask & out) const noexcept {
++        const uint32_t fid = flat_id_of(il, e);
++        if (fid >= cfg.experts.size()) return false;
++        const auto & d = cfg.experts[fid];
++
++        out = {};
++        out.layer      = il;
++        out.expert     = e;
++        out.half       = h;
++        out.gear       = g;
++        out.is_window  = is_window;
++        out.win_buf    = win_b;
++        out.local_slot = local_slot;
++        out.arena_slot = is_window
++            ? (s3_slots[h][g] + static_cast<uint32_t>(win_b) * win_half[h][g] + local_slot)
++            : local_slot;
++
++        if (cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) {
++            const ts_ssd_index_entry_t * ent = tses_reader.lookup(il, e);
++            if (!ent) return false;
++            out.is_tses       = true;
++            out.file_idx      = 0;
++            out.file_offset   = ent->file_offset;
++            out.slice_bytes   = slice_bytes[h][g];
++            out.aligned_off   = ent->file_offset;
++            out.head_skip     = 0;
++            out.aligned_len   = ent->block_bytes;
++            out.expected_crc  = ent->checksum_crc32c;
++            out.has_crc       = true;
++            out.needs_staging = true;
++            out.arena_dst_ptr = arena_slot_host_ptr(h, g, out.arena_slot);
++            return true;
++        }
++
++        if (!d.valid) return false;
++        out.file_idx    = (h == LLAMA_TS_RES_HALF_GU) ? d.gu_file_idx : d.dn_file_idx;
++        out.file_offset = (h == LLAMA_TS_RES_HALF_GU) ? d.gu_offset   : d.dn_offset;
++        out.slice_bytes = (h == LLAMA_TS_RES_HALF_GU) ? d.gu_bytes    : d.dn_bytes;
++        if (out.slice_bytes == 0u || out.slice_bytes != slice_bytes[h][g]) {
++            return false;
++        }
++        if (has_crc_table && fid < crc_gu.size()) {
++            out.expected_crc = (h == LLAMA_TS_RES_HALF_GU) ? crc_gu[fid] : crc_dn[fid];
++            out.has_crc      = true;
++        }
++
++        out.arena_dst_ptr = arena_slot_host_ptr(h, g, out.arena_slot);
++
++        const uint64_t a = io_align;
++        const bool off_aligned = (out.file_offset & (a - 1u)) == 0u;
++        const bool len_aligned = (out.slice_bytes & (a - 1u)) == 0u;
++        const bool dst_aligned = out.arena_dst_ptr != nullptr &&
++                                 (reinterpret_cast<uintptr_t>(out.arena_dst_ptr) & (a - 1u)) == 0u;
++
++        out.needs_staging = (!arena_host_writable || arena_gear_repacked[h][g] || !off_aligned || !len_aligned || !dst_aligned);
++
++        if (out.needs_staging) {
++            out.aligned_off = out.file_offset & ~(a - 1u);
++            out.head_skip   = static_cast<uint32_t>(out.file_offset - out.aligned_off);
++            out.aligned_len = static_cast<uint32_t>(align_up_u64(static_cast<uint64_t>(out.head_skip) + out.slice_bytes, a));
++        } else {
++            out.aligned_off = out.file_offset;
++            out.head_skip   = 0;
++            out.aligned_len = out.slice_bytes;
++        }
++        return true;
++    }
++
++    // Verify CRC32C (if enabled) and materialize raw slice into the destination arena slot.
++    void verify_and_materialize_task(const SliceReadTask & t) {
++        const void * raw_slice = nullptr;
++
++        if (t.is_tses) {
++            const uint8_t * blk = static_cast<const uint8_t *>(stage_slot_ptr(t.stage_slot));
++            if (!blk) {
++                GGML_ABORT("tritspeed offload: missing staging buffer for .tses layer=%u expert=%u", t.layer, t.expert);
++            }
++            ts_expert_block_header_t bh{};
++            std::memcpy(&bh, blk, sizeof(bh));
++            if (bh.magic != TS_SSD_BLOCK_MAGIC || bh.layer_id != t.layer || bh.expert_id != t.expert) {
++                GGML_ABORT("tritspeed offload .tses header mismatch: layer=%u expert=%u got_magic=0x%08x (%u,%u)",
++                           t.layer, t.expert, bh.magic, bh.layer_id, bh.expert_id);
++            }
++            if (cfg.expert_crc) {
++                const int vrc = tses_reader.verify_block(t.layer, t.expert, blk, stage_slot_bytes, TS_CRC_FULL_HOT_PATH, false);
++                if (vrc != TS_IO_OK) {
++                    GGML_ABORT("tritspeed offload .tses CRC32C mismatch: layer=%u expert=%u status=%d (%s)",
++                               t.layer, t.expert, vrc, ts_io_strerror(vrc));
++                }
++                ++stats.crc_checks_passed;
++            }
++            const uint32_t off32 = (t.half == LLAMA_TS_RES_HALF_GU) ? bh.packed_offset[0][0] : bh.packed_offset[2][0];
++            const uint32_t len32 = (t.half == LLAMA_TS_RES_HALF_GU) ? bh.packed_bytes[0][0]  : bh.packed_bytes[2][0];
++            if (len32 < t.slice_bytes || static_cast<uint64_t>(off32) + t.slice_bytes > stage_slot_bytes) {
++                GGML_ABORT("tritspeed offload .tses slice out of bounds: layer=%u expert=%u half=%s off=%u len=%u need=%u",
++                           t.layer, t.expert, half_name(t.half), off32, len32, t.slice_bytes);
++            }
++            raw_slice = blk + off32;
++        } else if (t.needs_staging) {
++            const uint8_t * st = static_cast<const uint8_t *>(stage_slot_ptr(t.stage_slot));
++            if (!st) {
++                GGML_ABORT("tritspeed offload: missing staging slot for layer=%u expert=%u half=%s",
++                           t.layer, t.expert, half_name(t.half));
++            }
++            raw_slice = st + t.head_skip;
++        } else {
++            raw_slice = t.arena_dst_ptr;
++        }
++
++        // Strict CRC32C verification when --ts-expert-crc is enabled (§2.7, §5.4 step 6, §9 Test 6)
++        if (cfg.expert_crc && !t.is_tses) {
++            if (!t.has_crc) {
++                GGML_ABORT("tritspeed offload --ts-expert-crc enabled but no expected CRC32C table available for layer=%u expert=%u half=%s",
++                           t.layer, t.expert, half_name(t.half));
++            }
++            const uint32_t got_crc = ts_crc32c_hw(raw_slice, t.slice_bytes);
++            if (got_crc != t.expected_crc) {
++                GGML_ABORT("tritspeed offload CRC32C mismatch: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " len=%u got=0x%08x expected=0x%08x",
++                           t.layer, t.expert, half_name(t.half), t.file_idx, t.file_offset, t.slice_bytes, got_crc, t.expected_crc);
++            }
++            ++stats.crc_checks_passed;
++        }
++
++        // Materialize into arena tensor slot if not already DMA'd directly into final layout
++        if (!t.needs_staging) {
++            return;
++        }
++
++        struct ggml_tensor * arena_t = arena_tensors[t.half][t.gear];
++        GGML_ASSERT(arena_t != nullptr);
++        const size_t slot_off = static_cast<size_t>(t.arena_slot) * static_cast<size_t>(t.slice_bytes);
++
++        if (backend_mode == llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED) {
++            // H2D copy from pinned host staging into device VRAM arena
++            ggml_backend_tensor_set(arena_t, raw_slice, slot_off, t.slice_bytes);
++        } else if (arena_gear_repacked[t.half][t.gear]) {
++            GGML_ASSERT(cfg.cpu_repack_slice_fn != nullptr && arena_t->data != nullptr);
++            void * dst_repacked = static_cast<uint8_t *>(arena_t->data) + slot_off;
++            const bool ok = cfg.cpu_repack_slice_fn(
++                    gear_ggml_types[t.gear],
++                    raw_slice,
++                    dst_repacked,
++                    arena_t->ne[0],
++                    arena_t->ne[1]);
++            if (!ok) {
++                GGML_ABORT("tritspeed offload CPU repack failed: layer=%u expert=%u half=%s gear=%u",
++                           t.layer, t.expert, half_name(t.half), t.gear);
++            }
++        } else {
++            // Host-accessible arena with unaligned straddle staging fallback (or .tses unpack)
++            GGML_ASSERT(t.arena_dst_ptr != nullptr);
++            std::memcpy(t.arena_dst_ptr, raw_slice, t.slice_bytes);
++        }
++    }
++
++    // ------------------------------------------------------------------------
++    // 2 MiB Chunked Sliding-Window Synchronous Demand Batch Reader
++    // ------------------------------------------------------------------------
++    void execute_demand_batch(
++            std::vector<SliceReadTask> & tasks,
++            bool                         is_prompt,
++            bool                         is_warm_start = false) {
++        if (tasks.empty()) return;
++
++        // Sort by ascending (file_idx, aligned_off) for maximum sequential NVMe throughput!
++        std::sort(tasks.begin(), tasks.end(), [](const SliceReadTask & a, const SliceReadTask & b) {
++            if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
++            return a.aligned_off < b.aligned_off;
++        });
++
++        const uint64_t t_io0 = now_ns();
++        const size_t n_shards = (cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) ? 1u : demand_ios.size();
++        const size_t chunk_sz = align_up_sz(k_io_chunk_bytes, io_align);
++
++        // Partition tasks into waves so staged tasks never exceed `stage_demand_slots`.
++        size_t cursor = 0;
++        auto & wave_indices   = scratch_wave_indices;
++        auto & chunks         = scratch_chunks;
++        auto & shard_inflight = scratch_shard_inflight;
++        auto & submit_batch   = scratch_submit_batch;
++        if (shard_inflight.size() < n_shards) {
++            shard_inflight.resize(n_shards, 0);
++        }
++
++        while (cursor < tasks.size()) {
++            wave_indices.clear();
++            uint32_t staged_used = 0;
++
++            while (cursor < tasks.size()) {
++                SliceReadTask & t = tasks[cursor];
++                if (t.needs_staging) {
++                    if (staged_used >= stage_demand_slots) {
++                        break;
++                    }
++                    t.stage_slot = static_cast<int32_t>(staged_used++);
++                    ++stats.straddle_staged_ops;
++                } else {
++                    t.stage_slot = -1;
++                }
++                wave_indices.push_back(cursor++);
++            }
++
++            chunks.clear();
++            for (size_t wi = 0; wi < wave_indices.size(); ++wi) {
++                SliceReadTask & t = tasks[wave_indices[wi]];
++                void * base_dst = t.needs_staging ? stage_slot_ptr(t.stage_slot) : t.arena_dst_ptr;
++                GGML_ASSERT(base_dst != nullptr);
++
++                const uint32_t total_len = t.aligned_len;
++                const uint32_t min_total = t.is_tses ? t.aligned_len : (t.head_skip + t.slice_bytes);
++                uint32_t pos = 0;
++                uint32_t n_ch = 0;
++                while (pos < total_len) {
++                    const uint32_t clen = static_cast<uint32_t>(
++                        std::min<size_t>(chunk_sz, static_cast<size_t>(total_len - pos)));
++                    const uint32_t req_end = std::min<uint32_t>(min_total, pos + clen);
++                    const uint32_t min_req = (req_end > pos) ? (req_end - pos) : 0u;
++                    chunks.push_back(PendingChunk{
++                        wi,
++                        t.file_idx,
++                        t.aligned_off + pos,
++                        static_cast<uint8_t *>(base_dst) + pos,
++                        clen,
++                        min_req,
++                    });
++                    pos += clen;
++                    ++n_ch;
++                }
++                t.chunks_total   = n_ch;
++                t.chunks_done    = 0;
++                t.bytes_received = 0;
++            }
++
++            auto get_io = [&](uint32_t shard) -> ts_io_ctx_t * {
++                return (cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) ? tses_reader.io_ctx() : demand_ios[shard];
++            };
++
++            size_t next_chunk     = 0;
++            size_t total_inflight = 0;
++            std::fill(shard_inflight.begin(), shard_inflight.begin() + static_cast<std::ptrdiff_t>(n_shards), 0u);
++
++            auto handle_cqe = [&](uint32_t shard, const ts_io_cqe_t & cqe) {
++                const size_t cidx = static_cast<size_t>(cqe.user_data);
++                GGML_ASSERT(cidx < chunks.size());
++                const PendingChunk & pc = chunks[cidx];
++                SliceReadTask & t = tasks[wave_indices[pc.wave_pos]];
++
++                if (cqe.status != TS_IO_OK || cqe.bytes_read < pc.min_required) {
++                    GGML_ABORT("tritspeed offload I/O error: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " len=%u min_req=%u status=%d (%s) bytes_read=%u",
++                               t.layer, t.expert, half_name(t.half), shard, pc.file_offset, pc.length, pc.min_required,
++                               cqe.status, ts_io_strerror(cqe.status), cqe.bytes_read);
++                }
++                ++t.chunks_done;
++                t.bytes_received += cqe.bytes_read;
++            };
++
++            while (next_chunk < chunks.size() || total_inflight > 0u) {
++                // Fill submission queues up to max_qd per shard (batched per shard)
++                bool submitted_any = false;
++                while (next_chunk < chunks.size()) {
++                    const uint32_t sh = chunks[next_chunk].shard;
++                    if (shard_inflight[sh] >= max_qd) break;
++
++                    submit_batch.clear();
++                    while (next_chunk < chunks.size() &&
++                           chunks[next_chunk].shard == sh &&
++                           shard_inflight[sh] + submit_batch.size() < max_qd) {
++                        const PendingChunk & pc = chunks[next_chunk];
++                        ts_io_req_t r{};
++                        r.file_offset = pc.file_offset;
++                        r.dst         = pc.dst;
++                        r.length      = pc.length;
++                        r.slab_index  = find_registered_slab(reg_regions, pc.dst, pc.length);
++                        r.user_data   = static_cast<uint64_t>(next_chunk);
++                        submit_batch.push_back(r);
++                        ++next_chunk;
++                    }
++
++                    const int rc = ts_io_submit_async(get_io(sh), submit_batch.data(), submit_batch.size());
++                    if (rc != TS_IO_OK) {
++                        const PendingChunk & pc0 = chunks[static_cast<size_t>(submit_batch[0].user_data)];
++                        const SliceReadTask & t0 = tasks[wave_indices[pc0.wave_pos]];
++                        GGML_ABORT("tritspeed offload ts_io_submit_async failed: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " len=%u status=%d (%s)",
++                                   t0.layer, t0.expert, half_name(t0.half), sh, pc0.file_offset, pc0.length, rc, ts_io_strerror(rc));
++                    }
++                    shard_inflight[sh] += submit_batch.size();
++                    total_inflight     += submit_batch.size();
++                    submitted_any       = true;
++                }
++
++                // Reap completions: non-blocking poll first, then wait_one on a busy shard
++                size_t reaped = 0;
++                ts_io_cqe_t cqes[64];
++                for (size_t sh = 0; sh < n_shards; ++sh) {
++                    if (shard_inflight[sh] == 0u) continue;
++                    const int n = ts_io_poll(get_io(static_cast<uint32_t>(sh)), cqes, 64);
++                    if (n < 0) {
++                        GGML_ABORT("tritspeed offload ts_io_poll failed on shard=%zu status=%d (%s)", sh, n, ts_io_strerror(n));
++                    }
++                    for (int k = 0; k < n; ++k) {
++                        handle_cqe(static_cast<uint32_t>(sh), cqes[k]);
++                        --shard_inflight[sh];
++                        --total_inflight;
++                        ++reaped;
++                    }
++                }
++
++                if (reaped == 0u && total_inflight > 0u && (!submitted_any || next_chunk >= chunks.size())) {
++                    for (size_t sh = 0; sh < n_shards; ++sh) {
++                        if (shard_inflight[sh] == 0u) continue;
++                        ts_io_cqe_t cqe{};
++                        const int rc = ts_io_wait_one(get_io(static_cast<uint32_t>(sh)), &cqe);
++                        if (rc != TS_IO_OK) {
++                            GGML_ABORT("tritspeed offload ts_io_wait_one failed on shard=%zu status=%d (%s)", sh, rc, ts_io_strerror(rc));
++                        }
++                        handle_cqe(static_cast<uint32_t>(sh), cqe);
++                        --shard_inflight[sh];
++                        --total_inflight;
++                        break;
++                    }
++                }
++            }
++
++            // Validate full slice lengths, check CRC32C, and materialize wave into arena
++            for (size_t wi : wave_indices) {
++                SliceReadTask & t = tasks[wi];
++                const uint64_t need = t.is_tses ? t.aligned_len : (static_cast<uint64_t>(t.head_skip) + t.slice_bytes);
++                if (t.chunks_done != t.chunks_total || t.bytes_received < need) {
++                    GGML_ABORT("tritspeed offload short slice read: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " got=%" PRIu64 " need=%" PRIu64,
++                               t.layer, t.expert, half_name(t.half), t.file_idx, t.file_offset, t.bytes_received, need);
++                }
++                verify_and_materialize_task(t);
++
++                if (!is_warm_start) {
++                    if (is_prompt) {
++                        ++stats.disk_reads_prompt;
++                        stats.disk_bytes_prompt += t.aligned_len;
++                    } else {
++                        ++stats.disk_reads_gen;
++                        stats.disk_bytes_gen += t.aligned_len;
++                    }
++                } else {
++                    stats.warm_start_bytes += t.aligned_len;
++                }
++            }
++        }
++
++        if (!is_warm_start) {
++            stats.io_wait_ns_total += (now_ns() - t_io0);
++        }
++    }
++
++    // ------------------------------------------------------------------------
++    // O(1) Async Prefetch Engine (Dedicated `prefetch_ios`, Zero Demand Stall)
++    // ------------------------------------------------------------------------
++
++    inline uint8_t window_buf_for_layer(uint32_t il) const noexcept {
++        if (window_buffers < 2u || il >= layer_active_ord.size()) return 0u;
++        return static_cast<uint8_t>(layer_active_ord[il] & 1u);
++    }
++
++    ts_io_ctx_t * get_prefetch_io(uint32_t shard) const noexcept {
++        if (cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) return tses_prefetch_io;
++        return (shard < prefetch_ios.size()) ? prefetch_ios[shard] : nullptr;
++    }
++
++    uint32_t alloc_pf_slot() {
++        uint32_t slot = 0;
++        if (!pf_free_slots.empty()) {
++            slot = pf_free_slots.back();
++            pf_free_slots.pop_back();
++        } else {
++            slot = static_cast<uint32_t>(pf_slots.size());
++            pf_slots.emplace_back();
++        }
++        uint32_t gen = next_pf_gen++;
++        if (gen == 0u) gen = next_pf_gen++;
++        pf_slots[slot].gen = gen;
++        return slot;
++    }
++
++    // Submit any remaining chunks of active prefetches whose shard has queue room (O(unsubmitted))
++    void pump_prefetch_submissions() {
++        if (pf_unsubmitted.empty()) return;
++        const size_t chunk_sz = align_up_sz(k_io_chunk_bytes, io_align);
++        size_t w = 0;
++        for (size_t i = 0; i < pf_unsubmitted.size(); ++i) {
++            const uint32_t pf_slot = pf_unsubmitted[i];
++            InflightPrefetch & pf = pf_slots[pf_slot];
++            if (!pf.active || pf.chunks_submitted >= pf.task.chunks_total) {
++                continue;
++            }
++
++            const uint32_t sh = pf.task.file_idx;
++            ts_io_ctx_t * pio = get_prefetch_io(sh);
++            if (!pio) {
++                continue;
++            }
++
++            void * base_dst = pf.task.needs_staging ? stage_slot_ptr(pf.task.stage_slot) : pf.task.arena_dst_ptr;
++            GGML_ASSERT(base_dst != nullptr);
++
++            const uint64_t udata = (static_cast<uint64_t>(pf.gen) << 32) | static_cast<uint64_t>(pf_slot);
++
++            while (pf.chunks_submitted < pf.task.chunks_total && prefetch_inflight_per_shard[sh] < prefetch_qd) {
++                const uint64_t pos = pf.next_chunk_off;
++                const uint32_t clen = static_cast<uint32_t>(
++                    std::min<size_t>(chunk_sz, static_cast<size_t>(pf.task.aligned_len - pos)));
++                ts_io_req_t req{};
++                req.file_offset = pf.task.aligned_off + pos;
++                req.dst         = static_cast<uint8_t *>(base_dst) + pos;
++                req.length      = clen;
++                req.slab_index  = find_registered_slab(reg_regions, req.dst, clen);
++                req.user_data   = udata;
++
++                const int rc = ts_io_submit_async(pio, &req, 1);
++                if (rc == TS_IO_ERR_QUEUE_FULL) {
++                    break;
++                }
++                if (rc != TS_IO_OK) {
++                    GGML_ABORT("tritspeed offload prefetch submit failed: layer=%u expert=%u half=%s shard=%u status=%d (%s)",
++                               pf.task.layer, pf.task.expert, half_name(pf.task.half), sh, rc, ts_io_strerror(rc));
++                }
++                pf.next_chunk_off += clen;
++                ++pf.chunks_submitted;
++                ++prefetch_inflight_per_shard[sh];
++            }
++
++            if (pf.chunks_submitted < pf.task.chunks_total) {
++                pf_unsubmitted[w++] = pf_slot;
++            }
++        }
++        pf_unsubmitted.resize(w);
++    }
++
++    void finalize_prefetch_entry(uint32_t pf_slot) {
++        InflightPrefetch & pf = pf_slots[pf_slot];
++        const SliceReadTask & t = pf.task;
++        const uint64_t need = t.is_tses ? t.aligned_len : (static_cast<uint64_t>(t.head_skip) + t.slice_bytes);
++        if (t.bytes_received < need) {
++            GGML_ABORT("tritspeed offload prefetch short read: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " got=%" PRIu64 " need=%" PRIu64,
++                       t.layer, t.expert, half_name(t.half), t.file_idx, t.file_offset, t.bytes_received, need);
++        }
++
++        verify_and_materialize_task(t);
++        ++stats.disk_reads_prefetch;
++        stats.disk_bytes_prefetch += t.aligned_len;
++
++        if (t.needs_staging && t.stage_slot >= 0) {
++            release_prefetch_stage_slot(t.stage_slot);
++        }
++
++        if (t.is_window) {
++            WindowHalfState & ws = window[t.win_buf];
++            if (ws.inflight_count > 0u) --ws.inflight_count;
++            if (ws.bound_layer == static_cast<int32_t>(t.layer) &&
++                t.expert < ws.exp_ready[t.half].size()) {
++                ws.exp_ready[t.half][t.expert]      = 1;
++                ws.exp_prefetched[t.half][t.expert] = pf.used_by_demand ? 0u : 1u;
++            }
++        } else {
++            s3[t.half][t.gear].commit_loaded(t.local_slot, false);
++        }
++
++        const uint32_t fid = flat_id_of(t.layer, t.expert);
++        if (fid < inflight_pf_slot[t.half].size() &&
++            inflight_pf_slot[t.half][fid] == static_cast<int32_t>(pf_slot)) {
++            inflight_pf_slot[t.half][fid] = -1;
++        }
++        pf.active = false;
++        if (pf_active_count > 0u) --pf_active_count;
++        pf_free_slots.push_back(pf_slot);
++    }
++
++    void process_prefetch_cqe(uint32_t shard, const ts_io_cqe_t & cqe) {
++        if (prefetch_inflight_per_shard[shard] > 0u) {
++            --prefetch_inflight_per_shard[shard];
++        }
++
++        const uint32_t pf_slot = static_cast<uint32_t>(cqe.user_data & 0xFFFFFFFFu);
++        const uint32_t pf_gen  = static_cast<uint32_t>(cqe.user_data >> 32);
++        if (pf_slot >= pf_slots.size()) return;
++        InflightPrefetch & pf = pf_slots[pf_slot];
++        if (!pf.active || pf.gen != pf_gen) return;
++
++        if (cqe.status != TS_IO_OK || cqe.bytes_read == 0u) {
++            GGML_ABORT("tritspeed offload prefetch I/O error: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " status=%d (%s) bytes=%u",
++                       pf.task.layer, pf.task.expert, half_name(pf.task.half), shard, pf.task.file_offset,
++                       cqe.status, ts_io_strerror(cqe.status), cqe.bytes_read);
++        }
++        ++pf.task.chunks_done;
++        pf.task.bytes_received += cqe.bytes_read;
++        if (pf.task.chunks_done >= pf.task.chunks_total) {
++            finalize_prefetch_entry(pf_slot);
++        }
++    }
++
++    void poll_prefetch_completions() {
++        if (pf_active_count == 0u) return;
++        const size_t n_shards = prefetch_inflight_per_shard.size();
++        ts_io_cqe_t cqes[64];
++        for (size_t sh = 0; sh < n_shards; ++sh) {
++            if (prefetch_inflight_per_shard[sh] == 0u) continue;
++            ts_io_ctx_t * pio = get_prefetch_io(static_cast<uint32_t>(sh));
++            if (!pio) continue;
++            const int n = ts_io_poll(pio, cqes, 64);
++            if (n < 0) {
++                GGML_ABORT("tritspeed offload prefetch ts_io_poll failed on shard=%zu status=%d (%s)", sh, n, ts_io_strerror(n));
++            }
++            for (int k = 0; k < n; ++k) {
++                process_prefetch_cqe(static_cast<uint32_t>(sh), cqes[k]);
++            }
++        }
++        pump_prefetch_submissions();
++    }
++
++    // O(1) wait for a specific in-flight prefetch (identified by slot + generation) to finish.
++    void wait_prefetch_slot(uint32_t pf_slot, uint32_t pf_gen) {
++        const uint64_t t0 = now_ns();
++        while (pf_slot < pf_slots.size() && pf_slots[pf_slot].active && pf_slots[pf_slot].gen == pf_gen) {
++            pump_prefetch_submissions();
++            const uint32_t sh = pf_slots[pf_slot].task.file_idx;
++            ts_io_ctx_t * pio = get_prefetch_io(sh);
++            GGML_ASSERT(pio != nullptr);
++
++            ts_io_cqe_t cqe{};
++            const int rc = ts_io_wait_one(pio, &cqe);
++            if (rc != TS_IO_OK) {
++                GGML_ABORT("tritspeed offload prefetch ts_io_wait_one failed on shard=%u status=%d (%s)", sh, rc, ts_io_strerror(rc));
++            }
++            process_prefetch_cqe(sh, cqe);
++        }
++        stats.io_wait_ns_total += (now_ns() - t0);
++    }
++
++    // Wait for all in-flight prefetches targeting window buffer `win_b`.
++    void drain_window_prefetches(uint8_t win_b) {
++        const uint64_t t0 = now_ns();
++        auto & wslots = pf_win_slots[win_b];
++        while (window[win_b].inflight_count > 0u) {
++            pump_prefetch_submissions();
++            uint32_t wait_shard = UINT32_MAX;
++            size_t w = 0;
++            for (size_t i = 0; i < wslots.size(); ++i) {
++                const uint32_t ps = wslots[i];
++                const InflightPrefetch & pf = pf_slots[ps];
++                if (pf.active && pf.task.is_window && pf.task.win_buf == win_b) {
++                    wslots[w++] = ps;
++                    if (wait_shard == UINT32_MAX && prefetch_inflight_per_shard[pf.task.file_idx] > 0u) {
++                        wait_shard = pf.task.file_idx;
++                    }
++                }
++            }
++            wslots.resize(w);
++
++            if (wait_shard == UINT32_MAX) {
++                // Drain any busy shard to free queue space
++                for (size_t sh = 0; sh < prefetch_inflight_per_shard.size(); ++sh) {
++                    if (prefetch_inflight_per_shard[sh] > 0u) {
++                        wait_shard = static_cast<uint32_t>(sh);
++                        break;
++                    }
++                }
++            }
++            if (wait_shard == UINT32_MAX) break;
++
++            ts_io_cqe_t cqe{};
++            const int rc = ts_io_wait_one(get_prefetch_io(wait_shard), &cqe);
++            if (rc != TS_IO_OK) {
++                GGML_ABORT("tritspeed offload drain_window ts_io_wait_one failed shard=%u status=%d (%s)", wait_shard, rc, ts_io_strerror(rc));
++            }
++            process_prefetch_cqe(wait_shard, cqe);
++        }
++        wslots.clear();
++        stats.io_wait_ns_total += (now_ns() - t0);
++    }
++
++    void drain_all_prefetches_noexcept() noexcept {
++        try {
++            while (pf_active_count > 0u) {
++                pump_prefetch_submissions();
++                bool waited = false;
++                for (size_t sh = 0; sh < prefetch_inflight_per_shard.size(); ++sh) {
++                    if (prefetch_inflight_per_shard[sh] == 0u) continue;
++                    ts_io_cqe_t cqe{};
++                    if (ts_io_wait_one(get_prefetch_io(static_cast<uint32_t>(sh)), &cqe) == TS_IO_OK) {
++                        process_prefetch_cqe(static_cast<uint32_t>(sh), cqe);
++                    } else {
++                        --prefetch_inflight_per_shard[sh];
++                    }
++                    waited = true;
++                    break;
++                }
++                if (!waited) break;
++            }
++            pf_unsubmitted.clear();
++            pf_win_slots[0].clear();
++            pf_win_slots[1].clear();
++        } catch (...) {
++        }
++    }
++
++    // O(1) check if an expert half is currently in-flight as a prefetch -> returns pf_slot or -1
++    inline int32_t find_inflight_prefetch_slot(uint32_t il, uint32_t e, uint8_t h) const noexcept {
++        const uint32_t fid = flat_id_of(il, e);
++        if (fid >= inflight_pf_slot[h].size()) return -1;
++        return inflight_pf_slot[h][fid];
++    }
++
++    // Queue an async prefetch task (already has slot reserved).
++    bool enqueue_prefetch_task(SliceReadTask task) {
++        if (task.needs_staging) {
++            task.stage_slot = acquire_prefetch_stage_slot();
++            if (task.stage_slot < 0) {
++                return false;
++            }
++        }
++        const size_t chunk_sz = align_up_sz(k_io_chunk_bytes, io_align);
++        task.chunks_total   = static_cast<uint32_t>((task.aligned_len + chunk_sz - 1u) / chunk_sz);
++        task.chunks_done    = 0;
++        task.bytes_received = 0;
++
++        const uint32_t pf_slot = alloc_pf_slot();
++        InflightPrefetch & pf = pf_slots[pf_slot];
++        pf.task             = task;
++        pf.active           = true;
++        pf.used_by_demand   = false;
++        pf.next_chunk_off   = 0;
++        pf.chunks_submitted = 0;
++
++        const uint32_t fid = flat_id_of(task.layer, task.expert);
++        inflight_pf_slot[task.half][fid] = static_cast<int32_t>(pf_slot);
++        ++pf_active_count;
++        pf_unsubmitted.push_back(pf_slot);
++
++        if (task.is_window) {
++            ++window[task.win_buf].inflight_count;
++            pf_win_slots[task.win_buf].push_back(pf_slot);
++        }
++        ++stats.prefetch_issued;
++        return true;
++    }
++
++    // Whole-layer read-ahead for Prompt Mode (§5.5): read all unpinned non-S3 experts of `next_il` into `next_b`
++    void launch_prompt_layer_readahead(uint32_t next_il) {
++        if (!cfg.enable_prefetch || window_buffers < 2u) return;
++        if (next_il >= cfg.n_layers || !layer_active[next_il]) return;
++
++        const uint8_t next_b = window_buf_for_layer(next_il);
++        if (window[next_b].lock_count > 0u) return; // another context currently holds this window half
++
++        if (window[next_b].inflight_count > 0u) {
++            if (window[next_b].bound_layer == static_cast<int32_t>(next_il)) {
++                return; // already reading ahead this exact layer!
++            }
++            drain_window_prefetches(next_b);
++        }
++
++        if (window[next_b].bound_layer == static_cast<int32_t>(next_il)) {
++            return; // already ready!
++        }
++
++        stats.prefetch_wasted += window[next_b].reset_for_layer(static_cast<int32_t>(next_il));
++
++        auto & cands = scratch_readahead_cands;
++        cands.clear();
++
++        for (uint32_t e = 0; e < cfg.n_experts; ++e) {
++            const uint32_t fid = flat_id_of(next_il, e);
++            for (uint8_t h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                if (exp_pinned[h][fid]) continue;
++                const int8_t g = exp_gear[h][fid];
++                if (g < 0) continue;
++                // Skip if already in S3-FIFO decode cache!
++                if (s3[h][g].probe_ready(fid) >= 0) continue;
++                // Skip if already being prefetched into S3-FIFO!
++                if (find_inflight_prefetch_slot(next_il, e, h) >= 0) continue;
++
++                SliceReadTask probe{};
++                if (!prepare_slice_task(next_il, e, h, static_cast<uint8_t>(g), true, next_b, 0u, probe)) {
++                    continue;
++                }
++                if (probe.needs_staging && stage_prefetch_slots == 0u) {
++                    continue;
++                }
++                cands.push_back(ReadaheadCand{ e, h, static_cast<uint8_t>(g), probe.file_idx, probe.aligned_off });
++            }
++        }
++
++        // Sort by ascending (file_idx, aligned_off) for sequential NVMe read-ahead!
++        std::sort(cands.begin(), cands.end(), [](const ReadaheadCand & a, const ReadaheadCand & b) {
++            if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
++            return a.sort_off < b.sort_off;
++        });
++
++        for (const auto & c : cands) {
++            uint32_t & nf = window[next_b].next_free[c.half][c.gear];
++            if (nf >= win_half[c.half][c.gear]) continue;
++
++            SliceReadTask t{};
++            if (!prepare_slice_task(next_il, c.expert, c.half, c.gear, true, next_b, nf, t)) {
++                continue;
++            }
++            if (!enqueue_prefetch_task(t)) {
++                // Out of prefetch staging slots for this staged slice; leave `nf` untouched
++                // and `exp_to_slot == -1` so demand will cleanly service it!
++                continue;
++            }
++            window[next_b].exp_to_slot[c.half][c.expert] = static_cast<int32_t>(nf);
++            window[next_b].exp_ready[c.half][c.expert]   = 0;
++            ++nf;
++        }
++        pump_prefetch_submissions();
++    }
++
++    // Demand-first async L+1 prefetch for Generation Mode (§7.3)
++    void launch_gen_prefetch(uint32_t next_il) {
++        if (!cfg.enable_prefetch || cfg.max_gen_prefetch == 0u) return;
++        if (next_il >= cfg.n_layers || !layer_active[next_il]) return;
++        const auto & cands = prev_gen_picks[next_il];
++        if (cands.empty()) return;
++
++        uint32_t issued_experts = 0;
++        auto & plan = scratch_gen_pf_plan;
++        plan.clear();
++
++        for (uint32_t e : cands) {
++            if (issued_experts >= cfg.max_gen_prefetch) break;
++            if (e >= cfg.n_experts) continue;
++            const uint32_t fid = flat_id_of(next_il, e);
++
++            bool any_for_expert = false;
++            for (uint8_t h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                if (exp_pinned[h][fid]) continue;
++                const int8_t g = exp_gear[h][fid];
++                if (g < 0 || s3[h][g].capacity() == 0u) continue;
++                if (s3[h][g].probe_any(fid) >= 0) continue; // already resident or in-flight!
++                if (find_inflight_prefetch_slot(next_il, e, h) >= 0) continue;
++
++                uint32_t slot = 0;
++                bool wasted_prev = false;
++                if (!s3[h][g].reserve_for_load(fid, /*is_prefetch=*/true, slot, wasted_prev)) {
++                    continue;
++                }
++                if (wasted_prev) ++stats.prefetch_wasted;
++
++                SliceReadTask t{};
++                if (!prepare_slice_task(next_il, e, h, static_cast<uint8_t>(g), false, 0, slot, t)) {
++                    s3[h][g].abort_reserved(slot);
++                    continue;
++                }
++                if (t.needs_staging && stage_prefetch_slots == 0u) {
++                    s3[h][g].abort_reserved(slot);
++                    continue;
++                }
++                plan.push_back(t);
++                any_for_expert = true;
++            }
++            if (any_for_expert) ++issued_experts;
++        }
++
++        std::sort(plan.begin(), plan.end(), [](const SliceReadTask & a, const SliceReadTask & b) {
++            if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
++            return a.aligned_off < b.aligned_off;
++        });
++
++        for (auto & t : plan) {
++            if (!enqueue_prefetch_task(t)) {
++                s3[t.half][t.gear].abort_reserved(t.local_slot);
++            }
++        }
++        pump_prefetch_submissions();
++    }
++
++    // ------------------------------------------------------------------------
++    // Per-Context Lock Release (with O(1) single-context hot cache)
++    // ------------------------------------------------------------------------
++
++    ContextLocks & get_ctx_locks_locked(uint64_t ctx_id) {
++        if (last_ctx_locks != nullptr && last_ctx_id == ctx_id) {
++            return *last_ctx_locks;
++        }
++        ContextLocks & cl = ctx_locks[ctx_id];
++        last_ctx_id    = ctx_id;
++        last_ctx_locks = &cl;
++        return cl;
++    }
++
++    void unlock_context_locked(uint64_t ctx_id) {
++        ContextLocks * cl_ptr = nullptr;
++        if (last_ctx_locks != nullptr && last_ctx_id == ctx_id) {
++            cl_ptr = last_ctx_locks;
++        } else {
++            auto it = ctx_locks.find(ctx_id);
++            if (it == ctx_locks.end()) return;
++            cl_ptr         = &it->second;
++            last_ctx_id    = ctx_id;
++            last_ctx_locks = cl_ptr;
++        }
++        ContextLocks & cl = *cl_ptr;
++        for (const auto & lk : cl.s3_locks) {
++            s3[lk.half][lk.gear].unlock_slot(lk.s3_slot);
++        }
++        cl.s3_locks.clear();
++        for (uint8_t b = 0; b < 2u; ++b) {
++            if (cl.win_locked_mask & (1u << b)) {
++                if (window[b].lock_count > 0u) --window[b].lock_count;
++            }
++        }
++        cl.win_locked_mask = 0;
++    }
++
++    // ------------------------------------------------------------------------
++    // Core Fetch Step (`fetch_layer`, §5.4, §5.5, §5.6)
++    // ------------------------------------------------------------------------
++
++    void fetch_layer_locked(
++            uint64_t        ctx_id,
++            uint32_t        il,
++            const int32_t * sel_exps,
++            int64_t         n_tokens,
++            int64_t         k_used,
++            int32_t *       out_exp_map_i32) {
++        const uint64_t t_fetch0 = now_ns();
++        GGML_ASSERT(il < cfg.n_layers && out_exp_map_i32 != nullptr);
++
++        // 1. Copy base pinned expert map for layer `il` into output tensor [n_experts, 2]
++        const size_t layer_map_elems = static_cast<size_t>(cfg.n_experts) * 2u;
++        std::memcpy(
++            out_exp_map_i32,
++            base_exp_map.data() + static_cast<size_t>(il) * layer_map_elems,
++            layer_map_elems * sizeof(int32_t));
++
++        // 2. Unlock slots previously locked by this context (previous layer has finished on GPU!)
++        unlock_context_locked(ctx_id);
++
++        // 3. Reap any completed background prefetches (non-blocking!)
++        poll_prefetch_completions();
++
++        if (!layer_active[il] || !sel_exps || n_tokens <= 0 || k_used <= 0) {
++            return;
++        }
++
++        // 4. Deduplicate distinct selected experts (zero heap allocations via epoch table!)
++        if (++scratch_seen_epoch == 0u) {
++            std::fill(scratch_seen_gen.begin(), scratch_seen_gen.end(), 0u);
++            scratch_seen_epoch = 1u;
++        }
++        scratch_unique_exps.clear();
++        const int64_t total_picks = n_tokens * k_used;
++        for (int64_t i = 0; i < total_picks; ++i) {
++            const int32_t e = sel_exps[i];
++            if (e < 0 || static_cast<uint32_t>(e) >= cfg.n_experts) {
++                GGML_ABORT("tritspeed offload: selected expert id %d out of range [0, %u) at layer %u",
++                           e, cfg.n_experts, il);
++            }
++            const uint32_t ue = static_cast<uint32_t>(e);
++            if (scratch_seen_gen[ue] != scratch_seen_epoch) {
++                scratch_seen_gen[ue] = scratch_seen_epoch;
++                scratch_unique_exps.push_back(ue);
++            }
++        }
++
++        const bool is_prompt = (static_cast<uint64_t>(n_tokens) >= cfg.window_prefetch_min_tokens);
++        ContextLocks & cl = get_ctx_locks_locked(ctx_id);
++        scratch_demand_tasks.clear();
++
++        auto lock_win = [&](uint8_t wb) {
++            if ((cl.win_locked_mask & (1u << wb)) == 0u) {
++                cl.win_locked_mask |= static_cast<uint8_t>(1u << wb);
++                ++window[wb].lock_count;
++            }
++        };
++
++        auto lock_s3 = [&](uint8_t h, uint8_t g, uint32_t slot) {
++            s3[h][g].lock_slot(slot);
++            cl.s3_locks.push_back(ContextLocks::S3Lock{ h, g, slot });
++        };
++
++        auto patch_map = [&](uint8_t h, uint8_t g, uint32_t e, uint32_t arena_slot) {
++            const uint32_t np = static_cast<uint32_t>(
++                (h == LLAMA_TS_RES_HALF_GU) ? n_pinned_gu[il][g] : n_pinned_dn[il][g]);
++            out_exp_map_i32[static_cast<size_t>(h) * cfg.n_experts + e] =
++                llama_ts_exp_map_i32_encode(cfg.gear_ids[g], np + arena_slot);
++        };
++
++        uint32_t demand_missing_experts = 0;
++
++        if (is_prompt) {
++            // ================================================================
++            // PROMPT READING MODE (§5.5): Double-Buffered Layer Window + Bypass
++            // ================================================================
++            ++stats.prompt_layer_evals;
++            if (il == first_active_layer_) {
++                stats.prompt_tokens += static_cast<uint64_t>(n_tokens);
++            }
++
++            // Record prompt picks
++            for (int64_t i = 0; i < total_picks; ++i) {
++                const uint32_t ue = static_cast<uint32_t>(sel_exps[i]);
++                ++counts_prompt[flat_id_of(il, ue)];
++            }
++
++            const uint8_t win_b = window_buf_for_layer(il);
++            // Drain any in-flight read-ahead targeting `win_b`
++            if (window[win_b].inflight_count > 0u) {
++                drain_window_prefetches(win_b);
++            }
++            if (window[win_b].bound_layer != static_cast<int32_t>(il)) {
++                if (window[win_b].lock_count > 0u) {
++                    GGML_ABORT("tritspeed offload: prompt window buffer %u still locked by another context when binding layer %u",
++                               win_b, il);
++                }
++                stats.prefetch_wasted += window[win_b].reset_for_layer(static_cast<int32_t>(il));
++            }
++            lock_win(win_b);
++
++            for (uint32_t e : scratch_unique_exps) {
++                const uint32_t fid = flat_id_of(il, e);
++                bool exp_had_miss = false;
++
++                for (uint8_t h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    ++stats.picks_total;
++                    if (exp_pinned[h][fid]) {
++                        ++stats.pinned_hits;
++                        continue;
++                    }
++                    const int8_t g8 = exp_gear[h][fid];
++                    if (g8 < 0) continue;
++                    const uint8_t g = static_cast<uint8_t>(g8);
++
++                    // 1. Reuse existing S3-FIFO decode cache entry without re-reading or evicting!
++                    const int32_t s3_hit = s3[h][g].probe_ready(fid);
++                    if (s3_hit >= 0) {
++                        s3[h][g].touch_bypass(fid);
++                        lock_s3(h, g, static_cast<uint32_t>(s3_hit));
++                        patch_map(h, g, e, static_cast<uint32_t>(s3_hit));
++                        ++stats.arena_hits;
++                        continue;
++                    }
++
++                    // 2. Check if already loaded/read-ahead in `window[win_b]`
++                    const int32_t wslot = window[win_b].exp_to_slot[h][e];
++                    if (wslot >= 0 && window[win_b].exp_ready[h][e]) {
++                        if (window[win_b].exp_prefetched[h][e]) {
++                            window[win_b].exp_prefetched[h][e] = 0;
++                            ++stats.prefetch_used;
++                        }
++                        s3[h][g].touch_bypass(fid);
++                        const uint32_t aslot = s3_slots[h][g] + static_cast<uint32_t>(win_b) * win_half[h][g] + static_cast<uint32_t>(wslot);
++                        patch_map(h, g, e, aslot);
++                        ++stats.window_hits;
++                        continue;
++                    }
++
++                    // 3. Missing: bypass S3-FIFO (zero evictions!) and allocate slot in `window[win_b]`
++                    s3[h][g].touch_bypass(fid);
++                    uint32_t local_w = 0;
++                    if (wslot >= 0) {
++                        local_w = static_cast<uint32_t>(wslot);
++                    } else {
++                        uint32_t & nf = window[win_b].next_free[h][g];
++                        if (nf >= win_half[h][g]) {
++                            GGML_ABORT("tritspeed offload: prompt layer window exhausted at layer=%u half=%s gear=%u (cap=%u)",
++                                       il, half_name(h), g, win_half[h][g]);
++                        }
++                        local_w = nf++;
++                        window[win_b].exp_to_slot[h][e] = static_cast<int32_t>(local_w);
++                    }
++                    window[win_b].exp_ready[h][e] = 0;
++
++                    SliceReadTask t{};
++                    if (!prepare_slice_task(il, e, h, g, true, win_b, local_w, t)) {
++                        GGML_ABORT("tritspeed offload: missing descriptor for layer=%u expert=%u half=%s",
++                                   il, e, half_name(h));
++                    }
++                    scratch_demand_tasks.push_back(t);
++                    ++stats.misses;
++                    exp_had_miss = true;
++                }
++                if (exp_had_miss) ++demand_missing_experts;
++            }
++
++            // Batched 2 MiB chunked O_DIRECT reads for all missing slices of layer `il`
++            if (!scratch_demand_tasks.empty()) {
++                execute_demand_batch(scratch_demand_tasks, /*is_prompt=*/true);
++                for (const auto & t : scratch_demand_tasks) {
++                    window[win_b].exp_ready[t.half][t.expert] = 1;
++                    patch_map(t.half, t.gear, t.expert, t.arena_slot);
++                }
++            }
++
++            // Kick off whole-layer async read-ahead of the next active MoE layer into the OTHER window half!
++            if (il < next_active_layer.size() && next_active_layer[il] >= 0) {
++                launch_prompt_layer_readahead(static_cast<uint32_t>(next_active_layer[il]));
++            }
++        } else {
++            // ================================================================
++            // GENERATION MODE (§5.6): Global S3-FIFO + In-Flight Dedup + L+1 Prefetch
++            // ================================================================
++            ++stats.gen_layer_evals;
++            if (il == first_active_layer_) {
++                stats.gen_tokens += static_cast<uint64_t>(n_tokens);
++            }
++
++            // Record generation picks & save for next token's L+1 prefetch
++            for (int64_t i = 0; i < total_picks; ++i) {
++                const uint32_t ue = static_cast<uint32_t>(sel_exps[i]);
++                ++counts_gen[flat_id_of(il, ue)];
++            }
++            prev_gen_picks[il].assign(scratch_unique_exps.begin(), scratch_unique_exps.end());
++
++            auto & misses = scratch_misses;
++            misses.clear();
++            const uint8_t win_b = window_buf_for_layer(il);
++
++            // Pass 1: Classify pinned / S3-FIFO hits / window hits / in-flight prefetch attachments and LOCK ALL HITS FIRST!
++            for (uint32_t e : scratch_unique_exps) {
++                const uint32_t fid = flat_id_of(il, e);
++                for (uint8_t h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    ++stats.picks_total;
++                    if (exp_pinned[h][fid]) {
++                        ++stats.pinned_hits;
++                        continue;
++                    }
++                    const int8_t g8 = exp_gear[h][fid];
++                    if (g8 < 0) continue;
++                    const uint8_t g = static_cast<uint8_t>(g8);
++
++                    bool consumed_pf = false;
++                    const int32_t hit_slot = s3[h][g].lookup_ready(fid, &consumed_pf);
++                    if (hit_slot >= 0) {
++                        if (consumed_pf) ++stats.prefetch_used;
++                        lock_s3(h, g, static_cast<uint32_t>(hit_slot));
++                        patch_map(h, g, e, static_cast<uint32_t>(hit_slot));
++                        ++stats.arena_hits;
++                        continue;
++                    }
++
++                    // Reuse already-ready slot in layer window `win_b` (prevents window fallback overflow!)
++                    if (window_buffers > 0u &&
++                        window[win_b].bound_layer == static_cast<int32_t>(il) &&
++                        window[win_b].exp_to_slot[h][e] >= 0 &&
++                        window[win_b].exp_ready[h][e]) {
++                        if (window[win_b].exp_prefetched[h][e]) {
++                            window[win_b].exp_prefetched[h][e] = 0;
++                            ++stats.prefetch_used;
++                        }
++                        lock_win(win_b);
++                        const uint32_t wslot = static_cast<uint32_t>(window[win_b].exp_to_slot[h][e]);
++                        const uint32_t aslot = s3_slots[h][g] + static_cast<uint32_t>(win_b) * win_half[h][g] + wslot;
++                        patch_map(h, g, e, aslot);
++                        ++stats.window_hits;
++                        continue;
++                    }
++
++                    // Check O(1) in-flight prefetch deduplication table!
++                    const int32_t pf_slot_i32 = find_inflight_prefetch_slot(il, e, h);
++                    if (pf_slot_i32 >= 0) {
++                        const uint32_t pf_slot = static_cast<uint32_t>(pf_slot_i32);
++                        InflightPrefetch & pf = pf_slots[pf_slot];
++                        pf.used_by_demand = true;
++                        const uint32_t pf_gen  = pf.gen;
++                        const bool     pf_win  = pf.task.is_window;
++                        const uint8_t  pf_wb   = pf.task.win_buf;
++                        const uint32_t pf_loc  = pf.task.local_slot;
++                        const uint32_t pf_aslt = pf.task.arena_slot;
++                        wait_prefetch_slot(pf_slot, pf_gen);
++                        ++stats.prefetch_used;
++                        if (pf_win) {
++                            lock_win(pf_wb);
++                            patch_map(h, g, e, pf_aslt);
++                            ++stats.window_hits;
++                        } else {
++                            // Now committed & ready in S3-FIFO
++                            bool dummy = false;
++                            s3[h][g].lookup_ready(fid, &dummy);
++                            lock_s3(h, g, pf_loc);
++                            patch_map(h, g, e, pf_loc);
++                            ++stats.arena_hits;
++                        }
++                        continue;
++                    }
++
++                    misses.push_back(MissItem{ e, h, g });
++                }
++            }
++
++            // Pass 2: Acquire S3-FIFO slots (or layer-window fallback in tiny-arena mode) for misses
++            bool window_fallback_prepared = false;
++
++            auto ensure_window_fallback = [&]() {
++                if (window_fallback_prepared) return;
++                if (window[win_b].inflight_count > 0u) {
++                    drain_window_prefetches(win_b);
++                }
++                if (window[win_b].bound_layer != static_cast<int32_t>(il)) {
++                    if (window[win_b].lock_count > 0u) {
++                        GGML_ABORT("tritspeed offload: window fallback buffer %u locked while servicing layer %u",
++                                   win_b, il);
++                    }
++                    stats.prefetch_wasted += window[win_b].reset_for_layer(static_cast<int32_t>(il));
++                }
++                lock_win(win_b);
++                window_fallback_prepared = true;
++            };
++
++            if (++scratch_missed_epoch == 0u) {
++                std::fill(scratch_missed_gen.begin(), scratch_missed_gen.end(), 0u);
++                scratch_missed_epoch = 1u;
++            }
++            for (const auto & m : misses) {
++                const uint32_t fid = flat_id_of(il, m.expert);
++
++                uint32_t s3_slot = 0;
++                bool wasted_pf = false;
++                if (s3[m.half][m.gear].reserve_for_load(fid, /*is_prefetch=*/false, s3_slot, wasted_pf)) {
++                    if (wasted_pf) ++stats.prefetch_wasted;
++                    lock_s3(m.half, m.gear, s3_slot);
++                    SliceReadTask t{};
++                    if (!prepare_slice_task(il, m.expert, m.half, m.gear, false, 0, s3_slot, t)) {
++                        GGML_ABORT("tritspeed offload: missing descriptor for layer=%u expert=%u half=%s",
++                                   il, m.expert, half_name(m.half));
++                    }
++                    scratch_demand_tasks.push_back(t);
++                    ++stats.misses;
++                    if (scratch_missed_gen[m.expert] != scratch_missed_epoch) {
++                        scratch_missed_gen[m.expert] = scratch_missed_epoch;
++                        ++demand_missing_experts;
++                    }
++                } else {
++                    // Tiny-arena mode (§9 Test 2) or all S3 slots locked by concurrent contexts:
++                    // seamlessly serve from layer window `win_b`!
++                    ensure_window_fallback();
++                    const int32_t existing_w = window[win_b].exp_to_slot[m.half][m.expert];
++                    if (existing_w >= 0 && window[win_b].exp_ready[m.half][m.expert]) {
++                        // Became ready when ensure_window_fallback() drained window prefetches!
++                        if (window[win_b].exp_prefetched[m.half][m.expert]) {
++                            window[win_b].exp_prefetched[m.half][m.expert] = 0;
++                            ++stats.prefetch_used;
++                        }
++                        const uint32_t aslot = s3_slots[m.half][m.gear] +
++                            static_cast<uint32_t>(win_b) * win_half[m.half][m.gear] +
++                            static_cast<uint32_t>(existing_w);
++                        patch_map(m.half, m.gear, m.expert, aslot);
++                        ++stats.window_hits;
++                        continue;
++                    }
++
++                    uint32_t local_w = 0;
++                    if (existing_w >= 0) {
++                        local_w = static_cast<uint32_t>(existing_w);
++                    } else {
++                        uint32_t & nf = window[win_b].next_free[m.half][m.gear];
++                        if (nf >= win_half[m.half][m.gear]) {
++                            GGML_ABORT("tritspeed offload: both S3-FIFO and window exhausted at layer=%u half=%s gear=%u",
++                                       il, half_name(m.half), m.gear);
++                        }
++                        local_w = nf++;
++                        window[win_b].exp_to_slot[m.half][m.expert] = static_cast<int32_t>(local_w);
++                    }
++                    window[win_b].exp_ready[m.half][m.expert] = 0;
++
++                    SliceReadTask t{};
++                    if (!prepare_slice_task(il, m.expert, m.half, m.gear, true, win_b, local_w, t)) {
++                        GGML_ABORT("tritspeed offload: missing descriptor for layer=%u expert=%u half=%s",
++                                   il, m.expert, half_name(m.half));
++                    }
++                    scratch_demand_tasks.push_back(t);
++                    ++stats.misses;
++                    if (scratch_missed_gen[m.expert] != scratch_missed_epoch) {
++                        scratch_missed_gen[m.expert] = scratch_missed_epoch;
++                        ++demand_missing_experts;
++                    }
++                }
++            }
++
++            // Pass 3: Submit ALL missing slices at once (batched, offset-sorted, 2 MiB chunked, verified)
++            if (!scratch_demand_tasks.empty()) {
++                execute_demand_batch(scratch_demand_tasks, /*is_prompt=*/false);
++                for (const auto & t : scratch_demand_tasks) {
++                    if (t.is_window) {
++                        window[t.win_buf].exp_ready[t.half][t.expert] = 1;
++                    } else {
++                        s3[t.half][t.gear].commit_loaded(t.local_slot, false);
++                    }
++                    patch_map(t.half, t.gear, t.expert, t.arena_slot);
++                }
++            }
++
++            // Record miss histogram (bucket 0..8, 9+)
++            const size_t bucket = std::min<size_t>(demand_missing_experts, 9u);
++            ++stats.miss_hist[bucket];
++
++            // Periodic S3-FIFO frequency aging (every 256 tokens across active layers)
++            if (gen_aging_interval > 0u && (++gen_aging_counter % gen_aging_interval) == 0u) {
++                for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                        if (s3[h][g].capacity() > 0u) {
++                            s3[h][g].decay_frequencies();
++                        }
++                    }
++                }
++            }
++
++            // Demand-first async L+1 prefetch: ONLY if this layer had ZERO demand misses!
++            if (demand_missing_experts == 0u) {
++                if (il < next_active_layer.size() && next_active_layer[il] >= 0) {
++                    launch_gen_prefetch(static_cast<uint32_t>(next_active_layer[il]));
++                }
++            } else if (cfg.enable_prefetch && cfg.max_gen_prefetch > 0u) {
++                ++stats.prefetch_preempted;
++            }
++        }
++
++        const uint64_t dt_ns = now_ns() - t_fetch0;
++        stats.fetch_ns_total += dt_ns;
++        if (demand_missing_experts == 0u && !is_prompt) {
++            ++stats.fetch_zero_miss_calls;
++            stats.fetch_zero_miss_ns += dt_ns;
++        }
++    }
++
++    // ------------------------------------------------------------------------
++    // Warm-Start S3-FIFO Main Queue (freq = 3) from Usage Profile (§7.2)
++    // ------------------------------------------------------------------------
++
++    uint32_t warm_start_from_profile_locked(const llama_ts_usage_profile & prof) {
++        const uint64_t t0 = now_ns();
++        std::vector<llama_ts_expert_candidate> cands;
++        cands.reserve(cfg.n_layers * cfg.n_experts);
++
++        // Map profile block_indices -> layer index inside profile
++        std::unordered_map<uint32_t, uint32_t> blk_to_prof_row;
++        for (uint32_t pi = 0; pi < prof.block_indices.size(); ++pi) {
++            blk_to_prof_row[prof.block_indices[pi]] = pi;
++        }
++
++        for (uint32_t il = 0; il < cfg.n_layers; ++il) {
++            if (!layer_active[il]) continue;
++            auto it = blk_to_prof_row.find(il);
++            if (it == blk_to_prof_row.end()) continue;
++            const uint32_t pi = it->second;
++
++            for (uint32_t e = 0; e < cfg.n_experts && e < prof.n_experts; ++e) {
++                const uint32_t fid = flat_id_of(il, e);
++                if (exp_pinned[0][fid] && exp_pinned[1][fid]) continue;
++                const int8_t g_gu = exp_gear[0][fid];
++                const int8_t g_dn = exp_gear[1][fid];
++                if (g_gu < 0 && g_dn < 0) continue;
++
++                const uint64_t cnt = prof.counts_gen[static_cast<size_t>(pi) * prof.n_experts + e];
++                if (cnt == 0u) continue;
++                uint64_t bytes = 0;
++                if (!exp_pinned[0][fid] && g_gu >= 0) bytes += slice_bytes[0][g_gu];
++                if (!exp_pinned[1][fid] && g_dn >= 0) bytes += slice_bytes[1][g_dn];
++                if (bytes == 0u) continue;
++
++                cands.push_back(llama_ts_expert_candidate{
++                    il, e, cnt, bytes,
++                    static_cast<uint8_t>(g_gu >= 0 ? g_gu : 0),
++                    static_cast<uint8_t>(g_dn >= 0 ? g_dn : 0),
++                });
++            }
++        }
++
++        if (cands.empty()) return 0u;
++
++        // Sort descending by hits / byte with exact 128-bit comparison & deterministic (layer_idx, expert_id) tie-break
++        std::sort(cands.begin(), cands.end(), [](const llama_ts_expert_candidate & a, const llama_ts_expert_candidate & b) {
++#if defined(__SIZEOF_INT128__)
++            __extension__ typedef unsigned __int128 ts_u128_t;
++            const ts_u128_t lhs = static_cast<ts_u128_t>(a.count) * static_cast<ts_u128_t>(b.bytes);
++            const ts_u128_t rhs = static_cast<ts_u128_t>(b.count) * static_cast<ts_u128_t>(a.bytes);
++            if (lhs != rhs) return lhs > rhs;
++#else
++            const double sa = static_cast<double>(a.count) / static_cast<double>(a.bytes);
++            const double sb = static_cast<double>(b.count) / static_cast<double>(b.bytes);
++            if (sa != sb) return sa > sb;
++#endif
++            if (a.count != b.count) return a.count > b.count;
++            if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
++            return a.expert_id < b.expert_id;
++        });
++
++        // Fill up to main_cap (leaving Small probation queue open!)
++        uint32_t rem[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++        for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++            for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                rem[h][g] = std::min(s3[h][g].free_count(), s3[h][g].main_cap());
++            }
++        }
++
++        std::vector<SliceReadTask> warm_tasks;
++        uint32_t warmed_experts = 0;
++
++        for (const auto & c : cands) {
++            const uint32_t fid = flat_id_of(c.layer_idx, c.expert_id);
++            const bool need_gu = (!exp_pinned[0][fid] && exp_gear[0][fid] >= 0 &&
++                                  s3[0][c.gear_gu].probe_any(fid) < 0 && rem[0][c.gear_gu] > 0u);
++            const bool need_dn = (!exp_pinned[1][fid] && exp_gear[1][fid] >= 0 &&
++                                  s3[1][c.gear_dn].probe_any(fid) < 0 && rem[1][c.gear_dn] > 0u);
++            if (!need_gu && !need_dn) continue;
++
++            // Keep both halves paired when both are cold
++            if (!exp_pinned[0][fid] && !exp_pinned[1][fid] && (!need_gu || !need_dn)) {
++                continue;
++            }
++
++            bool added = false;
++            if (need_gu) {
++                uint32_t slot = 0;
++                bool dummy = false;
++                if (s3[0][c.gear_gu].reserve_for_load(fid, false, slot, dummy)) {
++                    SliceReadTask t{};
++                    if (prepare_slice_task(c.layer_idx, c.expert_id, 0, c.gear_gu, false, 0, slot, t)) {
++                        warm_tasks.push_back(t);
++                        --rem[0][c.gear_gu];
++                        added = true;
++                    } else {
++                        s3[0][c.gear_gu].abort_reserved(slot);
++                    }
++                }
++            }
++            if (need_dn) {
++                uint32_t slot = 0;
++                bool dummy = false;
++                if (s3[1][c.gear_dn].reserve_for_load(fid, false, slot, dummy)) {
++                    SliceReadTask t{};
++                    if (prepare_slice_task(c.layer_idx, c.expert_id, 1, c.gear_dn, false, 0, slot, t)) {
++                        warm_tasks.push_back(t);
++                        --rem[1][c.gear_dn];
++                        added = true;
++                    } else {
++                        s3[1][c.gear_dn].abort_reserved(slot);
++                    }
++                }
++            }
++            if (added) ++warmed_experts;
++        }
++
++        if (!warm_tasks.empty()) {
++            execute_demand_batch(warm_tasks, /*is_prompt=*/false, /*is_warm_start=*/true);
++            for (const auto & t : warm_tasks) {
++                s3[t.half][t.gear].commit_loaded(t.local_slot, /*force_main_warm=*/true, /*warm_freq=*/3u);
++            }
++        }
++
++        stats.warm_start_ns      += (now_ns() - t0);
++        stats.warm_start_experts += warmed_experts;
++        return warmed_experts;
++    }
++
++    // ------------------------------------------------------------------------
++    // Usage Profile Export & Structured §10 JSON Telemetry
++    // ------------------------------------------------------------------------
++
++    bool save_usage_profile_locked(const char * path) const {
++        if (!path || path[0] == '\0') return false;
++
++        llama_ts_usage_profile prof{};
++        prof.n_experts         = cfg.n_experts;
++        prof.n_tokens          = stats.gen_tokens + stats.prompt_tokens;
++        prof.model_digest      = cfg.model_digest;
++        prof.has_prompt_counts = true;
++        prof.has_expert_crc    = has_crc_table;
++
++        for (uint32_t il = 0; il < cfg.n_layers; ++il) {
++            if (!layer_active[il]) continue;
++            prof.block_indices.push_back(il);
++        }
++        prof.n_layers = static_cast<uint32_t>(prof.block_indices.size());
++        if (prof.n_layers == 0u) return false;
++
++        const size_t total_le = static_cast<size_t>(prof.n_layers) * cfg.n_experts;
++        prof.counts_gen.resize(total_le, 0);
++        prof.counts_prompt.resize(total_le, 0);
++        if (has_crc_table) {
++            prof.crc_gu.resize(total_le, 0);
++            prof.crc_dn.resize(total_le, 0);
++        }
++
++        for (uint32_t pi = 0; pi < prof.n_layers; ++pi) {
++            const uint32_t il = prof.block_indices[pi];
++            const size_t src_off = static_cast<size_t>(il) * cfg.n_experts;
++            const size_t dst_off = static_cast<size_t>(pi) * cfg.n_experts;
++            std::memcpy(prof.counts_gen.data() + dst_off, counts_gen.data() + src_off, cfg.n_experts * sizeof(uint64_t));
++            std::memcpy(prof.counts_prompt.data() + dst_off, counts_prompt.data() + src_off, cfg.n_experts * sizeof(uint64_t));
++            if (has_crc_table) {
++                std::memcpy(prof.crc_gu.data() + dst_off, crc_gu.data() + src_off, cfg.n_experts * sizeof(uint32_t));
++                std::memcpy(prof.crc_dn.data() + dst_off, crc_dn.data() + src_off, cfg.n_experts * sizeof(uint32_t));
++            }
++        }
++
++        std::string err;
++        if (!llama_ts_usage_profile_save(path, prof, &err)) {
++            LLAMA_LOG_WARN("tritspeed offload: failed to save usage profile '%s': %s\n", path, err.c_str());
++            return false;
++        }
++        return true;
++    }
++
++    llama_ts_residency_stats snapshot_stats_locked() const {
++        llama_ts_residency_stats st = stats;
++        uint64_t ev = 0, byp = 0, age = 0;
++        for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++            for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                ev  += s3[h][g].evictions();
++                byp += s3[h][g].bypass_touches();
++                age += s3[h][g].aging_passes();
++            }
++        }
++        st.s3_evictions      = ev;
++        st.s3_bypass_touches = byp;
++        st.s3_aging_passes   = age;
++        st.pinned_bytes      = cfg.pinned_bytes;
++        st.arena_bytes       = total_arena_bytes;
++        st.window_buffers    = window_buffers;
++        st.is_direct_io      = is_direct_io;
++        st.io_backend_name   = io_backend_name;
++        st.arena_backend_name = backend_mode_to_str(backend_mode);
++        return st;
++    }
++
++    std::string format_telemetry_json_locked() const {
++        const auto st = snapshot_stats_locked();
++        const double inv_picks = (st.picks_total > 0u) ? (1.0 / static_cast<double>(st.picks_total)) : 0.0;
++        const double inv_gtok  = (st.gen_tokens > 0u)  ? (1.0 / static_cast<double>(st.gen_tokens))  : 0.0;
++        const double reads_per_tok = static_cast<double>(st.disk_reads_gen) * inv_gtok;
++        const double mb_per_tok    = (static_cast<double>(st.disk_bytes_gen) / (1024.0 * 1024.0)) * inv_gtok;
++        const double mb_prompt     = static_cast<double>(st.disk_bytes_prompt) / (1024.0 * 1024.0);
++        const double io_wait_ms    = static_cast<double>(st.io_wait_ns_total) * 1e-6;
++        const double io_wait_tok   = io_wait_ms * inv_gtok;
++        const double zm_avg_us     = (st.fetch_zero_miss_calls > 0u)
++            ? (static_cast<double>(st.fetch_zero_miss_ns) * 1e-3 / static_cast<double>(st.fetch_zero_miss_calls))
++            : 0.0;
++        const double zm_ms_per_tok = (static_cast<double>(st.fetch_zero_miss_ns) * 1e-6) * inv_gtok;
++
++        const uint64_t peak_rss_b = query_peak_rss_bytes();
++        const auto cur_mem = query_linux_meminfo();
++        const double pc_delta_mb = cur_mem.valid
++            ? (static_cast<double>(static_cast<int64_t>(cur_mem.page_cache_bytes) -
++                                   static_cast<int64_t>(init_page_cache_bytes)) / (1024.0 * 1024.0))
++            : 0.0;
++
++        std::ostringstream os;
++        os << std::fixed << std::setprecision(4);
++        os << "{"
++           << "\"build_commit\":\"" << json_escape(cfg.build_commit) << "\","
++           << "\"model\":\"" << json_escape(cfg.model_name) << "\","
++           << "\"model_digest\":\"" << hex_digest(cfg.model_digest) << "\","
++           << "\"machine\":\"" << json_escape(query_hostname()) << "\","
++           << "\"arena_backend\":\"" << st.arena_backend_name << "\","
++           << "\"io_backend\":\"" << json_escape(st.io_backend_name) << "\","
++           << "\"direct_io\":" << (st.is_direct_io ? "true" : "false") << ","
++           << "\"gen_tokens\":" << st.gen_tokens << ","
++           << "\"prompt_tokens\":" << st.prompt_tokens << ","
++           << "\"gen_layer_evals\":" << st.gen_layer_evals << ","
++           << "\"prompt_layer_evals\":" << st.prompt_layer_evals << ","
++           << "\"disk_reads_gen\":" << st.disk_reads_gen << ","
++           << "\"disk_bytes_gen\":" << st.disk_bytes_gen << ","
++           << "\"reads_per_gen_tok\":" << reads_per_tok << ","
++           << "\"mb_per_gen_tok\":" << mb_per_tok << ","
++           << "\"disk_reads_prompt\":" << st.disk_reads_prompt << ","
++           << "\"disk_bytes_prompt\":" << st.disk_bytes_prompt << ","
++           << "\"mb_prompt_total\":" << mb_prompt << ","
++           << "\"picks_total\":" << st.picks_total << ","
++           << "\"pinned_hits\":" << st.pinned_hits << ","
++           << "\"arena_hits\":" << st.arena_hits << ","
++           << "\"window_hits\":" << st.window_hits << ","
++           << "\"misses\":" << st.misses << ","
++           << "\"pinned_hit_rate\":" << (static_cast<double>(st.pinned_hits) * inv_picks) << ","
++           << "\"arena_hit_rate\":" << (static_cast<double>(st.arena_hits) * inv_picks) << ","
++           << "\"miss_rate\":" << (static_cast<double>(st.misses) * inv_picks) << ","
++           << "\"miss_hist\":[";
++        for (size_t i = 0; i < st.miss_hist.size(); ++i) {
++            if (i > 0) os << ",";
++            os << st.miss_hist[i];
++        }
++        os << "],"
++           << "\"io_wait_ms_total\":" << io_wait_ms << ","
++           << "\"io_wait_ms_per_gen_tok\":" << io_wait_tok << ","
++           << "\"fetch_zero_miss_calls\":" << st.fetch_zero_miss_calls << ","
++           << "\"fetch_zero_miss_us_avg\":" << zm_avg_us << ","
++           << "\"fetch_zero_miss_ms_per_gen_tok\":" << zm_ms_per_tok << ","
++           << "\"prefetch_issued\":" << st.prefetch_issued << ","
++           << "\"prefetch_used\":" << st.prefetch_used << ","
++           << "\"prefetch_wasted\":" << st.prefetch_wasted << ","
++           << "\"prefetch_preempted\":" << st.prefetch_preempted << ","
++           << "\"s3_evictions\":" << st.s3_evictions << ","
++           << "\"s3_bypass_touches\":" << st.s3_bypass_touches << ","
++           << "\"s3_aging_passes\":" << st.s3_aging_passes << ","
++           << "\"crc_checks_passed\":" << st.crc_checks_passed << ","
++           << "\"straddle_staged_ops\":" << st.straddle_staged_ops << ","
++           << "\"startup_ms\":" << (static_cast<double>(st.startup_ns) * 1e-6) << ","
++           << "\"warm_start_ms\":" << (static_cast<double>(st.warm_start_ns) * 1e-6) << ","
++           << "\"warm_start_experts\":" << st.warm_start_experts << ","
++           << "\"pinned_mb\":" << (static_cast<double>(st.pinned_bytes) / (1024.0 * 1024.0)) << ","
++           << "\"arena_mb\":" << (static_cast<double>(st.arena_bytes) / (1024.0 * 1024.0)) << ","
++           << "\"window_buffers\":" << st.window_buffers << ","
++           << "\"peak_rss_mb\":" << (static_cast<double>(peak_rss_b) / (1024.0 * 1024.0)) << ","
++           << "\"page_cache_delta_mb\":" << pc_delta_mb
++           << "}";
++        return os.str();
++    }
++
++    bool emit_telemetry_json_locked(const char * path) const {
++        if (!path || path[0] == '\0') return false;
++        const std::string line = format_telemetry_json_locked();
++        if (std::strcmp(path, "-") == 0) {
++            std::fprintf(stderr, "%s\n", line.c_str());
++            std::fflush(stderr);
++            return true;
++        }
++        std::ofstream f(path, std::ios::out | std::ios::app);
++        if (!f.is_open()) {
++            LLAMA_LOG_WARN("tritspeed offload: failed to open telemetry JSON path '%s'\n", path);
++            return false;
++        }
++        f << line << "\n";
++        f.flush();
++        return f.good();
++    }
++
++    std::string format_telemetry_summary_locked() const {
++        const auto st = snapshot_stats_locked();
++        const double hit_pct = (st.picks_total > 0u)
++            ? (100.0 * static_cast<double>(st.pinned_hits + st.arena_hits + st.window_hits) / static_cast<double>(st.picks_total))
++            : 0.0;
++        return format(
++            "tritspeed offload residency [%s / %s direct=%d]: pinned=%.1f MiB arena=%.1f MiB (win=%ux) "
++            "picks=%" PRIu64 " hit=%.2f%% (pin=%" PRIu64 " s3=%" PRIu64 " win=%" PRIu64 " miss=%" PRIu64 ") "
++            "reads(gen=%" PRIu64 "/%.1f MiB, prompt=%" PRIu64 "/%.1f MiB, pf=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64 ") "
++            "io_wait=%.2f ms evict=%" PRIu64,
++            st.arena_backend_name.c_str(), st.io_backend_name.c_str(), st.is_direct_io ? 1 : 0,
++            static_cast<double>(st.pinned_bytes) / (1024.0 * 1024.0),
++            static_cast<double>(st.arena_bytes) / (1024.0 * 1024.0),
++            st.window_buffers,
++            st.picks_total, hit_pct, st.pinned_hits, st.arena_hits, st.window_hits, st.misses,
++            st.disk_reads_gen, static_cast<double>(st.disk_bytes_gen) / (1024.0 * 1024.0),
++            st.disk_reads_prompt, static_cast<double>(st.disk_bytes_prompt) / (1024.0 * 1024.0),
++            st.prefetch_issued, st.prefetch_used, st.prefetch_wasted,
++            static_cast<double>(st.io_wait_ns_total) * 1e-6, st.s3_evictions);
++    }
++
++    uint32_t first_active_layer_ = 0;
++};
++
++// ============================================================================
++// Public `llama_ts_expert_residency` Methods
++// ============================================================================
++
++llama_ts_expert_residency::llama_ts_expert_residency() : pimpl(std::make_unique<impl>()) {
++    pimpl->self = this;
++}
++
++llama_ts_expert_residency::~llama_ts_expert_residency() = default;
++
++std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
++        const llama_ts_residency_config & cfg_in) {
++    const uint64_t t_start = now_ns();
++    if (cfg_in.n_layers == 0u || cfg_in.n_experts == 0u || cfg_in.n_embd == 0u || cfg_in.n_ff_exp == 0u) {
++        throw std::runtime_error("llama_ts_expert_residency::create: invalid model dimensions");
++    }
++
++    auto res = std::make_shared<llama_ts_expert_residency>();
++    auto & im = *res->pimpl;
++    im.cfg = cfg_in;
++    if (im.cfg.window_prefetch_min_tokens == 0u) {
++        im.cfg.window_prefetch_min_tokens = 256u;
++    }
++    im.max_qd      = std::clamp<uint32_t>(im.cfg.queue_depth ? im.cfg.queue_depth : 32u, 1u, 1024u);
++    im.prefetch_qd = std::clamp<uint32_t>(std::max<uint32_t>(im.max_qd * 2u, 256u), 256u, 1024u);
++
++    const LinuxMemInfo init_mem = query_linux_meminfo();
++    im.init_page_cache_bytes = init_mem.page_cache_bytes;
++
++    const size_t total_le = static_cast<size_t>(im.cfg.n_layers) * im.cfg.n_experts;
++    im.layer_active.assign(im.cfg.n_layers, 0);
++    im.next_active_layer.assign(im.cfg.n_layers, -1);
++    im.layer_active_ord.assign(im.cfg.n_layers, 0);
++    im.n_pinned_gu.assign(im.cfg.n_layers, { 0, 0, 0 });
++    im.n_pinned_dn.assign(im.cfg.n_layers, { 0, 0, 0 });
++    im.base_exp_map.assign(total_le * 2u, static_cast<int32_t>(LLAMA_TS_EXP_MAP_I32_MISSING));
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        im.exp_gear[h].assign(total_le, -1);
++        im.exp_pinned[h].assign(total_le, 0);
++        im.inflight_pf_slot[h].assign(total_le, -1);
++    }
++    im.counts_gen.assign(total_le, 0);
++    im.counts_prompt.assign(total_le, 0);
++    im.prev_gen_picks.resize(im.cfg.n_layers);
++    im.scratch_seen_gen.assign(im.cfg.n_experts, 0);
++    im.scratch_missed_gen.assign(im.cfg.n_experts, 0);
++    im.scratch_unique_exps.reserve(im.cfg.n_experts);
++    im.scratch_misses.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.scratch_demand_tasks.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.scratch_gen_pf_plan.reserve(static_cast<size_t>(std::max<uint32_t>(4u, im.cfg.max_gen_prefetch)) * 2u);
++    im.scratch_readahead_cands.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.scratch_wave_indices.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.scratch_chunks.reserve(static_cast<size_t>(im.cfg.n_experts) * 4u);
++    im.scratch_submit_batch.reserve(im.max_qd);
++    im.pf_slots.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.pf_unsubmitted.reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.pf_win_slots[0].reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++    im.pf_win_slots[1].reserve(static_cast<size_t>(im.cfg.n_experts) * 2u);
++
++    // Auto-detect concrete per-slot ggml_type (supports TQ1_0/TS_PTQ1_0 in slot 0,
++    // TS_LM9/TS_TQ2_0/TS_PTQ2_0 in slot 1, TS_LM16 in slot 2).
++    bool gear_type_seen[LLAMA_TS_RES_GEAR_COUNT]{};
++    auto record_gear_type = [&](int slot, ggml_type t) {
++        if (slot < 0 || slot >= LLAMA_TS_RES_GEAR_COUNT || t == GGML_TYPE_COUNT) return;
++        if (!gear_type_seen[slot]) {
++            im.gear_ggml_types[slot] = t;
++            gear_type_seen[slot]     = true;
++        } else if (im.gear_ggml_types[slot] != t) {
++            throw std::runtime_error(format(
++                    "llama_ts_expert_residency: mixed ggml types in gear slot %d (%s vs %s)",
++                    slot, ggml_type_name(im.gear_ggml_types[slot]), ggml_type_name(t)));
++        }
++    };
++    if (im.cfg.cold_tier != LLAMA_TS_COLD_TIER_TSES) {
++        for (const auto & ex : im.cfg.experts) {
++            if (!ex.valid) continue;
++            record_gear_type(ggml_type_to_gear_slot(ex.gu_type), ex.gu_type);
++            record_gear_type(ggml_type_to_gear_slot(ex.dn_type), ex.dn_type);
++        }
++    }
++
++    // Exact canonical slice sizes per (half, gear)
++    auto refresh_slice_bytes = [&]() {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            const ggml_type t = im.gear_ggml_types[g];
++            im.slice_bytes[LLAMA_TS_RES_HALF_GU][g] =
++                static_cast<uint32_t>(static_cast<size_t>(2u * im.cfg.n_ff_exp) * ggml_row_size(t, im.cfg.n_embd));
++            im.slice_bytes[LLAMA_TS_RES_HALF_DN][g] =
++                static_cast<uint32_t>(static_cast<size_t>(im.cfg.n_embd) * ggml_row_size(t, im.cfg.n_ff_exp));
++        }
++    };
++    refresh_slice_bytes();
++
++    // 1. Open backing Direct I/O contexts (demand + dedicated prefetch)
++    ts_io_open_opts_t demand_opts{};
++    demand_opts.flags       = TS_IO_OPEN_DIRECT;
++    demand_opts.queue_depth = std::max<uint32_t>(32u, im.max_qd);
++    demand_opts.num_threads = 4u;
++    demand_opts.align_bytes = 0u;
++    demand_opts.crc_mode    = im.cfg.expert_crc ? TS_CRC_FULL_HOT_PATH : TS_CRC_HEADER_ONLY;
++
++    ts_io_open_opts_t prefetch_opts = demand_opts;
++    prefetch_opts.queue_depth = im.prefetch_qd;
++
++    if (im.cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) {
++        if (im.cfg.tses_path.empty()) {
++            throw std::runtime_error("llama_ts_expert_residency: --ts-cold-tier tses requires --ts-tses-path");
++        }
++        const int rc = im.tses_reader.open(im.cfg.tses_path.c_str(), &demand_opts);
++        if (rc != TS_IO_OK) {
++            throw std::runtime_error(format("llama_ts_expert_residency: failed to open .tses '%s': %s (%d)",
++                                            im.cfg.tses_path.c_str(), ts_io_strerror(rc), rc));
++        }
++        im.tses_prefetch_io = ts_io_open(im.cfg.tses_path.c_str(), &prefetch_opts);
++        if (!im.tses_prefetch_io) {
++            throw std::runtime_error(format("llama_ts_expert_residency: failed to open prefetch .tses '%s'",
++                                            im.cfg.tses_path.c_str()));
++        }
++        ts_io_ctx_t * io = im.tses_reader.io_ctx();
++        im.io_align        = io ? ts_io_align_bytes(io) : 4096u;
++        im.is_direct_io    = io ? (ts_io_is_direct(io) != 0) : false;
++        im.io_backend_name = io ? ts_io_backend_name(ts_io_backend_active(io)) : "unknown";
++        im.prefetch_inflight_per_shard.assign(1u, 0u);
++        for (uint32_t il = 0; il < im.cfg.n_layers; ++il) {
++            for (uint32_t e = 0; e < im.cfg.n_experts; ++e) {
++                if (const auto * ent = im.tses_reader.lookup(il, e)) {
++                    record_gear_type(ts_packing_to_gear_slot(ent->packing), ts_packing_to_ggml_type(ent->packing));
++                }
++            }
++        }
++        refresh_slice_bytes();
++    } else {
++        if (im.cfg.shard_paths.empty()) {
++            throw std::runtime_error("llama_ts_expert_residency: shard_paths is empty");
++        }
++        const size_t ns = im.cfg.shard_paths.size();
++        im.demand_ios.resize(ns, nullptr);
++        im.prefetch_ios.resize(ns, nullptr);
++        im.prefetch_inflight_per_shard.assign(ns, 0u);
++
++        for (size_t i = 0; i < ns; ++i) {
++            im.demand_ios[i] = ts_io_open(im.cfg.shard_paths[i].c_str(), &demand_opts);
++            if (!im.demand_ios[i]) {
++                throw std::runtime_error(format("llama_ts_expert_residency: demand ts_io_open failed for '%s'",
++                                                im.cfg.shard_paths[i].c_str()));
++            }
++            im.prefetch_ios[i] = ts_io_open(im.cfg.shard_paths[i].c_str(), &prefetch_opts);
++            if (!im.prefetch_ios[i]) {
++                throw std::runtime_error(format("llama_ts_expert_residency: prefetch ts_io_open failed for '%s'",
++                                                im.cfg.shard_paths[i].c_str()));
++            }
++            im.io_align = std::max(im.io_align, ts_io_align_bytes(im.demand_ios[i]));
++        }
++        im.is_direct_io    = ts_io_is_direct(im.demand_ios[0]) != 0;
++        im.io_backend_name = ts_io_backend_name(ts_io_backend_active(im.demand_ios[0]));
++    }
++
++    // 2. Scan active layers, gear assignments, pinned maps, and cold counts per (half, gear)
++    uint32_t max_layer_cold[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint32_t total_cold[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++    uint64_t total_cold_bytes = 0;
++    size_t   max_tses_block   = 0;
++
++    bool have_first_active = false;
++    for (uint32_t il = 0; il < im.cfg.n_layers; ++il) {
++        uint32_t layer_cold[LLAMA_TS_RES_HALF_COUNT][LLAMA_TS_RES_GEAR_COUNT]{};
++        bool any_in_layer = false;
++
++        for (uint32_t e = 0; e < im.cfg.n_experts; ++e) {
++            const size_t fid = static_cast<size_t>(il) * im.cfg.n_experts + e;
++            int g_gu = -1;
++            int g_dn = -1;
++
++            if (im.cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) {
++                const auto * ent = im.tses_reader.lookup(il, e);
++                if (ent) {
++                    g_gu = ts_packing_to_gear_slot(ent->packing);
++                    g_dn = g_gu;
++                    max_tses_block = std::max<size_t>(max_tses_block, ent->block_bytes);
++                }
++            } else if (fid < im.cfg.experts.size() && im.cfg.experts[fid].valid) {
++                g_gu = ggml_type_to_gear_slot(im.cfg.experts[fid].gu_type);
++                g_dn = ggml_type_to_gear_slot(im.cfg.experts[fid].dn_type);
++            }
++
++            if (g_gu < 0 && g_dn < 0) continue;
++            any_in_layer = true;
++            im.exp_gear[LLAMA_TS_RES_HALF_GU][fid] = static_cast<int8_t>(g_gu);
++            im.exp_gear[LLAMA_TS_RES_HALF_DN][fid] = static_cast<int8_t>(g_dn);
++
++            const int32_t pin_gu = (fid < im.cfg.pinned_local_gu.size()) ? im.cfg.pinned_local_gu[fid] : -1;
++            const int32_t pin_dn = (fid < im.cfg.pinned_local_dn.size()) ? im.cfg.pinned_local_dn[fid] : -1;
++
++            const size_t map_base = static_cast<size_t>(il) * im.cfg.n_experts * 2u;
++            if (g_gu >= 0) {
++                if (pin_gu >= 0) {
++                    im.exp_pinned[0][fid] = 1;
++                    im.n_pinned_gu[il][g_gu] = std::max(im.n_pinned_gu[il][g_gu], pin_gu + 1);
++                    im.base_exp_map[map_base + e] =
++                        llama_ts_exp_map_i32_encode(im.cfg.gear_ids[g_gu], static_cast<uint32_t>(pin_gu));
++                } else {
++                    im.base_exp_map[map_base + e] =
++                        llama_ts_exp_map_i32_encode(im.cfg.gear_ids[g_gu], LLAMA_TS_EXP_MAP_I32_MISSING);
++                    ++layer_cold[0][g_gu];
++                    ++total_cold[0][g_gu];
++                    total_cold_bytes += im.slice_bytes[0][g_gu];
++                }
++            }
++            if (g_dn >= 0) {
++                if (pin_dn >= 0) {
++                    im.exp_pinned[1][fid] = 1;
++                    im.n_pinned_dn[il][g_dn] = std::max(im.n_pinned_dn[il][g_dn], pin_dn + 1);
++                    im.base_exp_map[map_base + im.cfg.n_experts + e] =
++                        llama_ts_exp_map_i32_encode(im.cfg.gear_ids[g_dn], static_cast<uint32_t>(pin_dn));
++                } else {
++                    im.base_exp_map[map_base + im.cfg.n_experts + e] =
++                        llama_ts_exp_map_i32_encode(im.cfg.gear_ids[g_dn], LLAMA_TS_EXP_MAP_I32_MISSING);
++                    ++layer_cold[1][g_dn];
++                    ++total_cold[1][g_dn];
++                    total_cold_bytes += im.slice_bytes[1][g_dn];
++                }
++            }
++        }
++
++        if (any_in_layer) {
++            im.layer_active[il]     = 1;
++            im.layer_active_ord[il] = im.n_active_layers;
++            ++im.n_active_layers;
++            if (!have_first_active) {
++                im.first_active_layer_ = il;
++                have_first_active = true;
++            }
++            for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                    max_layer_cold[h][g] = std::max(max_layer_cold[h][g], layer_cold[h][g]);
++                }
++            }
++        }
++    }
++
++    // Precompute next active MoE layer for each layer (supports sparse/hybrid dense+MoE models!)
++    {
++        int32_t nxt = -1;
++        for (int64_t il = static_cast<int64_t>(im.cfg.n_layers) - 1; il >= 0; --il) {
++            im.next_active_layer[static_cast<size_t>(il)] = nxt;
++            if (im.layer_active[static_cast<size_t>(il)]) {
++                nxt = static_cast<int32_t>(il);
++            }
++        }
++    }
++
++    im.gen_aging_interval = static_cast<uint64_t>(std::max<uint32_t>(1u, im.n_active_layers)) * 256ull;
++
++    // 3. Budget partitioning: Double-Buffered Layer Window (graceful 1x fallback) + Global S3-FIFO
++    uint64_t single_win_bytes = 0;
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            single_win_bytes += static_cast<uint64_t>(max_layer_cold[h][g]) * im.slice_bytes[h][g];
++        }
++    }
++    const uint64_t double_win_bytes = 2ull * single_win_bytes;
++
++    uint64_t target_arena_bytes = 0;
++    if (im.cfg.arena_budget_bytes > 0u) {
++        target_arena_bytes = im.cfg.arena_budget_bytes;
++    } else if (im.cfg.expert_budget_bytes > im.cfg.pinned_bytes) {
++        const uint64_t rem_budget = im.cfg.expert_budget_bytes - im.cfg.pinned_bytes;
++        const uint64_t five_pct   = im.cfg.expert_budget_bytes / 20ull;
++        target_arena_bytes = std::max({ double_win_bytes, rem_budget, five_pct });
++    } else if (single_win_bytes > 0u) {
++        target_arena_bytes = std::max<uint64_t>(double_win_bytes, single_win_bytes + total_cold_bytes / 10u);
++    }
++
++    if (single_win_bytes == 0u) {
++        im.window_buffers = 0u;
++    } else if (target_arena_bytes >= double_win_bytes) {
++        im.window_buffers = 2u;
++    } else {
++        im.window_buffers = 1u;
++    }
++
++    uint64_t reserved_win_bytes = static_cast<uint64_t>(im.window_buffers) * single_win_bytes;
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            im.win_half[h][g] = max_layer_cold[h][g];
++        }
++    }
++
++    const uint64_t s3_budget = (target_arena_bytes > reserved_win_bytes)
++        ? (target_arena_bytes - reserved_win_bytes)
++        : 0ull;
++
++    // Distribute S3-FIFO slots across active (half, gear) classes proportionally by cold byte mass.
++    // When GU and DN have identical cold counts in gear g (symmetric gears), pair their slot counts cleanly!
++    if (s3_budget > 0u && total_cold_bytes > 0u) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            const uint32_t c_gu = total_cold[0][g];
++            const uint32_t c_dn = total_cold[1][g];
++            if (c_gu == 0u && c_dn == 0u) continue;
++
++            if (c_gu == c_dn && im.slice_bytes[0][g] > 0u && im.slice_bytes[1][g] > 0u) {
++                const uint64_t pair_bytes = static_cast<uint64_t>(im.slice_bytes[0][g]) + im.slice_bytes[1][g];
++                const uint64_t gear_mass  = static_cast<uint64_t>(c_gu) * pair_bytes;
++                const uint64_t gear_bud   = static_cast<uint64_t>(
++                    static_cast<double>(s3_budget) * (static_cast<double>(gear_mass) / static_cast<double>(total_cold_bytes)));
++                const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(c_gu, gear_bud / pair_bytes));
++                im.s3_slots[0][g] = slots;
++                im.s3_slots[1][g] = slots;
++            } else {
++                for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    const uint32_t c = total_cold[h][g];
++                    const uint64_t sb = im.slice_bytes[h][g];
++                    if (c == 0u || sb == 0u) continue;
++                    const uint64_t mass = static_cast<uint64_t>(c) * sb;
++                    const uint64_t bud  = static_cast<uint64_t>(
++                        static_cast<double>(s3_budget) * (static_cast<double>(mass) / static_cast<double>(total_cold_bytes)));
++                    im.s3_slots[h][g] = static_cast<uint32_t>(std::min<uint64_t>(c, bud / sb));
++                }
++            }
++        }
++    }
++
++    uint64_t planned_arena_bytes = 0;
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            im.total_slots[h][g] = im.s3_slots[h][g] + im.window_buffers * im.win_half[h][g];
++            planned_arena_bytes += static_cast<uint64_t>(im.total_slots[h][g]) * im.slice_bytes[h][g];
++        }
++    }
++
++    // 4. Memory safety check (§6): refuse if pinned + arena > MemAvailable - 1.5 GiB
++    if (im.cfg.enforce_mem_safety && init_mem.valid && init_mem.mem_available_bytes > 0u) {
++        const uint64_t total_req = im.cfg.pinned_bytes + planned_arena_bytes;
++        const uint64_t safe_cap  = (init_mem.mem_available_bytes > k_mem_safety_margin)
++            ? (init_mem.mem_available_bytes - k_mem_safety_margin)
++            : ((init_mem.mem_available_bytes * 3ull) / 4ull);
++        if (total_req > safe_cap) {
++            throw std::runtime_error(format(
++                "tritspeed offload memory safety abort (§6): requested pinned (%.2f GiB) + arena (%.2f GiB) = %.2f GiB "
++                "exceeds safe MemAvailable limit %.2f GiB (MemAvailable=%.2f GiB, margin=1.50 GiB). "
++                "Lower --ts-expert-budget-gb or --ts-arena-gb.",
++                static_cast<double>(im.cfg.pinned_bytes) / (1024.0 * 1024.0 * 1024.0),
++                static_cast<double>(planned_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
++                static_cast<double>(total_req) / (1024.0 * 1024.0 * 1024.0),
++                static_cast<double>(safe_cap) / (1024.0 * 1024.0 * 1024.0),
++                static_cast<double>(init_mem.mem_available_bytes) / (1024.0 * 1024.0 * 1024.0)));
++        }
++    }
++
++    // 5. Auto-select optimal per-backend arena allocation strategy (§5.3 + Stage 0 findings)
++    ggml_backend_dev_t dev = im.cfg.compute_dev;
++    if (!dev) {
++        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    }
++
++    ggml_backend_dev_props dev_props{};
++    if (dev) {
++        ggml_backend_dev_get_props(dev, &dev_props);
++    } else {
++        dev_props.type = GGML_BACKEND_DEVICE_TYPE_CPU;
++    }
++
++    ggml_backend_buffer_type_t dev_buft          = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
++    ggml_backend_buffer_type_t dev_host_buft     = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++    ggml_backend_buffer_type_t unified_host_buft = dev_host_buft;
++    if (dev) {
++        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
++            using mapped_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
++            if (auto fn = reinterpret_cast<mapped_buft_fn_t>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mapped_host_buffer_type"))) {
++                if (ggml_backend_buffer_type_t mb = fn(dev)) {
++                    unified_host_buft = mb;
++                }
++            }
++        }
++    }
++    ggml_backend_buffer_type_t cpu_rep_buft  = nullptr;
++
++    const bool is_cpu_or_accel =
++        (dev_props.type == GGML_BACKEND_DEVICE_TYPE_CPU || dev_props.type == GGML_BACKEND_DEVICE_TYPE_ACCEL);
++
++    if (is_cpu_or_accel) {
++        if (im.cfg.prefer_cpu_repack && im.cfg.cpu_repack_slice_fn != nullptr) {
++            cpu_rep_buft = find_cpu_repack_buft(dev);
++        }
++        im.backend_mode        = llama_ts_arena_backend_mode::CPU_HOST_DIRECT;
++        im.arena_host_writable = true;
++    } else if (dev_props.type == GGML_BACKEND_DEVICE_TYPE_IGPU &&
++               unified_host_buft != nullptr &&
++               ggml_backend_dev_supports_buft(dev, unified_host_buft)) {
++        // Unified GPU (e.g. GB10): cudaHostAllocMapped (CUDA_Mapped) -> 256.4 GB/s + zero-copy O_DIRECT + 512 MiB READ_FIXED!
++        im.backend_mode        = llama_ts_arena_backend_mode::GPU_UNIFIED_HOST;
++        im.arena_host_writable = true;
++    } else if (dev_props.caps.buffer_from_host_ptr) {
++        // Metal / UMA: 16 KiB-aligned host allocation wrapped via newBufferWithBytesNoCopy!
++        im.backend_mode        = llama_ts_arena_backend_mode::GPU_MAPPED_HOST_PTR;
++        im.arena_host_writable = true;
++    } else {
++        // Discrete GPU (or CUDA with integrated=false): VRAM arena + pinned host staging + ggml_backend_tensor_set
++        im.backend_mode        = llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED;
++        im.arena_host_writable = false;
++    }
++
++    // 6. Create arena 3D tensors [D, 2*I, S_gu] & [I, D, S_dn] and allocate per-backend buffers
++    const size_t ctx_mem = 16u * ggml_tensor_overhead() + 4096u;
++    ggml_init_params gip = { ctx_mem, nullptr, /*no_alloc=*/true };
++    im.arena_ggml_ctx = ggml_init(gip);
++    if (!im.arena_ggml_ctx) {
++        throw std::runtime_error("llama_ts_expert_residency: ggml_init failed for arena tensors");
++    }
++
++    std::vector<ts_io_slab_t> slabs_to_register;
++    auto register_region_chunked = [&](void * base, size_t total_len, size_t slot_stride) {
++        if (!base || total_len == 0u) return;
++        size_t chunk_lim = k_max_uring_slab_bytes;
++        if (slot_stride > 0u && slot_stride <= k_max_uring_slab_bytes) {
++            // Align registered slab boundary to an exact multiple of slot_stride so NO slot straddles 512 MiB!
++            chunk_lim = (k_max_uring_slab_bytes / slot_stride) * slot_stride;
++            if (chunk_lim == 0u) chunk_lim = k_max_uring_slab_bytes;
++        }
++        size_t off = 0;
++        while (off < total_len) {
++            const size_t len = std::min(chunk_lim, total_len - off);
++            void * ptr = static_cast<uint8_t *>(base) + off;
++            const int32_t sidx = static_cast<int32_t>(slabs_to_register.size());
++            slabs_to_register.push_back(ts_io_slab_t{ ptr, len });
++            im.reg_regions.push_back(RegisteredSlabRegion{
++                reinterpret_cast<uintptr_t>(ptr), len, sidx
++            });
++            off += len;
++        }
++    };
++
++    static const char * k_gear_names[LLAMA_TS_RES_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++    im.total_arena_bytes = 0;
++    bool any_gear_repacked = false;
++
++    auto alloc_cpu_host_direct = [&](int h, int g, struct ggml_tensor * t, size_t alloc_sz) -> ggml_backend_buffer_t {
++        void * raw = ts_io_alloc_aligned(alloc_sz, TS_SSD_ALIGN);
++        if (!raw) throw std::bad_alloc();
++        ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(raw, alloc_sz);
++        if (!b) {
++            ts_io_free_aligned(raw);
++            throw std::runtime_error("llama_ts_expert_residency: ggml_backend_cpu_buffer_from_ptr failed");
++        }
++        im.arena_raw_allocs[h][g] = raw;
++        ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        t->buffer = b;
++        t->data   = ggml_backend_buffer_get_base(b);
++        t->extra  = nullptr;
++        ggml_backend_buffer_init_tensor(b, t);
++        return b;
++    };
++
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            im.arena_gear_repacked[h][g] = false;
++            const uint32_t S = im.total_slots[h][g];
++            if (S == 0u) continue;
++
++            const int64_t ne0 = (h == LLAMA_TS_RES_HALF_GU) ? static_cast<int64_t>(im.cfg.n_embd) : static_cast<int64_t>(im.cfg.n_ff_exp);
++            const int64_t ne1 = (h == LLAMA_TS_RES_HALF_GU) ? static_cast<int64_t>(2u * im.cfg.n_ff_exp) : static_cast<int64_t>(im.cfg.n_embd);
++            const ggml_type g_type = im.gear_ggml_types[g];
++            struct ggml_tensor * t = ggml_new_tensor_3d(im.arena_ggml_ctx, g_type, ne0, ne1, S);
++            ggml_format_name(t, "ts_arena_%s.%s", (h == 0 ? "gu" : "dn"), k_gear_names[g]);
++            im.arena_tensors[h][g] = t;
++
++            const size_t nbytes = ggml_nbytes(t);
++            const size_t alloc_sz = align_up_sz(nbytes, TS_SSD_ALIGN);
++            ggml_backend_buffer_t buf = nullptr;
++
++            if (is_cpu_or_accel) {
++                // P0-2: Allocate CPU_REPACK ONLY for repackable TS_LM9 / TS_LM16 tensors (and verify t->extra != nullptr);
++                // TQ1_0, TS_PTQ1_0, TS_TQ2_0, TS_PTQ2_0 and non-repackable gears always use zero-copy 16 KiB-aligned CPU_HOST_DIRECT!
++                const bool want_repack =
++                    cpu_rep_buft != nullptr &&
++                    im.cfg.cpu_repack_slice_fn != nullptr &&
++                    (g_type == GGML_TYPE_TS_LM9 || g_type == GGML_TYPE_TS_LM16) &&
++                    (ne1 % 8 == 0 && ne0 % 256 == 0);
++                if (want_repack) {
++                    const size_t rep_sz = ggml_backend_buft_get_alloc_size(cpu_rep_buft, t);
++                    buf = ggml_backend_buft_alloc_buffer(cpu_rep_buft, rep_sz);
++                    if (buf) {
++                        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                        t->buffer = buf;
++                        t->data   = ggml_backend_buffer_get_base(buf);
++                        t->extra  = nullptr;
++                        ggml_backend_buffer_init_tensor(buf, t);
++                        if (t->extra != nullptr) {
++                            im.arena_gear_repacked[h][g] = true;
++                            any_gear_repacked            = true;
++                        } else {
++                            // CPU_REPACK did not attach repacker traits for this tensor -> fall back to zero-copy direct!
++                            ggml_backend_buffer_free(buf);
++                            buf       = nullptr;
++                            t->buffer = nullptr;
++                            t->data   = nullptr;
++                            t->extra  = nullptr;
++                        }
++                    }
++                }
++                if (!buf) {
++                    buf = alloc_cpu_host_direct(h, g, t, alloc_sz);
++                }
++            } else {
++                switch (im.backend_mode) {
++                    case llama_ts_arena_backend_mode::GPU_UNIFIED_HOST: {
++                        buf = ggml_backend_buft_alloc_buffer(unified_host_buft, alloc_sz);
++                        if (!buf) throw std::runtime_error("llama_ts_expert_residency: GPU unified host arena alloc failed");
++                        break;
++                    }
++                    case llama_ts_arena_backend_mode::GPU_MAPPED_HOST_PTR: {
++                        void * raw = ts_io_alloc_aligned(alloc_sz, TS_SSD_ALIGN);
++                        if (!raw) throw std::bad_alloc();
++                        buf = ggml_backend_dev_buffer_from_host_ptr(dev, raw, alloc_sz, alloc_sz);
++                        if (!buf) {
++                            ts_io_free_aligned(raw);
++                            throw std::runtime_error("llama_ts_expert_residency: ggml_backend_dev_buffer_from_host_ptr failed");
++                        }
++                        im.arena_raw_allocs[h][g] = raw;
++                        break;
++                    }
++                    case llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED: {
++                        const size_t dev_sz = ggml_backend_buft_get_alloc_size(dev_buft, t);
++                        buf = ggml_backend_buft_alloc_buffer(dev_buft, dev_sz);
++                        if (!buf) throw std::runtime_error("llama_ts_expert_residency: GPU discrete VRAM arena alloc failed");
++                        break;
++                    }
++                    default:
++                        GGML_ABORT("llama_ts_expert_residency: unexpected backend_mode");
++                }
++                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                t->buffer = buf;
++                t->data   = ggml_backend_buffer_get_base(buf);
++                ggml_backend_buffer_init_tensor(buf, t);
++            }
++
++            im.arena_buffers[h][g]     = buf;
++            im.arena_alloc_bytes[h][g] = ggml_backend_buffer_get_size(buf);
++            im.total_arena_bytes      += im.arena_alloc_bytes[h][g];
++
++            if (im.arena_host_writable && !im.arena_gear_repacked[h][g] && t->data != nullptr) {
++                register_region_chunked(t->data, im.arena_alloc_bytes[h][g], im.slice_bytes[h][g]);
++            }
++        }
++    }
++    if (is_cpu_or_accel) {
++        im.backend_mode = any_gear_repacked
++            ? llama_ts_arena_backend_mode::CPU_REPACK_STAGED
++            : llama_ts_arena_backend_mode::CPU_HOST_DIRECT;
++    }
++
++    // 7. Allocate staging pool (for GPU_DISCRETE_STAGED, CPU_REPACK_STAGED, .tses, or straddle-safe reads)
++    size_t max_slice = max_tses_block;
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            if (im.total_slots[h][g] > 0u) {
++                max_slice = std::max<size_t>(max_slice, im.slice_bytes[h][g]);
++            }
++        }
++    }
++    if (max_slice > 0u) {
++        im.stage_slot_bytes = align_up_sz(max_slice + 2u * im.io_align, TS_SSD_ALIGN);
++        const bool heavily_staged = (!im.arena_host_writable || any_gear_repacked ||
++                                     im.cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES);
++        // P1-3 & P2-7: At least 4 prefetch slots even for >8 MiB slices, and >= 32 (bounded by ~64 MiB) for prompt read-ahead!
++        const size_t pf_stage_budget = 64ull * 1024ull * 1024ull;
++        im.stage_prefetch_slots = static_cast<uint32_t>(
++            std::max<size_t>(4u, std::min<size_t>(64u, pf_stage_budget / im.stage_slot_bytes)));
++        const size_t dem_stage_budget = heavily_staged ? (64ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
++        const size_t dem_slot_cap     = heavily_staged ? 32u : 8u;
++        im.stage_demand_slots = static_cast<uint32_t>(
++            std::max<size_t>(4u, std::min<size_t>(dem_slot_cap, dem_stage_budget / im.stage_slot_bytes)));
++        im.stage_n_slots = im.stage_demand_slots + im.stage_prefetch_slots;
++        im.stage_prefetch_in_use.assign(im.stage_prefetch_slots, 0);
++
++        const size_t stage_total = static_cast<size_t>(im.stage_n_slots) * im.stage_slot_bytes;
++        if (im.backend_mode == llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED && dev_host_buft != nullptr) {
++            im.stage_backend_buf = ggml_backend_buft_alloc_buffer(dev_host_buft, stage_total);
++            if (im.stage_backend_buf) {
++                im.stage_base = ggml_backend_buffer_get_base(im.stage_backend_buf);
++                // P0-7: Verify O_DIRECT alignment of backend host buffer; fall back to aligned alloc if misaligned!
++                if (!im.stage_base ||
++                    (reinterpret_cast<uintptr_t>(im.stage_base) & (static_cast<uintptr_t>(im.io_align) - 1u)) != 0u) {
++                    LLAMA_LOG_WARN("tritspeed offload: host staging buffer base %p is not %u-byte aligned; falling back to ts_io_alloc_aligned\n",
++                                   im.stage_base, im.io_align);
++                    ggml_backend_buffer_free(im.stage_backend_buf);
++                    im.stage_backend_buf = nullptr;
++                    im.stage_base        = nullptr;
++                }
++            }
++        }
++        if (!im.stage_base) {
++            im.stage_raw_alloc = ts_io_alloc_aligned(stage_total, std::max<size_t>(TS_SSD_ALIGN, im.io_align));
++            if (!im.stage_raw_alloc) throw std::bad_alloc();
++            im.stage_base = im.stage_raw_alloc;
++        }
++        register_region_chunked(im.stage_base, stage_total, im.stage_slot_bytes);
++    }
++
++    // 8. Register all <= 512 MiB slabs with demand_ios and prefetch_ios for IORING_OP_READ_FIXED!
++    if (!slabs_to_register.empty()) {
++        bool all_reg_ok = true;
++        if (im.cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES) {
++            if (ts_io_register_slabs(im.tses_reader.io_ctx(), slabs_to_register.data(), slabs_to_register.size()) != TS_IO_OK ||
++                ts_io_register_slabs(im.tses_prefetch_io, slabs_to_register.data(), slabs_to_register.size()) != TS_IO_OK) {
++                all_reg_ok = false;
++            }
++        } else {
++            for (size_t i = 0; i < im.demand_ios.size(); ++i) {
++                if (ts_io_register_slabs(im.demand_ios[i], slabs_to_register.data(), slabs_to_register.size()) != TS_IO_OK ||
++                    ts_io_register_slabs(im.prefetch_ios[i], slabs_to_register.data(), slabs_to_register.size()) != TS_IO_OK) {
++                    all_reg_ok = false;
++                }
++            }
++        }
++        if (!all_reg_ok) {
++            LLAMA_LOG_WARN("tritspeed offload: ts_io_register_slabs failed (likely RLIMIT_MEMLOCK); falling back to unregistered O_DIRECT reads\n");
++            im.reg_regions.clear();
++        }
++    }
++
++    // 9. Initialize S3-FIFO caches & double-buffered layer window
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            im.s3[h][g].init(static_cast<uint32_t>(total_le), im.s3_slots[h][g], /*max_freq=*/3u);
++        }
++    }
++    im.window[0].init(im.cfg.n_experts);
++    im.window[1].init(im.cfg.n_experts);
++
++    // 10. Optional FlashRouterPredictor
++    if (!im.cfg.flash_router_path.empty()) {
++        const int rc = im.flash_router.load_file(im.cfg.flash_router_path.c_str());
++        if (rc != TS_IO_OK) {
++            LLAMA_LOG_WARN("tritspeed offload: failed to load flash-router '%s': %s (%d)\n",
++                           im.cfg.flash_router_path.c_str(), ts_io_strerror(rc), rc);
++        }
++    }
++
++    // 11. Load expected CRC table & optionally warm-start S3-FIFO from TSUSAGE1 profile
++    if (im.cfg.expected_crc_gu.size() == total_le && im.cfg.expected_crc_dn.size() == total_le) {
++        im.crc_gu        = im.cfg.expected_crc_gu;
++        im.crc_dn        = im.cfg.expected_crc_dn;
++        im.has_crc_table = true;
++    }
++
++    auto apply_usage_profile = [&](const llama_ts_usage_profile & prof) {
++        if (prof.has_expert_crc && !im.has_crc_table) {
++            im.crc_gu.assign(total_le, 0);
++            im.crc_dn.assign(total_le, 0);
++            for (uint32_t pi = 0; pi < prof.block_indices.size(); ++pi) {
++                const uint32_t il = prof.block_indices[pi];
++                if (il >= im.cfg.n_layers) continue;
++                const uint32_t lim = std::min(prof.n_experts, im.cfg.n_experts);
++                for (uint32_t e = 0; e < lim; ++e) {
++                    im.crc_gu[static_cast<size_t>(il) * im.cfg.n_experts + e] = prof.crc_gu[static_cast<size_t>(pi) * prof.n_experts + e];
++                    im.crc_dn[static_cast<size_t>(il) * im.cfg.n_experts + e] = prof.crc_dn[static_cast<size_t>(pi) * prof.n_experts + e];
++                }
++            }
++            im.has_crc_table = true;
++        }
++    };
++
++    const llama_ts_usage_profile * warm_prof_ptr = nullptr;
++    llama_ts_usage_profile loaded_prof{};
++    if (im.cfg.preloaded_usage_profile != nullptr) {
++        apply_usage_profile(*im.cfg.preloaded_usage_profile);
++        warm_prof_ptr = im.cfg.preloaded_usage_profile;
++    } else if (!im.cfg.usage_path.empty()) {
++        std::string err;
++        if (llama_ts_usage_profile_load(im.cfg.usage_path.c_str(), loaded_prof, &err)) {
++            apply_usage_profile(loaded_prof);
++            warm_prof_ptr = &loaded_prof;
++        } else {
++            LLAMA_LOG_WARN("tritspeed offload: could not load usage profile '%s': %s\n",
++                           im.cfg.usage_path.c_str(), err.c_str());
++        }
++    }
++
++    // P0-8: Fail fast at startup if --ts-expert-crc is requested without expected CRCs (before warm-start!)
++    if (im.cfg.expert_crc && im.cfg.cold_tier != LLAMA_TS_COLD_TIER_TSES && !im.has_crc_table) {
++        throw std::runtime_error(
++            "tritspeed: --ts-expert-crc requires a .expert-usage.tsu profile built with --with-crc (or --ts-cold-tier tses)");
++    }
++
++    if (warm_prof_ptr != nullptr) {
++        // Warm-start S3-FIFO Main queue (freq = 3) via batched O_DIRECT!
++        im.warm_start_from_profile_locked(*warm_prof_ptr);
++    }
++    // Never retain non-owning pointer beyond create()
++    im.cfg.preloaded_usage_profile = nullptr;
++
++    im.stats.startup_ns = now_ns() - t_start;
++    return res;
++}
++
++struct ggml_tensor * llama_ts_expert_residency::arena_gu(int gear_slot) const noexcept {
++    if (gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return nullptr;
++    return pimpl->arena_tensors[LLAMA_TS_RES_HALF_GU][gear_slot];
++}
++
++struct ggml_tensor * llama_ts_expert_residency::arena_dn(int gear_slot) const noexcept {
++    if (gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return nullptr;
++    return pimpl->arena_tensors[LLAMA_TS_RES_HALF_DN][gear_slot];
++}
++
++int32_t llama_ts_expert_residency::n_pinned_gu(uint32_t il, int gear_slot) const noexcept {
++    if (il >= pimpl->n_pinned_gu.size() || gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return 0;
++    return pimpl->n_pinned_gu[il][gear_slot];
++}
++
++int32_t llama_ts_expert_residency::n_pinned_dn(uint32_t il, int gear_slot) const noexcept {
++    if (il >= pimpl->n_pinned_dn.size() || gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return 0;
++    return pimpl->n_pinned_dn[il][gear_slot];
++}
++
++int32_t llama_ts_expert_residency::gear_id(int gear_slot) const noexcept {
++    if (gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return -1;
++    return pimpl->cfg.gear_ids[gear_slot];
++}
++
++uint32_t llama_ts_expert_residency::arena_slots_gu(int gear_slot) const noexcept {
++    if (gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return 0;
++    return pimpl->total_slots[LLAMA_TS_RES_HALF_GU][gear_slot];
++}
++
++uint32_t llama_ts_expert_residency::arena_slots_dn(int gear_slot) const noexcept {
++    if (gear_slot < 0 || gear_slot >= LLAMA_TS_RES_GEAR_COUNT) return 0;
++    return pimpl->total_slots[LLAMA_TS_RES_HALF_DN][gear_slot];
++}
++
++uint32_t llama_ts_expert_residency::window_buffers() const noexcept {
++    return pimpl->window_buffers;
++}
++
++uint32_t llama_ts_expert_residency::n_layers() const noexcept {
++    return pimpl->cfg.n_layers;
++}
++
++uint32_t llama_ts_expert_residency::n_experts() const noexcept {
++    return pimpl->cfg.n_experts;
++}
++
++llama_ts_arena_backend_mode llama_ts_expert_residency::backend_mode() const noexcept {
++    return pimpl->backend_mode;
++}
++
++const char * llama_ts_expert_residency::backend_mode_name() const noexcept {
++    return backend_mode_to_str(pimpl->backend_mode);
++}
++
++bool llama_ts_expert_residency::is_layer_active(uint32_t il) const noexcept {
++    return il < pimpl->layer_active.size() && pimpl->layer_active[il] != 0u;
++}
++
++bool llama_ts_expert_residency::is_expert_pinned(uint32_t il, uint32_t expert_id) const noexcept {
++    if (il >= pimpl->cfg.n_layers || expert_id >= pimpl->cfg.n_experts) return false;
++    const size_t fid = static_cast<size_t>(il) * pimpl->cfg.n_experts + expert_id;
++    return pimpl->exp_pinned[0][fid] != 0u && pimpl->exp_pinned[1][fid] != 0u;
++}
++
++void llama_ts_expert_residency::fetch_layer(
++        uint64_t        ctx_id,
++        uint32_t        il,
++        const int32_t * sel_exps,
++        int64_t         n_tokens,
++        int64_t         k_used,
++        int32_t *       out_exp_map_i32) {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    pimpl->fetch_layer_locked(ctx_id, il, sel_exps, n_tokens, k_used, out_exp_map_i32);
++}
++
++void llama_ts_expert_residency::unlock_context(uint64_t ctx_id) {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    pimpl->unlock_context_locked(ctx_id);
++}
++
++void llama_ts_expert_residency::release_context(uint64_t ctx_id) {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    pimpl->unlock_context_locked(ctx_id);
++    pimpl->ctx_locks.erase(ctx_id);
++    pimpl->op_ctxs.erase(ctx_id);
++    if (pimpl->last_ctx_id == ctx_id) {
++        pimpl->last_ctx_id    = 0;
++        pimpl->last_ctx_locks = nullptr;
++    }
++}
++
++uint32_t llama_ts_expert_residency::warm_start_from_profile(const llama_ts_usage_profile & prof) {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    return pimpl->warm_start_from_profile_locked(prof);
++}
++
++bool llama_ts_expert_residency::save_usage_profile(const char * path) const {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    const char * eff = (path && path[0] != '\0') ? path : pimpl->cfg.usage_out_path.c_str();
++    const bool ok = pimpl->save_usage_profile_locked(eff);
++    if (ok && eff && !pimpl->cfg.usage_out_path.empty() && std::strcmp(eff, pimpl->cfg.usage_out_path.c_str()) == 0) {
++        pimpl->usage_saved = true;
++    }
++    return ok;
++}
++
++std::string llama_ts_expert_residency::format_telemetry_json() const {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    return pimpl->format_telemetry_json_locked();
++}
++
++bool llama_ts_expert_residency::emit_telemetry_json(const char * path) const {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    const char * eff = (path && path[0] != '\0') ? path : pimpl->cfg.telemetry_json_path.c_str();
++    const bool ok = pimpl->emit_telemetry_json_locked(eff);
++    if (ok && eff && !pimpl->cfg.telemetry_json_path.empty() && std::strcmp(eff, pimpl->cfg.telemetry_json_path.c_str()) == 0) {
++        pimpl->telemetry_emitted = true;
++    }
++    return ok;
++}
++
++std::string llama_ts_expert_residency::format_telemetry_summary() const {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    return pimpl->format_telemetry_summary_locked();
++}
++
++llama_ts_residency_stats llama_ts_expert_residency::get_stats() const {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    return pimpl->snapshot_stats_locked();
++}
++
++void llama_ts_expert_residency::reset_stats() {
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    const uint64_t startup_ns = pimpl->stats.startup_ns;
++    const uint64_t warm_ns    = pimpl->stats.warm_start_ns;
++    const uint64_t warm_exps  = pimpl->stats.warm_start_experts;
++    const uint64_t warm_bytes = pimpl->stats.warm_start_bytes;
++    pimpl->stats = {};
++    pimpl->stats.startup_ns         = startup_ns;
++    pimpl->stats.warm_start_ns      = warm_ns;
++    pimpl->stats.warm_start_experts = warm_exps;
++    pimpl->stats.warm_start_bytes   = warm_bytes;
++    for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++        for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++            pimpl->s3[h][g].reset_counters();
++        }
++    }
++}
++
++llama_ts_expert_fetch_op_ctx * llama_ts_expert_residency::get_or_create_op_ctx(
++        uint64_t ctx_id,
++        uint32_t il) {
++    GGML_ASSERT(il < pimpl->cfg.n_layers);
++    std::lock_guard<std::mutex> lk(pimpl->mu);
++    auto & ptr = pimpl->op_ctxs[ctx_id];
++    if (!ptr) {
++        ptr = std::make_unique<std::vector<llama_ts_expert_fetch_op_ctx>>(pimpl->cfg.n_layers);
++        for (uint32_t i = 0; i < pimpl->cfg.n_layers; ++i) {
++            (*ptr)[i] = llama_ts_expert_fetch_op_ctx{ this, ctx_id, i };
++        }
++    }
++    return &(*ptr)[il];
++}
++
++// ============================================================================
++// Host Custom Op (`llama_ts_expert_fetch_op_cb` & Graph Builder Factory)
++// ============================================================================
++
++void llama_ts_expert_fetch_op_cb(
++        struct ggml_tensor * dst,
++        int                  ith,
++        int                  nth,
++        void *               userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) return;
++
++    auto * ctx = static_cast<llama_ts_expert_fetch_op_ctx *>(userdata);
++    GGML_ASSERT(ctx != nullptr && ctx->res != nullptr);
++    GGML_ASSERT(dst != nullptr && dst->type == GGML_TYPE_I32 && dst->ne[1] == 2);
++
++    const struct ggml_tensor * sel = dst->src[0];
++    GGML_ASSERT(sel != nullptr && sel->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_is_contiguous(sel));
++    GGML_ASSERT(ggml_is_contiguous(dst));
++
++    const int64_t k_used   = sel->ne[0];
++    const int64_t n_tokens = sel->ne[1] * sel->ne[2] * sel->ne[3];
++
++    ctx->res->fetch_layer(
++        ctx->ctx_id,
++        ctx->il,
++        static_cast<const int32_t *>(sel->data),
++        n_tokens,
++        k_used,
++        static_cast<int32_t *>(dst->data));
++}
++
++struct ggml_tensor * llama_ts_build_expert_fetch_op(
++        struct ggml_context *       ctx0,
++        llama_ts_expert_residency * res,
++        uint64_t                    ctx_id,
++        int                         il,
++        struct ggml_tensor *        selected_experts,
++        int                         n_experts) {
++    GGML_ASSERT(ctx0 != nullptr && res != nullptr && selected_experts != nullptr);
++    GGML_ASSERT(il >= 0 && static_cast<uint32_t>(il) < res->n_layers());
++    GGML_ASSERT(n_experts == static_cast<int>(res->n_experts()));
++
++    struct ggml_tensor * sel_c = ggml_is_contiguous(selected_experts)
++        ? selected_experts
++        : ggml_cont(ctx0, selected_experts);
++
++    llama_ts_expert_fetch_op_ctx * op_ctx =
++        res->get_or_create_op_ctx(ctx_id, static_cast<uint32_t>(il));
++
++    struct ggml_tensor * args[1] = { sel_c };
++    struct ggml_tensor * exp_map = ggml_custom_4d(
++        ctx0,
++        GGML_TYPE_I32,
++        n_experts,
++        2,
++        1,
++        1,
++        args,
++        1,
++        llama_ts_expert_fetch_op_cb,
++        /*n_tasks=*/1,
++        op_ctx);
++    ggml_format_name(exp_map, "ts_exp_map_fetch-%d", il);
++    return exp_map;
++}
+diff --git a/src/llama-ts-residency.h b/src/llama-ts-residency.h
+new file mode 100644
+index 0000000..ea08348
+--- /dev/null
++++ b/src/llama-ts-residency.h
+@@ -0,0 +1,320 @@
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "llama.h"
++#include "llama-ts-runtime.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++// ============================================================================
++// TritSpeed SSD Expert Offloading — Core Residency Engine (`llama_ts_expert_residency`)
++//
++// Keeps 100% of routed-expert arithmetic inside the fused `GGML_OP_TS_MOE_3GEAR`
++// kernel on the model's compute backend (CUDA unified/discrete, Metal, or CPU),
++// guaranteeing bit-identical outputs (`max |Δ logit| == 0`) at any memory budget.
++//
++// Memory hierarchy per gear g in {TQ1_0=0, TS_LM9=1, TS_LM16=2} and half h in {GU=0, DN=1}:
++//   1. Pinned tensors:    layer-local, never evicted, indices [0 .. n_pinned[il][h][g] - 1]
++//   2. S3-FIFO arena:     global decode cache, indices [n_pinned .. n_pinned + s3_slots - 1]
++//   3. Layer window:      double-buffered (or single-buffered on tight caps) prompt bypass
++//                         window, indices [n_pinned + s3_slots .. n_pinned + S - 1]
++//   4. Disk (GGUF / .tses v2): direct O_DIRECT / io_uring READ_FIXED / MTLIO / IOCP
++// ============================================================================
++
++static constexpr int      LLAMA_TS_RES_GEAR_TQ1_0      = 0;
++static constexpr int      LLAMA_TS_RES_GEAR_LM9        = 1;
++static constexpr int      LLAMA_TS_RES_GEAR_LM16       = 2;
++static constexpr int      LLAMA_TS_RES_GEAR_COUNT      = 3;
++
++static constexpr int      LLAMA_TS_RES_HALF_GU         = 0;
++static constexpr int      LLAMA_TS_RES_HALF_DN         = 1;
++static constexpr int      LLAMA_TS_RES_HALF_COUNT      = 2;
++
++static constexpr uint32_t LLAMA_TS_EXP_MAP_I32_MISSING = 0x00FFFFFFu;
++
++static inline int32_t llama_ts_exp_map_i32_encode(int32_t gid, uint32_t loc) noexcept {
++    return static_cast<int32_t>(((static_cast<uint32_t>(gid) & 0x7u) << 24) | (loc & 0x00FFFFFFu));
++}
++
++static inline int32_t llama_ts_exp_map_i32_gid(int32_t code) noexcept {
++    return static_cast<int32_t>((static_cast<uint32_t>(code) >> 24) & 0x7u);
++}
++
++static inline uint32_t llama_ts_exp_map_i32_loc(int32_t code) noexcept {
++    return static_cast<uint32_t>(code) & 0x00FFFFFFu;
++}
++
++enum class llama_ts_arena_backend_mode : uint8_t {
++    CPU_HOST_DIRECT     = 0, // 16 KiB-aligned host RAM -> zero-copy O_DIRECT + READ_FIXED
++    CPU_REPACK_STAGED   = 1, // CPU_REPACK buffer + aligned staging + deterministic repack
++    GPU_UNIFIED_HOST    = 2, // Integrated GPU (e.g. GB10) cudaHostAllocMapped -> zero-copy O_DIRECT + 512 MiB READ_FIXED
++    GPU_MAPPED_HOST_PTR = 3, // Metal / UMA newBufferWithBytesNoCopy -> zero-copy O_DIRECT + READ_FIXED
++    GPU_DISCRETE_STAGED = 4, // Discrete GPU VRAM arena + pinned host staging + ggml_backend_tensor_set
++};
++
++// ----------------------------------------------------------------------------
++// TSUSAGE1 v1 Binary Expert Usage Profile Sidecar (§4.3)
++// ----------------------------------------------------------------------------
++
++struct llama_ts_usage_profile {
++    uint32_t n_layers  = 0;
++    uint32_t n_experts = 0;
++    uint64_t n_tokens  = 0;
++    std::array<uint8_t, 32> model_digest{};
++    std::vector<uint32_t>   block_indices; // [n_layers]
++    std::vector<uint64_t>   counts_gen;    // [n_layers * n_experts]
++    std::vector<uint64_t>   counts_prompt; // [n_layers * n_experts] (when has_prompt_counts)
++    std::vector<uint32_t>   crc_gu;        // [n_layers * n_experts] (when has_expert_crc)
++    std::vector<uint32_t>   crc_dn;        // [n_layers * n_experts] (when has_expert_crc)
++    bool has_prompt_counts = false;
++    bool has_expert_crc    = false;
++};
++
++struct llama_ts_expert_candidate {
++    uint32_t layer_idx = 0;
++    uint32_t expert_id = 0;
++    uint64_t count     = 0;
++    uint64_t bytes     = 0;
++    uint8_t  gear_gu   = 0;
++    uint8_t  gear_dn   = 0;
++};
++
++LLAMA_API bool llama_ts_usage_profile_load(
++        const char *              path,
++        llama_ts_usage_profile &  out,
++        std::string *             err = nullptr);
++
++LLAMA_API bool llama_ts_usage_profile_save(
++        const char *                   path,
++        const llama_ts_usage_profile & prof,
++        std::string *                  err = nullptr);
++
++// Selects experts greedily by descending (count / bytes):
++//   out_tier[i] = 2 (pinned), 1 (warm_arena), 0 (cold).
++LLAMA_API void llama_ts_select_experts_by_hits_per_byte(
++        const std::vector<llama_ts_expert_candidate> & cands,
++        uint64_t                                       pin_budget_bytes,
++        uint64_t                                       warm_budget_bytes,
++        std::vector<uint8_t> &                         out_tier);
++
++// ----------------------------------------------------------------------------
++// Residency Configuration & Telemetry (§5.3-§5.6, §6, §10)
++// ----------------------------------------------------------------------------
++
++using llama_ts_cpu_repack_slice_fn = bool (*)(
++        enum ggml_type type,
++        const void *   src_raw,
++        void *         dst_repacked,
++        int64_t        ne0,
++        int64_t        ne1);
++
++struct llama_ts_residency_config {
++    enum llama_ts_cold_tier cold_tier = LLAMA_TS_COLD_TIER_GGUF;
++
++    uint32_t n_layers      = 0;
++    uint32_t n_experts     = 0;
++    uint32_t n_embd        = 0;
++    uint32_t n_ff_exp      = 0;
++    uint32_t n_expert_used = 0;
++
++    // Mapping from internal gear slot {0=TQ1_0, 1=TS_LM9, 2=TS_LM16} to exp_map gear id [0..7]
++    int32_t  gear_ids[LLAMA_TS_RES_GEAR_COUNT] = { 0, 1, 2 };
++
++    // Backing device for arena tensors (nullptr => CPU backend)
++    ggml_backend_dev_t compute_dev = nullptr;
++
++    // Optional deterministic CPU single-slice repacker (from PR-B ggml_cpu_ts_repack_slice)
++    bool                         prefer_cpu_repack   = false;
++    llama_ts_cpu_repack_slice_fn cpu_repack_slice_fn = nullptr;
++
++    // Memory budgets (in bytes; 0 => auto)
++    uint64_t pinned_bytes        = 0;
++    uint64_t expert_budget_bytes = 0;
++    uint64_t arena_budget_bytes  = 0;
++    float    pin_ratio           = -1.0f; // -1.0f = auto domain-adaptive; [0.0, 1.0] explicit
++    bool     enforce_mem_safety  = true;  // Refuse start if pinned + arena > MemAvailable - 1.5 GiB
++
++    // Fetch & prefetch knobs
++    uint32_t window_prefetch_min_tokens = 256;
++    uint32_t queue_depth                = 32;
++    uint32_t max_gen_prefetch           = 4;
++    bool     enable_prefetch            = true;
++    bool     expert_crc                 = false;
++    bool     direct_io_telemetry        = false;
++
++    // Backing file paths & metadata
++    std::string              tses_path;
++    std::string              flash_router_path;
++    std::string              usage_path;
++    std::string              usage_out_path;
++    std::string              telemetry_json_path;
++    std::string              build_commit;
++    std::string              model_name;
++    std::array<uint8_t, 32>  model_digest{};
++    std::vector<std::string> shard_paths;
++
++    // Flat per-(layer, expert) descriptors: size = n_layers * n_experts
++    std::vector<llama_ts_cold_expert_desc> experts;
++
++    // Pinned local index per-(layer, expert) for each half (-1 => unpinned / cold).
++    // If empty, all valid experts are treated as unpinned (cold).
++    std::vector<int32_t> pinned_local_gu; // [n_layers * n_experts]
++    std::vector<int32_t> pinned_local_dn; // [n_layers * n_experts]
++
++    // Optional pre-loaded per-slice expected CRC32C tables (used with expert_crc=true
++    // when not already loaded from usage_path or .tses index)
++    std::vector<uint32_t> expected_crc_gu; // [n_layers * n_experts]
++    std::vector<uint32_t> expected_crc_dn; // [n_layers * n_experts]
++
++    // Optional already-loaded usage profile (avoids re-reading usage_path from disk a second time)
++    const llama_ts_usage_profile * preloaded_usage_profile = nullptr;
++};
++
++struct llama_ts_residency_stats {
++    // Token & layer counts
++    uint64_t gen_tokens           = 0;
++    uint64_t prompt_tokens        = 0;
++    uint64_t gen_layer_evals      = 0;
++    uint64_t prompt_layer_evals   = 0;
++
++    // Pick accounting (per half-pick or expert-pick)
++    uint64_t picks_total          = 0;
++    uint64_t pinned_hits          = 0;
++    uint64_t arena_hits           = 0;
++    uint64_t window_hits          = 0;
++    uint64_t misses               = 0;
++
++    // Histogram of missing experts per layer per generation eval: buckets 0..8 and 9+
++    std::array<uint64_t, 10> miss_hist{};
++
++    // Disk I/O counters
++    uint64_t disk_reads_gen       = 0; // slice reads in generation mode
++    uint64_t disk_bytes_gen       = 0;
++    uint64_t disk_reads_prompt    = 0; // slice reads in prompt mode
++    uint64_t disk_bytes_prompt    = 0;
++    uint64_t disk_reads_prefetch  = 0;
++    uint64_t disk_bytes_prefetch  = 0;
++    uint64_t straddle_staged_ops  = 0;
++    uint64_t crc_checks_passed    = 0;
++
++    // Timing (nanoseconds)
++    uint64_t io_wait_ns_total     = 0;
++    uint64_t fetch_ns_total       = 0;
++    uint64_t fetch_zero_miss_calls = 0;
++    uint64_t fetch_zero_miss_ns   = 0;
++    uint64_t startup_ns           = 0;
++    uint64_t warm_start_ns        = 0;
++    uint64_t warm_start_experts   = 0;
++    uint64_t warm_start_bytes     = 0;
++
++    // Prefetch counters
++    uint64_t prefetch_issued      = 0;
++    uint64_t prefetch_used        = 0;
++    uint64_t prefetch_wasted      = 0;
++    uint64_t prefetch_preempted   = 0;
++
++    // Cache & memory state
++    uint64_t s3_evictions         = 0;
++    uint64_t s3_bypass_touches    = 0;
++    uint64_t s3_aging_passes      = 0;
++    uint64_t pinned_bytes         = 0;
++    uint64_t arena_bytes          = 0;
++    uint32_t window_buffers       = 0;
++    bool     is_direct_io         = false;
++    std::string io_backend_name;
++    std::string arena_backend_name;
++};
++
++struct llama_ts_expert_residency;
++
++struct llama_ts_expert_fetch_op_ctx {
++    llama_ts_expert_residency * res    = nullptr;
++    uint64_t                    ctx_id = 0;
++    uint32_t                    il     = 0;
++};
++
++struct llama_ts_expert_residency {
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++
++    LLAMA_API llama_ts_expert_residency();
++    LLAMA_API ~llama_ts_expert_residency();
++
++    llama_ts_expert_residency(const llama_ts_expert_residency &) = delete;
++    llama_ts_expert_residency & operator=(const llama_ts_expert_residency &) = delete;
++
++    LLAMA_API static std::shared_ptr<llama_ts_expert_residency> create(
++            const llama_ts_residency_config & cfg);
++
++    // 3D arena weight tensors on the model's compute backend:
++    //   arena_gu(g): [n_embd, 2 * n_ff_exp, S_gu[g]]  (nullptr if gear g has 0 cold experts)
++    //   arena_dn(g): [n_ff_exp, n_embd,     S_dn[g]]  (nullptr if gear g has 0 cold experts)
++    LLAMA_API struct ggml_tensor * arena_gu(int gear_slot) const noexcept;
++    LLAMA_API struct ggml_tensor * arena_dn(int gear_slot) const noexcept;
++
++    LLAMA_API int32_t  n_pinned_gu(uint32_t il, int gear_slot) const noexcept;
++    LLAMA_API int32_t  n_pinned_dn(uint32_t il, int gear_slot) const noexcept;
++    LLAMA_API int32_t  gear_id(int gear_slot) const noexcept;
++    LLAMA_API uint32_t arena_slots_gu(int gear_slot) const noexcept;
++    LLAMA_API uint32_t arena_slots_dn(int gear_slot) const noexcept;
++    LLAMA_API uint32_t window_buffers() const noexcept;
++    LLAMA_API uint32_t n_layers() const noexcept;
++    LLAMA_API uint32_t n_experts() const noexcept;
++
++    LLAMA_API llama_ts_arena_backend_mode backend_mode() const noexcept;
++    LLAMA_API const char *                backend_mode_name() const noexcept;
++
++    LLAMA_API bool is_layer_active(uint32_t il) const noexcept;
++    LLAMA_API bool is_expert_pinned(uint32_t il, uint32_t expert_id) const noexcept;
++
++    // Core host-side fetch step executed between router and GGML_OP_TS_MOE_3GEAR.
++    // Writes I32 [n_experts, 2] map into `out_exp_map_i32` (row 0 = gate_up, row 1 = down).
++    LLAMA_API void fetch_layer(
++            uint64_t        ctx_id,
++            uint32_t        il,
++            const int32_t * sel_exps,
++            int64_t         n_tokens,
++            int64_t         k_used,
++            int32_t *       out_exp_map_i32);
++
++    // Release active slot locks held by `ctx_id` (safe to call at step boundary or context free).
++    LLAMA_API void unlock_context(uint64_t ctx_id);
++    LLAMA_API void release_context(uint64_t ctx_id);
++
++    // Warm-start S3-FIFO Main queue (freq = 3) with top hits/byte unpinned experts via batched O_DIRECT.
++    LLAMA_API uint32_t warm_start_from_profile(const llama_ts_usage_profile & prof);
++
++    // Usage profile export & structured §10 JSON telemetry
++    LLAMA_API bool        save_usage_profile(const char * path = nullptr) const;
++    LLAMA_API std::string format_telemetry_json() const;
++    LLAMA_API bool        emit_telemetry_json(const char * path = nullptr) const;
++    LLAMA_API std::string format_telemetry_summary() const;
++
++    LLAMA_API llama_ts_residency_stats get_stats() const;
++    LLAMA_API void                     reset_stats();
++
++    // Stable persistent op_ctx storage owned by this residency instance for ggml_custom_4d userdata.
++    LLAMA_API llama_ts_expert_fetch_op_ctx * get_or_create_op_ctx(uint64_t ctx_id, uint32_t il);
++};
++
++// ggml_custom_op_t callback:
++//   dst:    I32 [n_experts, 2]  (row 0 = gate_up map, row 1 = down map)
++//   src[0]: I32 [k_used, n_tokens] selected_experts
++LLAMA_API void llama_ts_expert_fetch_op_cb(
++        struct ggml_tensor * dst, int ith, int nth, void * userdata);
++
++// Graph builder factory: inserts `llama_ts_expert_fetch_op_cb` on the CPU backend
++// right after `selected_experts`, returning I32 [n_experts, 2] `exp_map`.
++LLAMA_API struct ggml_tensor * llama_ts_build_expert_fetch_op(
++        struct ggml_context *       ctx0,
++        llama_ts_expert_residency * res,
++        uint64_t                    ctx_id,
++        int                         il,
++        struct ggml_tensor *        selected_experts,
++        int                         n_experts);
+-- 
+2.56.0
+
