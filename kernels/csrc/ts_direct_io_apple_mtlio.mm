@@ -39,8 +39,9 @@
 
 namespace {
 
-constexpr uint32_t kApplePageAlign = 16384u;
-constexpr uint32_t kDefaultWorkers = 4u;
+constexpr uint32_t kApplePageAlign    = 16384u;
+constexpr uint32_t kDefaultWorkers    = 4u;
+constexpr uint32_t kDefaultQueueDepth = 128u;
 
 struct AppleWorkItem {
     uint64_t file_offset;
@@ -77,6 +78,7 @@ struct ts_io_ctx {
     int                 is_direct{0};
     uint64_t            file_size{0};
     uint32_t            align_bytes{kApplePageAlign};
+    uint32_t            queue_depth{kDefaultQueueDepth};
     std::atomic<size_t> inflight{0};
 
     std::vector<ts_io_slab_t> slabs;
@@ -230,6 +232,7 @@ ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts) {
     ctx->align_bytes = (cfg.align_bytes >= 4096u && (cfg.align_bytes & (cfg.align_bytes - 1u)) == 0u)
                            ? cfg.align_bytes
                            : kApplePageAlign;
+    ctx->queue_depth = (cfg.queue_depth > 0u) ? cfg.queue_depth : kDefaultQueueDepth;
 
     const bool force_fnocache =
         ts_io_is_preadv2_forced() != 0 ||
@@ -312,6 +315,24 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
     if (ctx->backend == TS_IO_BACKEND_APPLE_MTLIO && ctx->mtl_io_queue && ctx->mtl_file_handle) {
         @autoreleasepool {
             if (@available(macOS 13.0, *)) {
+                const size_t cur_inflight = ctx->inflight.load(std::memory_order_acquire);
+                if (cur_inflight + count > ctx->queue_depth) {
+                    return TS_IO_ERR_QUEUE_FULL;
+                }
+
+                /* Pre-allocate all required MTLIOCommandBuffer objects before encoding/committing any
+                 * so mid-batch allocation failure leaves zero partial commits or inflight increments. */
+                std::vector<id<MTLIOCommandBuffer>> cbs(count, nil);
+                for (size_t i = 0; i < count; ++i) {
+                    if (reqs[i].file_offset < ctx->file_size) {
+                        id<MTLIOCommandBuffer> cb = [ctx->mtl_io_queue commandBuffer];
+                        if (!cb) {
+                            return TS_IO_ERR_QUEUE_FULL;
+                        }
+                        cbs[i] = cb;
+                    }
+                }
+
                 for (size_t i = 0; i < count; ++i) {
                     const ts_io_req_t& r = reqs[i];
 
@@ -328,11 +349,7 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
                     const uint32_t clamped_len = static_cast<uint32_t>(
                         std::min<uint64_t>(r.length, ctx->file_size - r.file_offset));
 
-                    id<MTLIOCommandBuffer> cb = [ctx->mtl_io_queue commandBuffer];
-                    if (!cb) {
-                        /* P0-3: Guard cb == nil BEFORE incrementing inflight! */
-                        return TS_IO_ERR_QUEUE_FULL;
-                    }
+                    id<MTLIOCommandBuffer> cb = cbs[i];
 
                     bool used_mtl_buf = false;
                     if (r.slab_index >= 0 &&
@@ -400,12 +417,17 @@ int ts_io_submit_async(ts_io_ctx_t* ctx, const ts_io_req_t* reqs, size_t count) 
 
 int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
     if (!ctx || (!out_cqes && max_cqes > 0)) return TS_IO_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lk(ctx->comp_mu);
     size_t got = 0;
-    while (got < max_cqes && !ctx->comp_q.empty()) {
-        out_cqes[got++] = ctx->comp_q.front();
-        ctx->comp_q.pop_front();
-        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(ctx->comp_mu);
+        while (got < max_cqes && !ctx->comp_q.empty()) {
+            out_cqes[got++] = ctx->comp_q.front();
+            ctx->comp_q.pop_front();
+            ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    for (size_t i = 0; i < got; ++i) {
+        ts_io_apply_completion_hooks(&out_cqes[i]);
     }
     return static_cast<int>(got);
 }
@@ -413,11 +435,14 @@ int ts_io_poll(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes) {
 int ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe) {
     if (!ctx || !out_cqe) return TS_IO_ERR_INVALID_ARG;
     if (ctx->inflight.load(std::memory_order_acquire) == 0) return TS_IO_ERR_NOT_FOUND;
-    std::unique_lock<std::mutex> lk(ctx->comp_mu);
-    ctx->comp_cv.wait(lk, [ctx] { return !ctx->comp_q.empty(); });
-    *out_cqe = ctx->comp_q.front();
-    ctx->comp_q.pop_front();
-    ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    {
+        std::unique_lock<std::mutex> lk(ctx->comp_mu);
+        ctx->comp_cv.wait(lk, [ctx] { return !ctx->comp_q.empty(); });
+        *out_cqe = ctx->comp_q.front();
+        ctx->comp_q.pop_front();
+        ctx->inflight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ts_io_apply_completion_hooks(out_cqe);
     return TS_IO_OK;
 }
 
@@ -483,6 +508,7 @@ ts_io_backend_t ts_io_backend_active(const ts_io_ctx_t* ctx) {
 int ts_io_is_direct(const ts_io_ctx_t* ctx) { return ctx ? ctx->is_direct : 0; }
 uint64_t ts_io_file_size(const ts_io_ctx_t* ctx) { return ctx ? ctx->file_size : 0u; }
 uint32_t ts_io_align_bytes(const ts_io_ctx_t* ctx) { return ctx ? ctx->align_bytes : kApplePageAlign; }
+uint32_t ts_io_queue_depth(const ts_io_ctx_t* ctx) { return ctx ? ctx->queue_depth : kDefaultQueueDepth; }
 size_t ts_io_inflight_count(const ts_io_ctx_t* ctx) {
     return ctx ? ctx->inflight.load(std::memory_order_acquire) : 0u;
 }

@@ -6,9 +6,11 @@
 #endif
 
 #include "tritspeed_direct_io.h"
+#include "tritspeed_usage_profile.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,8 +18,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -37,6 +41,24 @@ namespace {
 
 std::atomic<int> g_force_preadv2{0};
 std::atomic<int> g_force_direct_einval{0};
+
+/* Deterministic I/O jitter & fault-injection test hook state */
+std::atomic<uint32_t> g_jitter_max_ms{0};
+std::mutex            g_jitter_mu;
+uint32_t              g_jitter_min_ms{0};
+uint64_t              g_jitter_rng_state{0x9E3779B97F4A7C15ULL};
+
+std::atomic<bool>     g_fault_active{false};
+std::atomic<int64_t>  g_fault_remaining{-1};
+std::atomic<int>      g_fault_err_code{TS_IO_ERR_IO};
+
+inline uint64_t splitmix64_next(uint64_t& s) noexcept {
+    s += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
 inline size_t align_up_sz(size_t n, size_t a) noexcept {
     return (n + a - 1u) & ~(a - 1u);
@@ -305,6 +327,289 @@ int ts_io_is_direct_einval_forced(void) {
     return g_force_direct_einval.load(std::memory_order_acquire);
 }
 
+void ts_io_set_jitter_ms(uint32_t min_ms, uint32_t max_ms, uint64_t seed) {
+    std::lock_guard<std::mutex> lk(g_jitter_mu);
+    if (min_ms > max_ms) {
+        min_ms = max_ms;
+    }
+    g_jitter_min_ms    = min_ms;
+    g_jitter_rng_state = (seed != 0u) ? seed : 0x9E3779B97F4A7C15ULL;
+    g_jitter_max_ms.store(max_ms, std::memory_order_release);
+}
+
+void ts_io_set_fault_inject(int64_t fail_after_ops, int err_code) {
+    if (fail_after_ops < 0) {
+        g_fault_active.store(false, std::memory_order_release);
+        g_fault_remaining.store(-1, std::memory_order_release);
+        return;
+    }
+    g_fault_err_code.store((err_code < 0) ? err_code : TS_IO_ERR_IO, std::memory_order_relaxed);
+    g_fault_remaining.store(fail_after_ops, std::memory_order_relaxed);
+    g_fault_active.store(true, std::memory_order_release);
+}
+
+void ts_io_apply_completion_hooks(ts_io_cqe_t* cqe) {
+    if (!cqe) return;
+    const uint32_t max_ms = g_jitter_max_ms.load(std::memory_order_acquire);
+    if (max_ms > 0u) {
+        uint32_t delay_ms = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_jitter_mu);
+            const uint32_t cur_max = g_jitter_max_ms.load(std::memory_order_relaxed);
+            if (cur_max > 0u) {
+                const uint32_t cur_min = std::min(g_jitter_min_ms, cur_max);
+                const uint64_t span = static_cast<uint64_t>(cur_max - cur_min) + 1u;
+                delay_ms = cur_min + static_cast<uint32_t>(splitmix64_next(g_jitter_rng_state) % span);
+            }
+        }
+        if (delay_ms > 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+    }
+
+    if (g_fault_active.load(std::memory_order_acquire)) {
+        int64_t cur = g_fault_remaining.load(std::memory_order_relaxed);
+        while (cur >= 0) {
+            if (g_fault_remaining.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                if (cur == 0) {
+                    cqe->status     = g_fault_err_code.load(std::memory_order_relaxed);
+                    cqe->bytes_read = 0u;
+                }
+                break;
+            }
+        }
+    }
+}
+
+size_t ts_io_build_chunked_reqs(
+    uint64_t     file_offset,
+    void*        dst,
+    size_t       total_len,
+    size_t       chunk_bytes,
+    int32_t      slab_index,
+    uint64_t     base_user_data,
+    ts_io_req_t* out_reqs,
+    size_t       max_reqs)
+{
+    if (!dst || total_len == 0) {
+        return 0u;
+    }
+    constexpr size_t kMaxSingleChunk = 0x7FFF0000u; /* < 2 GiB, multiple of 64 KiB */
+    size_t eff_chunk = (chunk_bytes > 0u) ? chunk_bytes : static_cast<size_t>(TS_IO_DEFAULT_CHUNK_BYTES);
+    if (eff_chunk > kMaxSingleChunk) {
+        eff_chunk = kMaxSingleChunk;
+    }
+
+    uint8_t* dst_bytes = static_cast<uint8_t*>(dst);
+    size_t off = 0;
+    size_t count = 0;
+    while (off < total_len) {
+        const size_t piece = std::min(eff_chunk, total_len - off);
+        if (out_reqs && count < max_reqs) {
+            out_reqs[count].file_offset = file_offset + static_cast<uint64_t>(off);
+            out_reqs[count].dst         = dst_bytes + off;
+            out_reqs[count].length      = static_cast<uint32_t>(piece);
+            out_reqs[count].slab_index  = slab_index;
+            out_reqs[count].user_data   = base_user_data + static_cast<uint64_t>(count);
+        }
+        off += piece;
+        ++count;
+    }
+    return count;
+}
+
+int ts_io_submit_chunked_async(
+    ts_io_ctx_t* ctx,
+    uint64_t     file_offset,
+    void*        dst,
+    size_t       total_len,
+    size_t       chunk_bytes,
+    uint64_t     base_user_data,
+    size_t*      out_submitted)
+{
+    if (out_submitted) {
+        *out_submitted = 0u;
+    }
+    if (!ctx || (!dst && total_len > 0)) {
+        return TS_IO_ERR_INVALID_ARG;
+    }
+    if (total_len == 0) {
+        return TS_IO_OK;
+    }
+
+    size_t eff_chunk = (chunk_bytes > 0u) ? chunk_bytes : static_cast<size_t>(TS_IO_DEFAULT_CHUNK_BYTES);
+    if (ts_io_is_direct(ctx) != 0) {
+        const size_t align = std::max<size_t>(4096u, ts_io_align_bytes(ctx));
+        eff_chunk = (eff_chunk / align) * align;
+        if (eff_chunk == 0u) {
+            eff_chunk = align;
+        }
+    }
+
+    const size_t needed = ts_io_build_chunked_reqs(
+        file_offset, dst, total_len, eff_chunk, -1, base_user_data, nullptr, 0);
+    if (needed == 0u) {
+        return TS_IO_OK;
+    }
+
+    std::vector<ts_io_req_t> reqs(needed);
+    (void)ts_io_build_chunked_reqs(
+        file_offset, dst, total_len, eff_chunk, -1, base_user_data, reqs.data(), reqs.size());
+
+    const int rc = ts_io_submit_async(ctx, reqs.data(), reqs.size());
+    if (rc == TS_IO_OK && out_submitted) {
+        *out_submitted = reqs.size();
+    }
+    return rc;
+}
+
+int ts_io_read_batch_blocking(
+    ts_io_ctx_t*       ctx,
+    const ts_io_req_t* reqs,
+    size_t             n_reqs,
+    size_t             chunk_bytes,
+    ts_io_cqe_t*       out_err_cqe)
+{
+    if (!ctx) {
+        return TS_IO_ERR_INVALID_ARG;
+    }
+    if (n_reqs == 0) {
+        return TS_IO_OK;
+    }
+    if (!reqs) {
+        return TS_IO_ERR_INVALID_ARG;
+    }
+    /* Reject if caller already has unrelated in-flight async ops so we never steal foreign CQEs */
+    if (ts_io_inflight_count(ctx) > 0) {
+        return TS_IO_ERR_QUEUE_FULL;
+    }
+
+    size_t eff_chunk = (chunk_bytes > 0u) ? chunk_bytes : static_cast<size_t>(TS_IO_DEFAULT_CHUNK_BYTES);
+    if (ts_io_is_direct(ctx) != 0) {
+        const size_t align = std::max<size_t>(4096u, ts_io_align_bytes(ctx));
+        eff_chunk = (eff_chunk / align) * align;
+        if (eff_chunk == 0u) {
+            eff_chunk = align;
+        }
+    }
+
+    std::vector<ts_io_req_t> sub_reqs;
+    sub_reqs.reserve(n_reqs * 2u);
+    for (size_t i = 0; i < n_reqs; ++i) {
+        if (!reqs[i].dst || reqs[i].length == 0) {
+            return TS_IO_ERR_INVALID_ARG;
+        }
+        const size_t n_chunks = ts_io_build_chunked_reqs(
+            reqs[i].file_offset, reqs[i].dst, reqs[i].length, eff_chunk,
+            reqs[i].slab_index, reqs[i].user_data, nullptr, 0);
+        const size_t old_sz = sub_reqs.size();
+        sub_reqs.resize(old_sz + n_chunks);
+        (void)ts_io_build_chunked_reqs(
+            reqs[i].file_offset, reqs[i].dst, reqs[i].length, eff_chunk,
+            reqs[i].slab_index, reqs[i].user_data, sub_reqs.data() + old_sz, n_chunks);
+        /* Preserve parent user_data on every chunk so out_err_cqe identifies the exact parent request */
+        for (size_t k = 0; k < n_chunks; ++k) {
+            sub_reqs[old_sz + k].user_data = reqs[i].user_data;
+        }
+    }
+
+    const size_t qd = std::max<size_t>(1u, static_cast<size_t>(ts_io_queue_depth(ctx)));
+    size_t next_idx = 0;
+    size_t inflight_ours = 0;
+    int first_err = TS_IO_OK;
+    ts_io_cqe_t err_cqe{};
+    ts_io_cqe_t poll_buf[64];
+
+    auto record_cqe = [&](const ts_io_cqe_t& cqe) {
+        if (cqe.status != TS_IO_OK && first_err == TS_IO_OK) {
+            first_err = cqe.status;
+            err_cqe   = cqe;
+        }
+    };
+
+    while (next_idx < sub_reqs.size() && first_err == TS_IO_OK) {
+        if (inflight_ours > 0) {
+            const size_t max_p = std::min<size_t>(64u, inflight_ours);
+            const int got = ts_io_poll(ctx, poll_buf, max_p);
+            if (got < 0) {
+                first_err = got;
+                err_cqe   = ts_io_cqe_t{sub_reqs[next_idx].user_data, got, 0u};
+                break;
+            }
+            for (int g = 0; g < got; ++g) {
+                record_cqe(poll_buf[g]);
+                if (inflight_ours > 0) --inflight_ours;
+            }
+            if (first_err != TS_IO_OK) {
+                break;
+            }
+        }
+
+        const size_t cur_inflight = ts_io_inflight_count(ctx);
+        if (cur_inflight >= qd) {
+            ts_io_cqe_t cqe{};
+            const int wrc = ts_io_wait_one(ctx, &cqe);
+            if (wrc != TS_IO_OK) {
+                if (first_err == TS_IO_OK) {
+                    first_err = wrc;
+                    err_cqe   = ts_io_cqe_t{sub_reqs[next_idx].user_data, wrc, 0u};
+                }
+                break;
+            }
+            if (inflight_ours > 0) --inflight_ours;
+            record_cqe(cqe);
+            continue;
+        }
+
+        const size_t avail = qd - cur_inflight;
+        const size_t batch = std::min(avail, sub_reqs.size() - next_idx);
+        const int src = ts_io_submit_async(ctx, sub_reqs.data() + next_idx, batch);
+        if (src == TS_IO_ERR_QUEUE_FULL && ts_io_inflight_count(ctx) > 0) {
+            ts_io_cqe_t cqe{};
+            const int wrc = ts_io_wait_one(ctx, &cqe);
+            if (wrc != TS_IO_OK) {
+                if (first_err == TS_IO_OK) {
+                    first_err = wrc;
+                    err_cqe   = ts_io_cqe_t{sub_reqs[next_idx].user_data, wrc, 0u};
+                }
+                break;
+            }
+            if (inflight_ours > 0) --inflight_ours;
+            record_cqe(cqe);
+            continue;
+        }
+        if (src != TS_IO_OK) {
+            if (first_err == TS_IO_OK) {
+                first_err = src;
+                err_cqe   = ts_io_cqe_t{sub_reqs[next_idx].user_data, src, 0u};
+            }
+            break;
+        }
+        next_idx      += batch;
+        inflight_ours += batch;
+    }
+
+    /* Always drain all remaining in-flight ops so DMA never touches freed/reused memory */
+    while (inflight_ours > 0 && ts_io_inflight_count(ctx) > 0) {
+        ts_io_cqe_t cqe{};
+        const int wrc = ts_io_wait_one(ctx, &cqe);
+        if (wrc != TS_IO_OK) {
+            if (first_err == TS_IO_OK) {
+                first_err = wrc;
+                err_cqe   = ts_io_cqe_t{0u, wrc, 0u};
+            }
+            break;
+        }
+        --inflight_ours;
+        record_cqe(cqe);
+    }
+
+    if (first_err != TS_IO_OK && out_err_cqe) {
+        *out_err_cqe = err_cqe;
+    }
+    return first_err;
+}
+
 void* ts_io_alloc_aligned(size_t size, size_t align_bytes) {
     size_t align = (align_bytes >= 4096u && (align_bytes & (align_bytes - 1u)) == 0u)
                        ? align_bytes
@@ -525,6 +830,7 @@ int ThreeClassSlabPool::init(const Config& cfg) {
             return TS_IO_ERR_OOM;
         }
         arenas_[c].arena_bytes = abytes;
+        arenas_[c].owns_memory = true;
         if (arenas_[c].arena_bytes > 0) {
             arenas_[c].base = ts_io_alloc_aligned(arenas_[c].arena_bytes, align_bytes_);
             if (!arenas_[c].base) {
@@ -542,12 +848,52 @@ int ThreeClassSlabPool::init(const Config& cfg) {
     return TS_IO_OK;
 }
 
+int ThreeClassSlabPool::init_external(void* const external_bases[3], const Config& cfg) {
+    destroy();
+    if (!external_bases) {
+        return TS_IO_ERR_INVALID_ARG;
+    }
+    align_bytes_ = (cfg.align_bytes >= 4096u && (cfg.align_bytes & (cfg.align_bytes - 1u)) == 0u)
+                       ? cfg.align_bytes
+                       : TS_SSD_ALIGN;
+
+    for (size_t c = 0; c < 3; ++c) {
+        arenas_[c].total_slots = cfg.slots_per_class[c];
+        arenas_[c].slot_stride = align_up_sz(
+            std::max<size_t>(cfg.slot_bytes[c], align_bytes_), align_bytes_);
+        size_t abytes = 0;
+        if (!safe_mul_sz(arenas_[c].total_slots, arenas_[c].slot_stride, &abytes)) {
+            destroy();
+            return TS_IO_ERR_OOM;
+        }
+        arenas_[c].arena_bytes = abytes;
+        arenas_[c].owns_memory = false;
+        if (arenas_[c].arena_bytes > 0) {
+            if (!external_bases[c]) {
+                destroy();
+                return TS_IO_ERR_INVALID_ARG;
+            }
+            arenas_[c].base = external_bases[c];
+            arenas_[c].free_stack.resize(arenas_[c].total_slots);
+            arenas_[c].in_use.assign(arenas_[c].total_slots, 0u);
+            for (size_t i = 0; i < arenas_[c].total_slots; ++i) {
+                arenas_[c].free_stack[i] = static_cast<uint32_t>(arenas_[c].total_slots - 1u - i);
+            }
+        }
+    }
+    initialized_ = true;
+    return TS_IO_OK;
+}
+
 void ThreeClassSlabPool::destroy() {
     for (size_t c = 0; c < 3; ++c) {
         if (arenas_[c].base) {
-            ts_io_free_aligned(arenas_[c].base);
+            if (arenas_[c].owns_memory) {
+                ts_io_free_aligned(arenas_[c].base);
+            }
             arenas_[c].base = nullptr;
         }
+        arenas_[c].owns_memory = true;
         arenas_[c].slot_stride = 0;
         arenas_[c].total_slots = 0;
         arenas_[c].arena_bytes = 0;
@@ -689,6 +1035,7 @@ int GlobalS3FifoExpertCache::init(const S3FifoConfig& cfg) {
     pinned_count_ = 0;
     small_count_  = 0;
     main_count_   = 0;
+    locked_count_ = 0;
 
     ghost_ring_.assign(ghost_cap_, UINT32_MAX);
     ghost_slot_of_.assign(total_keys, -1);
@@ -706,6 +1053,11 @@ int GlobalS3FifoExpertCache::pin_static(uint32_t layer, uint32_t expert, uint64_
     if (!pinned_flags_[fid]) {
         const int32_t nidx = flat_to_node_[fid];
         if (nidx >= 0) {
+            if (nodes_[nidx].lock_count > 0 && locked_count_ > 0) {
+                --locked_count_;
+            }
+            nodes_[nidx].lock_count  = 0;
+            nodes_[nidx].io_inflight = 0;
             if (nodes_[nidx].loc == QueueLoc::SMALL) {
                 fifo_remove(small_q_, nidx);
                 --small_count_;
@@ -728,6 +1080,101 @@ int GlobalS3FifoExpertCache::pin_static(uint32_t layer, uint32_t expert, uint64_
 bool GlobalS3FifoExpertCache::is_pinned(uint32_t layer, uint32_t expert) const noexcept {
     if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
     return pinned_flags_[flat_id_of(layer, expert)] != 0;
+}
+
+bool GlobalS3FifoExpertCache::lock_slot(uint32_t layer, uint32_t expert) noexcept {
+    if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
+    const uint32_t fid = flat_id_of(layer, expert);
+    if (pinned_flags_[fid] != 0) {
+        return true; /* Static pins are inherently non-evictable */
+    }
+    const int32_t nidx = flat_to_node_[fid];
+    if (nidx < 0) return false;
+    Node& nd = nodes_[nidx];
+    if (nd.lock_count == 0) {
+        ++locked_count_;
+    }
+    ++nd.lock_count;
+    return true;
+}
+
+bool GlobalS3FifoExpertCache::unlock_slot(uint32_t layer, uint32_t expert) noexcept {
+    if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
+    const uint32_t fid = flat_id_of(layer, expert);
+    if (pinned_flags_[fid] != 0) {
+        return true;
+    }
+    const int32_t nidx = flat_to_node_[fid];
+    if (nidx < 0) return false;
+    Node& nd = nodes_[nidx];
+    if (nd.lock_count == 0) return false;
+    --nd.lock_count;
+    if (nd.lock_count == 0 && locked_count_ > 0) {
+        --locked_count_;
+    }
+    return true;
+}
+
+bool GlobalS3FifoExpertCache::set_inflight(uint32_t layer, uint32_t expert, bool inflight) noexcept {
+    if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
+    const uint32_t fid = flat_id_of(layer, expert);
+    const int32_t nidx = flat_to_node_[fid];
+    if (nidx < 0) return false;
+    Node& nd = nodes_[nidx];
+    if (inflight) {
+        ++nd.io_inflight;
+        return true;
+    }
+    if (nd.io_inflight == 0) return false;
+    --nd.io_inflight;
+    return true;
+}
+
+bool GlobalS3FifoExpertCache::is_inflight(uint32_t layer, uint32_t expert) const noexcept {
+    if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
+    const int32_t nidx = flat_to_node_[flat_id_of(layer, expert)];
+    return (nidx >= 0) && (nodes_[nidx].io_inflight > 0);
+}
+
+bool GlobalS3FifoExpertCache::warm_insert_main(
+    uint32_t layer,
+    uint32_t expert,
+    uint8_t  gear_class,
+    uint32_t slot_id,
+    uint8_t  init_freq)
+{
+    if (layer >= cfg_.n_layers || expert >= cfg_.experts_per_layer) return false;
+    const uint32_t fid = flat_id_of(layer, expert);
+    if (pinned_flags_[fid] != 0 || flat_to_node_[fid] >= 0) {
+        return false;
+    }
+    if (free_nodes_.empty()) {
+        return false;
+    }
+    (void)ghost_consume(fid);
+
+    const int32_t idx = free_nodes_.back();
+    free_nodes_.pop_back();
+    Node& nd = nodes_[idx];
+    nd.flat_id     = fid;
+    nd.payload_tag = (static_cast<uint64_t>(gear_class) << 32) | static_cast<uint64_t>(slot_id);
+    nd.freq        = std::min<uint8_t>(init_freq, cfg_.max_freq);
+    nd.lock_count  = 0;
+    nd.io_inflight = 0;
+    flat_to_node_[fid] = idx;
+
+    fifo_push_back(main_q_, idx, QueueLoc::MAIN);
+    ++main_count_;
+    return true;
+}
+
+void GlobalS3FifoExpertCache::decay_frequencies() noexcept {
+    for (int32_t idx = main_q_.head; idx >= 0; idx = nodes_[idx].next) {
+        nodes_[idx].freq >>= 1;
+    }
+    for (int32_t idx = small_q_.head; idx >= 0; idx = nodes_[idx].next) {
+        nodes_[idx].freq >>= 1;
+    }
 }
 
 bool GlobalS3FifoExpertCache::contains(uint32_t layer, uint32_t expert) const noexcept {
@@ -836,40 +1283,65 @@ bool GlobalS3FifoExpertCache::ghost_consume(uint32_t flat_id) noexcept {
     return true;
 }
 
-void GlobalS3FifoExpertCache::evict_from_main(S3FifoInsertResult& res) noexcept {
-    while (main_q_.count > 0) {
-        const int32_t idx = fifo_pop_front(main_q_);
-        --main_count_;
-        Node& nd = nodes_[idx];
-        if (nd.freq > 0) {
-            --nd.freq;
-            fifo_push_back(main_q_, idx, QueueLoc::MAIN);
-            ++main_count_;
-        } else {
-            flat_to_node_[nd.flat_id] = -1;
-            res.evicted         = true;
-            res.evicted_layer   = nd.flat_id / cfg_.experts_per_layer;
-            res.evicted_expert  = nd.flat_id % cfg_.experts_per_layer;
-            res.evicted_payload = nd.payload_tag;
-            ++stats_.evictions;
-            free_nodes_.push_back(idx);
-            return;
+bool GlobalS3FifoExpertCache::evict_from_main(S3FifoInsertResult& res) noexcept {
+    if (main_q_.count == 0) return false;
+    const uint32_t max_passes = static_cast<uint32_t>(cfg_.max_freq) + 2u;
+    for (uint32_t pass = 0; pass < max_passes && main_q_.count > 0; ++pass) {
+        const uint32_t pass_len = main_q_.count;
+        uint32_t evictable_seen = 0;
+        for (uint32_t step = 0; step < pass_len && main_q_.count > 0; ++step) {
+            const int32_t idx = fifo_pop_front(main_q_);
+            --main_count_;
+            Node& nd = nodes_[idx];
+            if (!is_evictable(nd)) {
+                /* NEVER evict pinned, locked, or DMA-inflight slots; preserve freq & rotate */
+                fifo_push_back(main_q_, idx, QueueLoc::MAIN);
+                ++main_count_;
+                continue;
+            }
+            ++evictable_seen;
+            if (nd.freq > 0) {
+                --nd.freq;
+                fifo_push_back(main_q_, idx, QueueLoc::MAIN);
+                ++main_count_;
+            } else {
+                flat_to_node_[nd.flat_id] = -1;
+                res.evicted         = true;
+                res.evicted_layer   = nd.flat_id / cfg_.experts_per_layer;
+                res.evicted_expert  = nd.flat_id % cfg_.experts_per_layer;
+                res.evicted_payload = nd.payload_tag;
+                ++stats_.evictions;
+                free_nodes_.push_back(idx);
+                return true;
+            }
+        }
+        if (evictable_seen == 0) {
+            /* Every node in main_q_ is locked or io_inflight; bail out cleanly */
+            return false;
         }
     }
+    return false;
 }
 
-void GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept {
-    while (small_q_.count > 0) {
+bool GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept {
+    const uint32_t max_scans = small_q_.count;
+    for (uint32_t step = 0; step < max_scans && small_q_.count > 0; ++step) {
         const int32_t idx = fifo_pop_front(small_q_);
         --small_count_;
         Node& nd = nodes_[idx];
+        if (!is_evictable(nd)) {
+            /* NEVER evict pinned, locked, or DMA-inflight slots; rotate back */
+            fifo_push_back(small_q_, idx, QueueLoc::SMALL);
+            ++small_count_;
+            continue;
+        }
         if (nd.freq > 0) {
             nd.freq = 0;
             if (main_count_ >= main_cap_) {
-                evict_from_main(res);
+                const bool evicted_m = evict_from_main(res);
                 fifo_push_back(main_q_, idx, QueueLoc::MAIN);
                 ++main_count_;
-                if (res.evicted) return;
+                if (evicted_m) return true;
             } else {
                 fifo_push_back(main_q_, idx, QueueLoc::MAIN);
                 ++main_count_;
@@ -883,20 +1355,23 @@ void GlobalS3FifoExpertCache::evict_from_small(S3FifoInsertResult& res) noexcept
             res.evicted_payload = nd.payload_tag;
             ++stats_.evictions;
             free_nodes_.push_back(idx);
-            return;
+            return true;
         }
     }
-    evict_from_main(res);
+    return evict_from_main(res);
 }
 
-void GlobalS3FifoExpertCache::evict_one(S3FifoInsertResult& res) noexcept {
+bool GlobalS3FifoExpertCache::evict_one(S3FifoInsertResult& res) noexcept {
     if (small_count_ >= small_cap_ && small_q_.count > 0) {
-        evict_from_small(res);
-    } else if (main_q_.count > 0) {
-        evict_from_main(res);
-    } else if (small_q_.count > 0) {
-        evict_from_small(res);
+        return evict_from_small(res);
     }
+    if (main_q_.count > 0 && evict_from_main(res)) {
+        return true;
+    }
+    if (small_q_.count > 0) {
+        return evict_from_small(res);
+    }
+    return false;
 }
 
 S3FifoInsertResult GlobalS3FifoExpertCache::insert(uint32_t layer, uint32_t expert, uint64_t payload_tag) {
@@ -907,21 +1382,25 @@ S3FifoInsertResult GlobalS3FifoExpertCache::insert(uint32_t layer, uint32_t expe
         return res;
     }
 
-    const bool was_in_ghost = ghost_consume(fid);
-    if (was_in_ghost) {
-        ++stats_.ghost_hits;
-        res.promoted_via_ghost = true;
-    }
+    const bool was_in_ghost = (fid < ghost_slot_of_.size() && ghost_slot_of_[fid] >= 0);
 
     if (free_nodes_.empty()) {
         if (was_in_ghost && main_count_ >= main_cap_) {
-            evict_from_main(res);
+            if (!evict_from_main(res)) {
+                (void)evict_from_small(res);
+            }
         } else {
-            evict_one(res);
+            (void)evict_one(res);
         }
     }
     if (free_nodes_.empty()) {
         return res;
+    }
+
+    if (was_in_ghost) {
+        (void)ghost_consume(fid);
+        ++stats_.ghost_hits;
+        res.promoted_via_ghost = true;
     }
 
     const int32_t idx = free_nodes_.back();
@@ -930,6 +1409,8 @@ S3FifoInsertResult GlobalS3FifoExpertCache::insert(uint32_t layer, uint32_t expe
     nd.flat_id     = fid;
     nd.payload_tag = payload_tag;
     nd.freq        = 0;
+    nd.lock_count  = 0;
+    nd.io_inflight = 0;
     flat_to_node_[fid] = idx;
 
     if (was_in_ghost) {
@@ -939,6 +1420,7 @@ S3FifoInsertResult GlobalS3FifoExpertCache::insert(uint32_t layer, uint32_t expe
         fifo_push_back(small_q_, idx, QueueLoc::SMALL);
         ++small_count_;
     }
+    res.inserted = true;
     return res;
 }
 
@@ -2517,3 +2999,459 @@ int DirectPleStreamer::fetch_rows_fp32(
 }
 
 } // namespace tritspeed
+
+/* ==========================================================================
+ * TSUSAGE1 Expert Usage Profile Sidecar, Hardware CRC32C, FIPS 180-4 SHA-256,
+ * and Deterministic Hits-per-Byte Residency Selector
+ * ========================================================================== */
+namespace {
+
+constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline uint32_t sha256_rotr(uint32_t x, uint32_t n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+               (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+               (static_cast<uint32_t>(block[i * 4 + 2]) <<  8) |
+               (static_cast<uint32_t>(block[i * 4 + 3]) <<  0);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = sha256_rotr(w[i - 15], 7) ^ sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = sha256_rotr(w[i - 2], 17) ^ sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t S1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
+        const uint32_t S0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+inline bool write_all_and_crc(FILE* fp, const void* buf, size_t n, uint32_t& crc) noexcept {
+    if (n == 0) return true;
+    if (std::fwrite(buf, 1, n, fp) != n) return false;
+    crc = ts_crc32c_hw_update(crc, buf, n);
+    return true;
+}
+
+std::atomic<uint64_t> g_tmp_file_seq{0};
+
+} // namespace
+
+extern "C" {
+
+uint32_t ts_crc32c_bytes(const void * data, size_t len) {
+    return ts_crc32c_hw(data, len);
+}
+
+void ts_sha256_init(ts_sha256_ctx_t * ctx) {
+    if (!ctx) return;
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+    ctx->bit_count = 0;
+    ctx->buf_len   = 0;
+}
+
+void ts_sha256_update(ts_sha256_ctx_t * ctx, const void * data, size_t len) {
+    if (!ctx || (!data && len > 0)) return;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    ctx->bit_count += static_cast<uint64_t>(len) * 8u;
+
+    if (ctx->buf_len > 0) {
+        const size_t take = std::min(64u - ctx->buf_len, len);
+        std::memcpy(ctx->buf + ctx->buf_len, p, take);
+        ctx->buf_len += take;
+        p += take;
+        len -= take;
+        if (ctx->buf_len == 64u) {
+            sha256_transform(ctx->state, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
+    while (len >= 64u) {
+        sha256_transform(ctx->state, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        std::memcpy(ctx->buf, p, len);
+        ctx->buf_len = len;
+    }
+}
+
+void ts_sha256_final(ts_sha256_ctx_t * ctx, uint8_t out32[32]) {
+    if (!ctx || !out32) return;
+    const uint64_t bits = ctx->bit_count;
+    ctx->buf[ctx->buf_len++] = 0x80u;
+    if (ctx->buf_len > 56u) {
+        std::memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
+        sha256_transform(ctx->state, ctx->buf);
+        ctx->buf_len = 0;
+    }
+    std::memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
+    for (int i = 0; i < 8; ++i) {
+        ctx->buf[56 + i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+    }
+    sha256_transform(ctx->state, ctx->buf);
+    for (int i = 0; i < 8; ++i) {
+        out32[i * 4 + 0] = static_cast<uint8_t>((ctx->state[i] >> 24) & 0xFFu);
+        out32[i * 4 + 1] = static_cast<uint8_t>((ctx->state[i] >> 16) & 0xFFu);
+        out32[i * 4 + 2] = static_cast<uint8_t>((ctx->state[i] >>  8) & 0xFFu);
+        out32[i * 4 + 3] = static_cast<uint8_t>((ctx->state[i] >>  0) & 0xFFu);
+    }
+}
+
+void ts_sha256_bytes(const void * data, size_t len, uint8_t out32[32]) {
+    ts_sha256_ctx_t ctx{};
+    ts_sha256_init(&ctx);
+    ts_sha256_update(&ctx, data, len);
+    ts_sha256_final(&ctx, out32);
+}
+
+} // extern "C"
+
+bool ts_usage_profile_save(const char * path, const ts_usage_profile & prof, std::string * err) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+
+    if (!path || path[0] == '\0') {
+        return fail("ts_usage_profile_save: empty path");
+    }
+    if (prof.n_layers == 0 || prof.n_experts == 0) {
+        return fail("ts_usage_profile_save: n_layers and n_experts must be > 0");
+    }
+    size_t total_entries = 0;
+    if (!safe_mul_sz(prof.n_layers, prof.n_experts, &total_entries)) {
+        return fail("ts_usage_profile_save: n_layers * n_experts overflow");
+    }
+    if (prof.block_indices.size() != prof.n_layers) {
+        return fail("ts_usage_profile_save: block_indices size mismatch");
+    }
+    if (prof.counts_gen.size() != total_entries) {
+        return fail("ts_usage_profile_save: counts_gen size mismatch");
+    }
+    if (prof.has_prompt_counts && prof.counts_prompt.size() != total_entries) {
+        return fail("ts_usage_profile_save: counts_prompt size mismatch");
+    }
+    if (prof.has_expert_crc &&
+        (prof.crc_gu.size() != total_entries || prof.crc_dn.size() != total_entries)) {
+        return fail("ts_usage_profile_save: expert_crc size mismatch");
+    }
+
+    ts_usage_header_t hdr{};
+    std::memcpy(hdr.magic, TS_USAGE_MAGIC, 8);
+    hdr.version   = TS_USAGE_VERSION;
+    hdr.n_layers  = prof.n_layers;
+    hdr.n_experts = prof.n_experts;
+    hdr.flags     = (prof.has_prompt_counts ? TS_USAGE_FLAG_HAS_PROMPT_COUNTS : 0u) |
+                    (prof.has_expert_crc    ? TS_USAGE_FLAG_HAS_EXPERT_CRC    : 0u);
+    hdr.n_tokens  = prof.n_tokens;
+    std::memcpy(hdr.model_tensor_digest, prof.model_digest, 32);
+
+    const uint64_t seq = g_tmp_file_seq.fetch_add(1u, std::memory_order_relaxed);
+    std::string tmp_path = std::string(path) + ".tmp." + std::to_string(seq);
+
+    FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+    if (!fp) {
+        return fail("ts_usage_profile_save: failed to open temp file for writing: " + tmp_path);
+    }
+
+    uint32_t crc = 0u;
+    bool ok = write_all_and_crc(fp, &hdr, sizeof(hdr), crc) &&
+              write_all_and_crc(fp, prof.block_indices.data(), prof.n_layers * sizeof(uint32_t), crc) &&
+              write_all_and_crc(fp, prof.counts_gen.data(), total_entries * sizeof(uint64_t), crc);
+
+    if (ok && prof.has_prompt_counts) {
+        ok = write_all_and_crc(fp, prof.counts_prompt.data(), total_entries * sizeof(uint64_t), crc);
+    }
+
+    if (ok && prof.has_expert_crc) {
+        /* Interleaved { u32 gate_up, u32 down } per Spec §4.3 */
+        std::vector<uint32_t> interleaved(total_entries * 2u);
+        for (size_t i = 0; i < total_entries; ++i) {
+            interleaved[i * 2u + 0u] = prof.crc_gu[i];
+            interleaved[i * 2u + 1u] = prof.crc_dn[i];
+        }
+        ok = write_all_and_crc(fp, interleaved.data(), interleaved.size() * sizeof(uint32_t), crc);
+    }
+
+    if (ok) {
+        ok = (std::fwrite(&crc, sizeof(crc), 1, fp) == 1);
+    }
+    if (ok) {
+        ok = (std::fflush(fp) == 0);
+    }
+#if !defined(_WIN32)
+    if (ok) {
+        (void)::fsync(::fileno(fp));
+    }
+#endif
+    if (std::fclose(fp) != 0) {
+        ok = false;
+    }
+
+    if (!ok) {
+        std::remove(tmp_path.c_str());
+        return fail("ts_usage_profile_save: write/flush failed");
+    }
+
+#if defined(_WIN32)
+    /* Windows std::rename fails if destination exists; remove destination first if present */
+    if (std::rename(tmp_path.c_str(), path) != 0) {
+        std::remove(path);
+        if (std::rename(tmp_path.c_str(), path) != 0) {
+            std::remove(tmp_path.c_str());
+            return fail(std::string("ts_usage_profile_save: rename failed to ") + path);
+        }
+    }
+#else
+    if (std::rename(tmp_path.c_str(), path) != 0) {
+        std::remove(tmp_path.c_str());
+        return fail(std::string("ts_usage_profile_save: atomic rename failed to ") + path);
+    }
+#endif
+    return true;
+}
+
+bool ts_usage_profile_load(const char * path, ts_usage_profile & out, std::string * err) {
+    auto fail = [&](const std::string& msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+
+    if (!path || path[0] == '\0') {
+        return fail("ts_usage_profile_load: empty path");
+    }
+
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) {
+        return fail(std::string("ts_usage_profile_load: failed to open ") + path);
+    }
+
+    if (ts_fseek64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: seek end failed");
+    }
+    const int64_t fsz64 = ts_ftell64(fp);
+    if (fsz64 < static_cast<int64_t>(sizeof(ts_usage_header_t) + sizeof(uint32_t))) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: file too small for TSUSAGE1 header + footer");
+    }
+    if (ts_fseek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: seek start failed");
+    }
+
+    const uint64_t file_size = static_cast<uint64_t>(fsz64);
+    ts_usage_header_t hdr{};
+    if (std::fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: failed reading header");
+    }
+
+    if (std::memcmp(hdr.magic, TS_USAGE_MAGIC, 8) != 0) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: invalid magic (expected TSUSAGE1)");
+    }
+    if (hdr.version != TS_USAGE_VERSION) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: unsupported version " + std::to_string(hdr.version));
+    }
+    if (hdr.n_layers == 0 || hdr.n_experts == 0) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: invalid zero n_layers or n_experts");
+    }
+    if ((hdr.flags & ~(TS_USAGE_FLAG_HAS_PROMPT_COUNTS | TS_USAGE_FLAG_HAS_EXPERT_CRC)) != 0u) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: unrecognized flags");
+    }
+
+    const uint64_t total_entries_u64 = static_cast<uint64_t>(hdr.n_layers) * static_cast<uint64_t>(hdr.n_experts);
+    if (total_entries_u64 > (1ULL << 28)) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: unreasonably large entry count");
+    }
+
+    const bool has_prompt = (hdr.flags & TS_USAGE_FLAG_HAS_PROMPT_COUNTS) != 0u;
+    const bool has_crc    = (hdr.flags & TS_USAGE_FLAG_HAS_EXPERT_CRC) != 0u;
+
+    const uint64_t layer_table_bytes   = static_cast<uint64_t>(hdr.n_layers) * sizeof(uint32_t);
+    const uint64_t counts_gen_bytes    = total_entries_u64 * sizeof(uint64_t);
+    const uint64_t counts_prompt_bytes = has_prompt ? (total_entries_u64 * sizeof(uint64_t)) : 0u;
+    const uint64_t expert_crc_bytes    = has_crc    ? (total_entries_u64 * 2u * sizeof(uint32_t)) : 0u;
+
+    const uint64_t expected_size =
+        sizeof(ts_usage_header_t) + layer_table_bytes + counts_gen_bytes +
+        counts_prompt_bytes + expert_crc_bytes + sizeof(uint32_t);
+
+    if (file_size != expected_size) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: file size mismatch (got " +
+                    std::to_string(file_size) + ", expected " + std::to_string(expected_size) + ")");
+    }
+
+    const size_t body_and_footer = static_cast<size_t>(file_size - sizeof(ts_usage_header_t));
+    std::vector<uint8_t> buf(body_and_footer);
+    if (std::fread(buf.data(), 1, body_and_footer, fp) != body_and_footer) {
+        std::fclose(fp);
+        return fail("ts_usage_profile_load: failed reading body/footer");
+    }
+    std::fclose(fp);
+
+    const size_t body_bytes = body_and_footer - sizeof(uint32_t);
+    uint32_t stored_crc = 0u;
+    std::memcpy(&stored_crc, buf.data() + body_bytes, sizeof(stored_crc));
+
+    uint32_t calc_crc = ts_crc32c_hw_update(0u, &hdr, sizeof(hdr));
+    calc_crc = ts_crc32c_hw_update(calc_crc, buf.data(), body_bytes);
+    if (calc_crc != stored_crc) {
+        return fail("ts_usage_profile_load: footer CRC32C mismatch");
+    }
+
+    ts_usage_profile parsed{};
+    parsed.n_layers          = hdr.n_layers;
+    parsed.n_experts         = hdr.n_experts;
+    parsed.n_tokens          = hdr.n_tokens;
+    parsed.has_prompt_counts = has_prompt;
+    parsed.has_expert_crc    = has_crc;
+    std::memcpy(parsed.model_digest, hdr.model_tensor_digest, 32);
+
+    const size_t total_entries = static_cast<size_t>(total_entries_u64);
+    size_t pos = 0;
+
+    parsed.block_indices.resize(hdr.n_layers);
+    std::memcpy(parsed.block_indices.data(), buf.data() + pos, static_cast<size_t>(layer_table_bytes));
+    pos += static_cast<size_t>(layer_table_bytes);
+
+    parsed.counts_gen.resize(total_entries);
+    std::memcpy(parsed.counts_gen.data(), buf.data() + pos, static_cast<size_t>(counts_gen_bytes));
+    pos += static_cast<size_t>(counts_gen_bytes);
+
+    if (has_prompt) {
+        parsed.counts_prompt.resize(total_entries);
+        std::memcpy(parsed.counts_prompt.data(), buf.data() + pos, static_cast<size_t>(counts_prompt_bytes));
+        pos += static_cast<size_t>(counts_prompt_bytes);
+    }
+
+    if (has_crc) {
+        parsed.crc_gu.resize(total_entries);
+        parsed.crc_dn.resize(total_entries);
+        for (size_t i = 0; i < total_entries; ++i) {
+            std::memcpy(&parsed.crc_gu[i], buf.data() + pos, sizeof(uint32_t));
+            pos += sizeof(uint32_t);
+            std::memcpy(&parsed.crc_dn[i], buf.data() + pos, sizeof(uint32_t));
+            pos += sizeof(uint32_t);
+        }
+    }
+
+    out = std::move(parsed);
+    return true;
+}
+
+void ts_select_experts_by_hits_per_byte(
+    const std::vector<ts_expert_candidate> & cands,
+    uint64_t                                 pin_budget_bytes,
+    uint64_t                                 warm_budget_bytes,
+    std::vector<uint8_t> &                   out_tier)
+{
+    const size_t n = cands.size();
+    out_tier.assign(n, 0u);
+    if (n == 0) return;
+
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+
+    std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+        const ts_expert_candidate& a = cands[ia];
+        const ts_expert_candidate& b = cands[ib];
+        const bool a_valid = (a.bytes > 0u);
+        const bool b_valid = (b.bytes > 0u);
+        if (a_valid != b_valid) {
+            return a_valid; /* Valid candidates before invalid 0-byte ones */
+        }
+        if (a_valid && b_valid) {
+#if defined(__SIZEOF_INT128__)
+            __extension__ using ts_u128_t = unsigned __int128;
+            const ts_u128_t lhs = static_cast<ts_u128_t>(a.count) * static_cast<ts_u128_t>(b.bytes);
+            const ts_u128_t rhs = static_cast<ts_u128_t>(b.count) * static_cast<ts_u128_t>(a.bytes);
+            if (lhs != rhs) {
+                return lhs > rhs;
+            }
+#else
+            const double sa = static_cast<double>(a.count) / static_cast<double>(a.bytes);
+            const double sb = static_cast<double>(b.count) / static_cast<double>(b.bytes);
+            if (sa != sb) {
+                return sa > sb;
+            }
+#endif
+        }
+        if (a.layer_idx != b.layer_idx) return a.layer_idx < b.layer_idx;
+        if (a.expert_id != b.expert_id) return a.expert_id < b.expert_id;
+        return ia < ib;
+    });
+
+    uint64_t pin_used  = 0u;
+    uint64_t warm_used = 0u;
+    for (size_t idx : order) {
+        const ts_expert_candidate& c = cands[idx];
+        if (c.bytes == 0u) continue;
+        if (c.bytes <= pin_budget_bytes - pin_used) {
+            out_tier[idx] = 2u; /* pinned */
+            pin_used += c.bytes;
+        } else if (c.bytes <= warm_budget_bytes - warm_used) {
+            out_tier[idx] = 1u; /* warm arena */
+            warm_used += c.bytes;
+        } else {
+            out_tier[idx] = 0u; /* cold */
+        }
+    }
+}

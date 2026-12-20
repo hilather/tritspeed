@@ -91,11 +91,18 @@ typedef struct {
 
 typedef struct ts_io_ctx ts_io_ctx_t;
 
-/* Process-wide test hooks to deterministically exercise fallback paths on any kernel */
+/* Process-wide test hooks to deterministically exercise fallback, concurrency & fault paths */
 void ts_io_force_preadv2(int enable);
 int  ts_io_is_preadv2_forced(void);
 void ts_io_force_direct_einval(int enable);
 int  ts_io_is_direct_einval_forced(void);
+void ts_io_set_jitter_ms(uint32_t min_ms, uint32_t max_ms, uint64_t seed);
+void ts_io_set_fault_inject(int64_t fail_after_ops, int err_code);
+/* Internal backend helper: applies configured jitter & fault injection to a completed CQE */
+void ts_io_apply_completion_hooks(ts_io_cqe_t* cqe);
+
+/* Default optimal NVMe chunk size (2 MiB) for large direct reads */
+#define TS_IO_DEFAULT_CHUNK_BYTES (2u * 1024u * 1024u)
 
 /* Core async Direct I/O lifecycle & submission API */
 ts_io_ctx_t* ts_io_open(const char* path, const ts_io_open_opts_t* opts);
@@ -106,11 +113,39 @@ int  ts_io_wait_one(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqe);
 int  ts_io_wait_all(ts_io_ctx_t* ctx, ts_io_cqe_t* out_cqes, size_t max_cqes, size_t* out_count);
 void ts_io_close(ts_io_ctx_t* ctx);
 
+/* Chunked & sliding-window Direct I/O submission helpers (saturates NVMe QD without QUEUE_FULL) */
+size_t ts_io_build_chunked_reqs(
+    uint64_t     file_offset,
+    void*        dst,
+    size_t       total_len,
+    size_t       chunk_bytes,
+    int32_t      slab_index,
+    uint64_t     base_user_data,
+    ts_io_req_t* out_reqs,
+    size_t       max_reqs);
+
+int ts_io_submit_chunked_async(
+    ts_io_ctx_t* ctx,
+    uint64_t     file_offset,
+    void*        dst,
+    size_t       total_len,
+    size_t       chunk_bytes,
+    uint64_t     base_user_data,
+    size_t*      out_submitted);
+
+int ts_io_read_batch_blocking(
+    ts_io_ctx_t*       ctx,
+    const ts_io_req_t* reqs,
+    size_t             n_reqs,
+    size_t             chunk_bytes,
+    ts_io_cqe_t*       out_err_cqe);
+
 /* Context introspection */
 ts_io_backend_t ts_io_backend_active(const ts_io_ctx_t* ctx);
 int             ts_io_is_direct(const ts_io_ctx_t* ctx);
 uint64_t        ts_io_file_size(const ts_io_ctx_t* ctx);
 uint32_t        ts_io_align_bytes(const ts_io_ctx_t* ctx);
+uint32_t        ts_io_queue_depth(const ts_io_ctx_t* ctx);
 size_t          ts_io_inflight_count(const ts_io_ctx_t* ctx);
 const char*     ts_io_backend_name(ts_io_backend_t backend);
 const char*     ts_io_strerror(int status);
@@ -229,6 +264,8 @@ public:
     ThreeClassSlabPool& operator=(const ThreeClassSlabPool&) = delete;
 
     int init(const Config& cfg);
+    /* Bind externally allocated (e.g. GPU-visible / cudaHostAllocMapped) slabs without taking ownership */
+    int init_external(void* const external_bases[3], const Config& cfg);
     void destroy();
 
     /* Register all 3 contiguous class arenas with a ts_io_ctx_t for IORING_OP_READ_FIXED */
@@ -255,6 +292,7 @@ private:
         size_t   slot_stride{0};
         size_t   total_slots{0};
         size_t   arena_bytes{0};
+        bool     owns_memory{true};
         std::vector<uint32_t> free_stack;
         std::vector<uint8_t>  in_use; /* Double-release guard */
     };
@@ -299,6 +337,7 @@ struct S3FifoInsertResult {
     uint32_t evicted_expert{0};
     uint64_t evicted_payload{0};
     bool     promoted_via_ghost{false};
+    bool     inserted{false};
 };
 
 class GlobalS3FifoExpertCache {
@@ -312,6 +351,24 @@ public:
     int pin_static(uint32_t layer, uint32_t expert, uint64_t payload_tag = 0);
     bool is_pinned(uint32_t layer, uint32_t expert) const noexcept;
     size_t pinned_count() const noexcept { return pinned_count_; }
+
+    /* Active execution & DMA safety locks: locked or io_inflight slots are NEVER evicted. */
+    bool lock_slot(uint32_t layer, uint32_t expert) noexcept;
+    bool unlock_slot(uint32_t layer, uint32_t expert) noexcept;
+    bool set_inflight(uint32_t layer, uint32_t expert, bool inflight) noexcept;
+    bool is_inflight(uint32_t layer, uint32_t expert) const noexcept;
+    size_t locked_count() const noexcept { return locked_count_; }
+
+    /* Zero-cold-start warm population directly into Main queue M with initial frequency */
+    bool warm_insert_main(
+        uint32_t layer,
+        uint32_t expert,
+        uint8_t  gear_class,
+        uint32_t slot_id,
+        uint8_t  init_freq = 3);
+
+    /* Periodic frequency aging: halves freq of all non-static entries in M and S */
+    void decay_frequencies() noexcept;
 
     /* O(1) lookup: increments 2-bit freq (capped at max_freq) on dynamic hit */
     bool lookup(uint32_t layer, uint32_t expert, uint64_t* out_payload_tag = nullptr) noexcept;
@@ -346,6 +403,8 @@ private:
         QueueLoc loc{QueueLoc::NONE};
         int32_t  prev{-1};
         int32_t  next{-1};
+        uint32_t lock_count{0};
+        uint32_t io_inflight{0};
     };
 
     struct IntrusiveFifo {
@@ -354,12 +413,16 @@ private:
         uint32_t count{0};
     };
 
+    bool is_evictable(const Node& nd) const noexcept {
+        return pinned_flags_[nd.flat_id] == 0 && nd.lock_count == 0 && nd.io_inflight == 0;
+    }
+
     void fifo_push_back(IntrusiveFifo& q, int32_t idx, QueueLoc loc) noexcept;
     int32_t fifo_pop_front(IntrusiveFifo& q) noexcept;
     void fifo_remove(IntrusiveFifo& q, int32_t idx) noexcept;
-    void evict_one(S3FifoInsertResult& res) noexcept;
-    void evict_from_small(S3FifoInsertResult& res) noexcept;
-    void evict_from_main(S3FifoInsertResult& res) noexcept;
+    bool evict_one(S3FifoInsertResult& res) noexcept;
+    bool evict_from_small(S3FifoInsertResult& res) noexcept;
+    bool evict_from_main(S3FifoInsertResult& res) noexcept;
     void ghost_insert(uint32_t flat_id) noexcept;
     bool ghost_consume(uint32_t flat_id) noexcept;
 
@@ -374,6 +437,7 @@ private:
     size_t   pinned_count_{0};
     size_t   small_count_{0};
     size_t   main_count_{0};
+    size_t   locked_count_{0};
 
     /* O(1) flat index: flat_id -> node index (or -1) */
     std::vector<int32_t>  flat_to_node_;
