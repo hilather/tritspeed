@@ -1,0 +1,44 @@
+From 7dcbcacdae7230bb2c18dbc47431029c253c478c Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 10:15:06 -0500
+Subject: [PATCH] V2-37b: Qwen4Exp TRITSPEED_TOPK_NORM_K: normalise top-k
+ weights by a wider top-K sum
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/qwen4exp.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e9c4e88..0e45160 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -2227,6 +2228,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         // Normalize top-K weights (exact match to build_moe_ffn norm_w=true)
+         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens_cur);
+         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
++        // TRITSPEED_TOPK_NORM_K=K (K > n_expert_used, e.g. 8 when the expert count is overridden to 6): normalise the
++        // kept weights by the sum of the top-K probabilities instead of the kept ones, i.e. route as top-K and drop the
++        // smallest K - n_expert_used experts without renormalising. Unset or <= n_expert_used: unchanged.
++        static const int topk_norm_k = [] { const char * e = getenv("TRITSPEED_TOPK_NORM_K"); return e ? atoi(e) : 0; }();
++        if (topk_norm_k > (int) n_expert_used && topk_norm_k <= (int) n_expert) {
++            ggml_tensor * sel_k = ggml_argsort_top_k(ctx0, probs, topk_norm_k);              // [K, n_tokens]
++            ggml_tensor * w_k   = ggml_get_rows(ctx0, probs_3d, sel_k);                       // [1, K, n_tokens]
++            w_k = ggml_reshape_2d(ctx0, w_k, topk_norm_k, n_tokens_cur);
++            weights_sum = ggml_sum_rows(ctx0, w_k);
++            cb(weights_sum, "ffn_moe_weights_sum_topk_norm", il);
++        }
+         weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
+         weights = ggml_div(ctx0, weights, weights_sum);
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
+-- 
+2.56.0
+
