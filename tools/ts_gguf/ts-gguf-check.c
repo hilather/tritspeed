@@ -204,6 +204,16 @@ static int cmd_hash(const char * path, int n_sel, char ** sel) {
         const enum ggml_type dtype = t->type;
         const int64_t k = t->ne[0];
         const int64_t nrows = ggml_nrows(t);
+        if (ggml_type_size(dtype) == 0) {
+            /* Zero-byte opaque descriptor tensor (e.g. TS_V5_PLE = 205): hash empty byte stream. */
+            sha256_ctx sc;
+            sha256_init(&sc);
+            char hex[65];
+            sha256_final_hex(&sc, hex);
+            printf("%s\t%d\t%s\t%lld\t%s\n", name, (int) dtype, ggml_type_name(dtype),
+                   (long long) (nrows * k), hex);
+            continue;
+        }
         const size_t row_bytes = ggml_row_size(dtype, k);
         const size_t off = data_off + gguf_get_tensor_offset(ctx, i);
 
@@ -238,6 +248,15 @@ static int cmd_hash(const char * path, int n_sel, char ** sel) {
                 rc = 1;
                 ok_type = false;
                 break;
+            }
+            /* Canonicalize -0.0f to +0.0f so float sources with -0.0 match ternary 0 decode. */
+            for (int64_t j = 0; j < k; ++j) {
+                uint32_t bits;
+                memcpy(&bits, &fbuf[j], sizeof(bits));
+                if (bits == 0x80000000u) {
+                    bits = 0u;
+                    memcpy(&fbuf[j], &bits, sizeof(bits));
+                }
             }
             sha256_update(&sc, (const uint8_t *) fbuf, (size_t) k * sizeof(float));
         }
@@ -366,6 +385,8 @@ static int cmd_diff(const char * path_a, const char * path_b, int n_sel, char **
                 uint32_t ua, ub;
                 memcpy(&ua, &fua[j], 4);
                 memcpy(&ub, &fub[j], 4);
+                if (ua == 0x80000000u) ua = 0u;
+                if (ub == 0x80000000u) ub = 0u;
                 if (ua != ub) {
                     bit_mismatches++;
                     double diff = fabs((double) fua[j] - (double) fub[j]);

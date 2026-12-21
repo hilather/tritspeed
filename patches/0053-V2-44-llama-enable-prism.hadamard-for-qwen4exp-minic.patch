@@ -1,17 +1,17 @@
-From 172e45e8010af6dcf37b56ad8b18f05dccbda60f Mon Sep 17 00:00:00 2001
+From 2297bd8f60a4decf1eb780d8d543a303b450cac0 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Mon, 21 Dec 2026 10:50:42 -0500
-Subject: [PATCH 53/53] llama: enable prism.hadamard for qwen4exp, minicpm5_moe
- and bitnet
+Date: Mon, 21 Dec 2026 11:41:30 -0500
+Subject: [PATCH 53/53] V2-44: llama: enable prism.hadamard for qwen4exp,
+ minicpm5_moe and bitnet
 
 ---
  src/llama-model.cpp         | 12 +++++++++++-
  src/models/minicpm5-moe.cpp | 35 ++++++++++++++++++++---------------
- src/models/qwen4exp.cpp     | 16 +++++++++++++---
- 3 files changed, 44 insertions(+), 19 deletions(-)
+ src/models/qwen4exp.cpp     | 17 ++++++++++++++---
+ 3 files changed, 45 insertions(+), 19 deletions(-)
 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index d74b4c1..4c0e7e2 100644
+index d74b4c1..1008b0d 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -2829,13 +2829,16 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
@@ -42,11 +42,11 @@ index d74b4c1..4c0e7e2 100644
                  }
              }
              if (weight == nullptr) {
-+                // Allow skipped MTP/nextn layers (il >= n_layer) when MTP was not loaded
++                // Allow skipped MTP/nextn layers (il >= n_layer) when MTP was not created or not loaded
 +                int blk_il = -1;
 +                if (sscanf(weight_name.c_str(), "blk.%d.", &blk_il) == 1 &&
-+                    blk_il >= (int) hparams.n_layer() && blk_il < (int) layers.size() &&
-+                    layers[blk_il].nextn.eh_proj == nullptr) {
++                    blk_il >= (int) hparams.n_layer() &&
++                    (blk_il >= (int) layers.size() || layers[blk_il].nextn.eh_proj == nullptr)) {
 +                    continue;
 +                }
                  throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
@@ -109,21 +109,22 @@ index c086ca4..77fc099 100644
                      }
                  }
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e9c4e88..5769303 100644
+index e9c4e88..6313e34 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1379,8 +1379,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -1379,8 +1379,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              }
          }
      }
-+    const bool main_head_has_hdmd = hdmd && hdmd->rot.count(model.output) > 0;
++    ggml_tensor * main_head_w = model.output ? model.output : model.tok_embd;
++    const bool main_head_has_hdmd = hdmd && main_head_w != nullptr && hdmd->rot.count(main_head_w) > 0;
      const bool svd_shape_ok =
 -        model.ts.svd_lm_head != nullptr && !main_head_has_lora &&
 +        model.ts.svd_lm_head != nullptr && !main_head_has_lora && !main_head_has_hdmd &&
          cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
          cur->ne[2] == 1 && cur->ne[3] == 1 &&
          (cur->ne[1] == 1 || (cur->ne[1] <= 4 && model.ts.svd_lm_head_params.temp <= 0.0f)) &&
-@@ -1469,6 +1470,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1469,6 +1471,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      ggml_tensor * tok_embd;
      if (ubatch.token) {
          tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
@@ -138,7 +139,7 @@ index e9c4e88..5769303 100644
      } else {
          tok_embd = inp->embd;
      }
-@@ -1551,8 +1560,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1551,8 +1561,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      } else if (model.ts.svd_lm_head != nullptr) {
          mtp_svd = model.ts.svd_lm_head.get();
      }
@@ -149,7 +150,7 @@ index e9c4e88..5769303 100644
          cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
          cur->ne[1] == 1 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
          head_w != nullptr && head_w->buffer != nullptr &&
-@@ -1624,7 +1634,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1624,7 +1635,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                      svd_args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX, op_ctx_raw);
          }
      } else if (model.x1_dh.ready() && !model.d2t && !params.x1_draft_full &&

@@ -307,7 +307,15 @@ These are small low-rank or binary corrections added to some experts' outputs: r
 one-plane experts. A correction cannot be merged into a ternary weight without breaking ternary, so it has to stay a
 separate term at run time.
 
-- **Storage (packer):** per corrected projection,
+- **Use PR 54's names and runtime first.** PR 54 ("peel", V2-38) already adds per-expert FP16 low-rank
+  correction tensors and their runtime on CUDA, CPU and Metal:
+  - tensors `blk.N.ffn_{gate,up,down}_exps_lr_a` / `_lr_b`;
+  - keys `tritspeed.peel.rank`, `tritspeed.peel.rotated` and `tritspeed.peel.1p_only`;
+  - a packed form that holds only the one-plane experts.
+
+  The packer writes those names. Everything below is only for what PR 54 lacks: corrections on any subset of
+  experts (not just one-plane ones), and binary (`Q1_0`) factors.
+- **Storage (packer), where PR 54 does not cover a case:** per corrected projection,
   - `blk.N.ffn_{gate_up|down}_exps.corr_a` with shape `[in, r, K]`, and `.corr_b` with shape `[r, out, K]`, holding
     only the K corrected experts.
   - `blk.N.ffn_exp_corr_map`: I16 `[2, n_expert]` mapping each expert to its correction slot, or -1. Row 0 is

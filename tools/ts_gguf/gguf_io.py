@@ -86,6 +86,9 @@ def tensor_nbytes(tid: int, shape_c: Sequence[int]) -> int:
 def logical_to_byte_shape(tid: int, shape_c: Sequence[int]) -> tuple[int, ...]:
     """Convert C-order logical shape to C-order uint8 byte shape expected by GGUFWriter.add_tensor_info."""
     qk, bsz = type_block_and_bytes(tid)
+    if bsz == 0:
+        # Zero-size descriptor types (e.g. TS_V5_PLE = 205) keep their logical shape directly.
+        return tuple(int(d) for d in shape_c)
     if shape_c[-1] % qk != 0:
         raise ValueError(f"tensor innermost dim {shape_c[-1]} not divisible by qk={qk} for {type_name(tid)}")
     return (*shape_c[:-1], (int(shape_c[-1]) // qk) * bsz)
@@ -279,14 +282,16 @@ def write_gguf_via_gguf_py(
     kvs: Sequence[GgufKV],
     tensors: Sequence[OutputTensorSpec],
     alignment: int = 16384,
+    *,
+    atomic: bool = True,
 ) -> None:
-    """Stream a complete GGUF file using stock gguf-py GGUFWriter (atomic tmp + os.replace)."""
+    """Stream a complete GGUF file using stock gguf-py GGUFWriter (atomic tmp + os.replace by default)."""
     if alignment <= 0 or (alignment & (alignment - 1)) != 0:
         raise ValueError(f"REFUSE: alignment must be a power of 2, got {alignment}")
     out_path = Path(out_path)
-    tmp_path = Path(str(out_path) + ".tmp")
+    write_path = Path(str(out_path) + ".tmp") if atomic else out_path
 
-    writer = GGUFWriter(tmp_path, arch=arch, use_temp_file=False)
+    writer = GGUFWriter(write_path, arch=arch, use_temp_file=False)
     # GGUFWriter.__init__ already adds general.architecture; set alignment before adding KVs
     writer.add_custom_alignment(alignment)
 
@@ -326,17 +331,19 @@ def write_gguf_via_gguf_py(
                 raise ValueError(
                     f"REFUSE: tensor {spec.name!r} emitted {arr.nbytes} bytes, announced {spec.nbytes}"
                 )
-            writer.write_tensor_data(arr)
+            if spec.nbytes > 0:
+                writer.write_tensor_data(arr)
         writer.close()
-        os.replace(tmp_path, out_path)
-    except Exception:
+        if atomic:
+            os.replace(write_path, out_path)
+    except BaseException:
         try:
             writer.close()
         except Exception:
             pass
-        if tmp_path.exists():
+        if write_path.exists():
             try:
-                tmp_path.unlink()
+                write_path.unlink()
             except OSError:
                 pass
         raise

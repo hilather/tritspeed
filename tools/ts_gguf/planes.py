@@ -267,10 +267,12 @@ class PlaneFile:
             raise
 
         self.weights: dict[str, PlaneWeightEntry] = {}
-        # Reserved extension tables (Part C: keep lists, replacement tensors, corrections)
+        # Reserved extension tables (Part C: keep lists, replacement tensors, PR 54 peel sidecars,
+        # and extra arbitrary-subset / binary Q1_0 corrections not covered by peel)
         self.keep_masks: dict[int, str] = {}        # layer_idx -> "blk.N.keep"
         self.replacements: dict[str, str] = {}      # gguf_name -> "{gguf_name}.replace"
-        self.correction_tensors: list[str] = []     # *.corr_a, *.corr_b, *.ffn_exp_corr_map
+        self.peel_tensors: list[str] = []           # PR 54: blk.N.ffn_{gate,up,down}_exps_lr_a / _lr_b
+        self.extra_corr_tensors: list[str] = []     # arbitrary-subset / Q1_0 only: *.corr_a, *.corr_b, *.ffn_exp_corr_map
         self.sign_tensors: set[str] = set()
 
         signs = self.header.rotation.signs
@@ -295,8 +297,10 @@ class PlaneFile:
                     self.keep_masks[int(parts[1])] = key
             elif key.endswith(".replace"):
                 self.replacements[key[:-len(".replace")]] = key
+            elif key.endswith("_exps_lr_a") or key.endswith("_exps_lr_b"):
+                self.peel_tensors.append(key)
             elif key.endswith(".corr_a") or key.endswith(".corr_b") or key.endswith(".ffn_exp_corr_map"):
-                self.correction_tensors.append(key)
+                self.extra_corr_tensors.append(key)
 
         for base in sorted(p1_bases):
             if f"{base}.s1" not in self._reader:

@@ -73,6 +73,7 @@ from ts_gguf.pack import (  # noqa: E402
     find_tool_binary,
     pack_model,
     run_ts_gguf_check_hash,
+    sha256_array_f32,
 )
 from ts_gguf.planes import (  # noqa: E402
     PlaneFile,
@@ -638,9 +639,8 @@ def test_codecs_and_gguf_py(td: Path, check_bin: Path) -> None:
     assert np.array_equal(gguf.dequantize(by_name["w2"].data, GGMLQuantizationType.TS_PTQ2_0), want2)
 
     c_hashes = run_ts_gguf_check_hash(check_bin, gpath)
-    import hashlib
-    assert c_hashes["w1"][3] == hashlib.sha256(want1.tobytes()).hexdigest()
-    assert c_hashes["w2"][3] == hashlib.sha256(want2.tobytes()).hexdigest()
+    assert c_hashes["w1"][3] == sha256_array_f32(want1)
+    assert c_hashes["w2"][3] == sha256_array_f32(want2)
     print("PASS [codecs]: TS_PTQ1_0/TS_PTQ2_0 all 243/81 patterns + Prism PTQ1_0 layout + gguf.GGUFReader + C to_float bit-exact")
 
 
@@ -723,6 +723,10 @@ def test_b_q2_0(td: Path, check_bin: Path, eval_bin: Path) -> None:
     assert "differ" in by_nm["blk.0.ffn_up.weight"].reason
     assert by_nm["blk.0.ffn_down.weight"].status == "kept_as_source" and by_nm["blk.0.ffn_down.weight"].type_out == "Q2_0"
     assert "code 3" in by_nm["blk.0.ffn_down.weight"].reason
+    # Verify stock-loadable ternary GGUF automatically served as Check 3 logits reference by default
+    assert rep_mix.checks["load_and_run"]["reference"] == str(p_mix)
+    assert rep_mix.checks["load_and_run"]["backends"][0]["top1_agreement"] is not None
+    assert rep_mix.checks["load_and_run"]["backends"][0]["kl_step0_max"] < 1e-3
     # Verify kept tensors are byte-for-byte identical to source
     with GgufInput(p_mix) as ga, GgufInput(out_mix) as gb:
         assert ga.tensor_bytes("blk.0.ffn_up.weight") == gb.tensor_bytes("blk.0.ffn_up.weight")
@@ -1034,6 +1038,83 @@ def test_hadamard_allowlist_parity(td: Path, eval_bin: Path) -> None:
     run_pair("qwen4exp", qu, qr)
 
 
+def test_review_regressions(td: Path, check_bin: Path, eval_bin: Path) -> None:
+    """PR 56 review regressions: -0.0 float sources, <out>.partial cleanup on failure, TS_V5_PLE (205) copy."""
+    # 1. Float sources (F32 & BF16) containing explicit -0.0 entries (as seen in BitNet bf16 rounding)
+    for label, use_bf16 in (("f32_negzero", False), ("bf16_negzero", True)):
+        base = td / f"reg_{label}_base.gguf"
+        src = td / f"reg_{label}_in.gguf"
+        out = td / f"reg_{label}_out.gguf"
+        build_tiny_llama_gguf(base, seed=801 + int(use_bf16), use_bf16=use_bf16)
+        with GgufInput(base) as gi:
+            specs = []
+            for te in gi.tensors:
+                if te.name == "blk.0.ffn_gate.weight":
+                    raw = gi.tensor_u8_view(te.name)
+                    if use_bf16:
+                        u16 = np.array(raw.view("<u2").reshape(te.shape_c), copy=True)
+                        # Set all +0.0 BF16 entries (0x0000) to -0.0 BF16 (0x8000)
+                        u16[u16 == 0x0000] = 0x8000
+                        assert np.any(u16 == 0x8000), "expected zero entries to flip to -0.0"
+                        specs.append(_spec_raw(te.name, te.shape_c, GGML_TYPE_BF16, u16.tobytes()))
+                    else:
+                        f32 = np.array(raw.view("<f4").reshape(te.shape_c), copy=True)
+                        u32 = f32.view(np.uint32)
+                        u32[u32 == 0x00000000] = 0x80000000
+                        assert np.any(u32 == 0x80000000), "expected zero entries to flip to -0.0"
+                        specs.append(_spec_raw(te.name, te.shape_c, GGML_TYPE_F32, f32.tobytes()))
+                else:
+                    specs.append(_spec_raw(te.name, te.shape_c, te.ggml_type, gi.tensor_bytes(te.name)))
+            write_gguf_via_gguf_py(src, arch="llama", kvs=list(gi.kvs), tensors=specs, alignment=32)
+        rep = pack_model(src, out, check_bin=check_bin, eval_bin=eval_bin, log=lambda *_: None)
+        assert rep.summary["n_packed"] == 7
+        assert rep.checks["readback"]["ok"] is True
+        assert rep.checks["source_fidelity"]["ok"] is True
+        assert rep.checks["source_fidelity"]["bit_exact"] is True
+        assert rep.checks["load_and_run"]["backends"][0]["top1_agreement"] == 1.0
+
+    # 2. Atomic <out>.partial cleanup when Check 3 fails: neither <out> nor <out>.partial remains
+    fail_out = td / "reg_fail_atomic.gguf"
+    fail_partial = Path(str(fail_out) + ".partial")
+    bad_eval = td / "bad_eval.sh"
+    bad_eval.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    os.chmod(bad_eval, 0o755)
+    failed = False
+    try:
+        pack_model(td / "reg_f32_negzero_in.gguf", fail_out, check_bin=check_bin, eval_bin=bad_eval, log=lambda *_: None)
+    except SystemExit as exc:
+        assert "CHECK 3 FAILED" in str(exc)
+        failed = True
+    assert failed, "expected Check 3 failure"
+    assert not fail_out.exists(), "<out> must not exist when Check 3 fails"
+    assert not fail_partial.exists(), "<out>.partial must be deleted when Check 3 fails"
+
+    # 3. Body GGUF containing a TS_V5_PLE (type 205, type_size=0) tensor:
+    #    Verify GGUFWriter, GgufInput, _plan_from_gguf, and GGUFReader all handle size-0 type 205
+    #    without ZeroDivisionError and preserve its exact metadata/shape.
+    from ts_gguf.pack import _plan_from_gguf
+    ple_src = td / "reg_ple205_in.gguf"
+    ple_out = td / "reg_ple205_out.gguf"
+    with GgufInput(td / "reg_f32_negzero_in.gguf") as gi:
+        specs = [_spec_raw(te.name, te.shape_c, te.ggml_type, gi.tensor_bytes(te.name)) for te in gi.tensors]
+        specs.append(_spec_raw("blk.0.ts_ple_meta", (4, 128), int(GGMLQuantizationType.TS_V5_PLE), b""))
+        write_gguf_via_gguf_py(ple_src, arch="llama", kvs=list(gi.kvs), tensors=specs, alignment=32)
+    with GgufInput(ple_src) as gi_ple:
+        plan_ple = _plan_from_gguf(gi_ple, "float_gguf", 32, False, False, None)
+        write_gguf_via_gguf_py(
+            ple_out, arch=plan_ple.arch, kvs=plan_ple.kvs, tensors=[pt.spec for pt in plan_ple.tensors], alignment=32
+        )
+    by_nm = {pt.report.name: pt.report for pt in plan_ple.tensors}
+    assert by_nm["blk.0.ts_ple_meta"].type_out == "TS_V5_PLE"
+    assert by_nm["blk.0.ts_ple_meta"].status == "kept_as_source"
+    reader = gguf.GGUFReader(str(ple_out))
+    ple_found = [t for t in reader.tensors if t.name == "blk.0.ts_ple_meta"]
+    assert len(ple_found) == 1 and ple_found[0].tensor_type == GGMLQuantizationType.TS_V5_PLE
+    assert tuple(int(x) for x in ple_found[0].shape) == (128, 4)
+    assert ple_found[0].n_bytes == 0
+    print("PASS [PR 56 review regressions]: -0.0 (F32 & BF16), <out>.partial cleanup, TS_V5_PLE (205) copy + GGUFReader")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build-dir", default="", help="llama.cpp build dir containing tritspeed/ts-gguf-check and ts-pack-eval")
@@ -1061,6 +1142,7 @@ def main() -> int:
         test_e_plane_file_moe(td, check_bin, eval_bin)
         test_f_refusal_paths(td, check_bin, eval_bin)
         test_hadamard_allowlist_parity(td, eval_bin)
+        test_review_regressions(td, check_bin, eval_bin)
 
     print("ALL TRITSPEED-PACK PART A TESTS PASSED")
     return 0

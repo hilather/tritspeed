@@ -1,13 +1,15 @@
-From b3b0f07ca472b0abbb088cca4cbe4999856b0033 Mon Sep 17 00:00:00 2001
+From 0030911aa64bc2571244d91b96206c524a3284ae Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Mon, 21 Dec 2026 10:50:01 -0500
-Subject: [PATCH 52/53] gguf-py: add TritSpeed v2 types (200-206) and
+Date: Mon, 21 Dec 2026 11:41:30 -0500
+Subject: [PATCH 52/53] V2-43: gguf-py: add TritSpeed v2 types (200-206) and
  TS_PTQ1_0/TS_PTQ2_0 codecs
 
 ---
- gguf-py/gguf/constants.py | 14 ++++++
- gguf-py/gguf/quants.py    | 92 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 106 insertions(+)
+ gguf-py/gguf/constants.py   | 14 ++++++
+ gguf-py/gguf/gguf_reader.py |  5 +-
+ gguf-py/gguf/gguf_writer.py |  3 +-
+ gguf-py/gguf/quants.py      | 94 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 114 insertions(+), 2 deletions(-)
 
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
 index 0bb95db..65a3d6f 100644
@@ -41,11 +43,57 @@ index 0bb95db..65a3d6f 100644
  }
  
  
+diff --git a/gguf-py/gguf/gguf_reader.py b/gguf-py/gguf/gguf_reader.py
+index 080204d..87abdbc 100644
+--- a/gguf-py/gguf/gguf_reader.py
++++ b/gguf-py/gguf/gguf_reader.py
+@@ -387,7 +387,10 @@ class GGUFReader:
+             else:
+                 item_count = n_bytes
+                 item_type = np.uint8
+-                np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
++                if type_size > 0:
++                    np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
++                else:
++                    np_dims = (n_bytes,)
+             tensors.append(ReaderTensor(
+                 name = tensor_name,
+                 tensor_type = ggml_type,
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index ba7e4c7..424bbb5 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -21,6 +21,7 @@ from .constants import (
+     GGUF_DEFAULT_ALIGNMENT,
+     GGUF_MAGIC,
+     GGUF_VERSION,
++    GGML_QUANT_SIZES,
+     GGMLQuantizationType,
+     GGUFEndian,
+     GGUFValueType,
+@@ -364,7 +365,7 @@ class GGUFWriter:
+                 raise ValueError("Only F16, F32, F64, I8, I16, I32, I64 tensors are supported for now")
+         else:
+             dtype = raw_dtype
+-            if tensor_dtype == np.uint8:
++            if tensor_dtype == np.uint8 and GGML_QUANT_SIZES[raw_dtype][1] > 0:
+                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+ 
+         # make sure there is at least one tensor before splitting
 diff --git a/gguf-py/gguf/quants.py b/gguf-py/gguf/quants.py
-index c7f97e5..d472bb7 100644
+index c7f97e5..6f6b670 100644
 --- a/gguf-py/gguf/quants.py
 +++ b/gguf-py/gguf/quants.py
-@@ -1447,3 +1447,95 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
+@@ -20,6 +20,8 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
+ 
+ def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+     block_size, type_size = GGML_QUANT_SIZES[quant_type]
++    if type_size == 0:
++        raise ValueError(f"Cannot infer logical shape from byte shape for zero-size type {quant_type.name}")
+     if shape[-1] % type_size != 0:
+         raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
+     return (*shape[:-1], shape[-1] // type_size * block_size)
+@@ -1447,3 +1449,95 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
          qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 32))
  
          return (dl * qs).reshape((n_blocks, -1))
