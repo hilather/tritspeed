@@ -1,0 +1,2077 @@
+From c9283bbbb62966930f26aafa45ec7de49baf2b3f Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:44:07 -0500
+Subject: [PATCH 50/51] V2-41: Pascal sm_61 CUDA kernels (SMEM LUT,
+ single-launch fused MoE, grouped FP32 & __dp4a)
+
+---
+ common/arg.cpp                  |   28 +
+ ggml/include/ggml.h             |   37 +
+ ggml/src/ggml-cuda/common.cuh   |   17 +
+ ggml/src/ggml-cuda/ggml-cuda.cu |    3 +
+ ggml/src/ggml-cuda/ts-cuda.cu   | 1462 ++++++++++++++++++++++++++++++-
+ ggml/src/ggml-quants.c          |  100 ++-
+ ggml/src/ggml.c                 |   77 ++
+ src/llama-graph.cpp             |   91 +-
+ 8 files changed, 1757 insertions(+), 58 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 8ce8ea3..62296d5 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2794,6 +2794,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.ts_expert_gpu_layers = value;
+         }
+     ).set_env("TRITSPEED_EXPERT_GPU_LAYERS"));
++    add_opt(common_arg(
++        {"--ts-cuda-pascal-lut"},
++        "opt-in bit-exact 5 KB SMEM FP32 trit LUT in CUDA PTQ MoE kernels (eliminates XMAD+I2F on Pascal sm_61; default: disabled)",
++        [](common_params & /*params*/) {
++            ggml_ts_set_cuda_pascal_lut(1);
++        }
++    ).set_env("TRITSPEED_CUDA_PASCAL_LUT"));
++    add_opt(common_arg(
++        {"--ts-cuda-fused-moe"},
++        "opt-in bit-exact single-launch fused T=1 CUDA PTQ MoE layer (GATE_UP+SwiGLU+H128/256+DOWN+REDUCE in 1 launch; default: disabled)",
++        [](common_params & /*params*/) {
++            ggml_ts_set_cuda_fused_moe(1);
++        }
++    ).set_env("TRITSPEED_CUDA_PTQ_FUSED_LAYER"));
++    add_opt(common_arg(
++        {"--ts-cuda-pascal-grouped"},
++        "opt-in bit-exact zero-sync GPU-bucketed FP32 grouped PTQ MoE GEMM (TN=4, no FP16/dequant VRAM, for Pascal sm_61 prompts; default: disabled)",
++        [](common_params & /*params*/) {
++            ggml_ts_set_cuda_pascal_grouped(1);
++        }
++    ).set_env("TRITSPEED_CUDA_PASCAL_GROUPED"));
++    add_opt(common_arg(
++        {"--ts-cuda-pascal-dp4a"},
++        "opt-in ~24-bit FP32-exact (Ozaki-3, non-bit-identical sum order) Pascal sm_61 __dp4a INT8 grouped PTQ MoE GEMM (TN=8, zero sync; default: disabled)",
++        [](common_params & /*params*/) {
++            ggml_ts_set_cuda_pascal_dp4a(1);
++        }
++    ).set_env("TRITSPEED_CUDA_PASCAL_DP4A"));
+     add_opt(common_arg(
+         {"--ts-tses-path"}, "PATH",
+         "optional .tses v2 cold-expert sidecar path (used with --ts-cold-tier tses)",
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 69e8e88..02d6764 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2594,6 +2594,7 @@ extern "C" {
+         GGML_TS_MOE_3GEAR_GATE_UP     = 0,
+         GGML_TS_MOE_3GEAR_DOWN_REDUCE = 1,
+         GGML_TS_MOE_3GEAR_SWIGLU_R256 = 2,
++        GGML_TS_MOE_3GEAR_FUSED_T1    = 5, // reserves 3..4 for PR #54 peel sidecar modes
+     };
+ 
+     // Mode 0: Single-launch 3-gear MoE gate_up projection (TQ1_0 / TS_LM9 / TS_LM16)
+@@ -3038,9 +3039,45 @@ extern "C" {
+     GGML_API int           ggml_ts_get_l2_pin_deltanet(void);
+     GGML_API void          ggml_ts_set_metal_residency(int mode);
+     GGML_API int           ggml_ts_get_metal_residency(void);
++    // Mode 3: Single-launch fused T=1 PTQ MoE layer (GATE_UP + SwiGLU + H128/H256 + DOWN + deterministic slot=0..K-1 REDUCE)
++    //   Supports resident dual-gear (PTQ1+PTQ2) OR single-gear with optional arena (present_mask|arena_mask has 1 bit).
++    //   src[0..3]: dual-gear resident {w_gu_ptq1, w_gu_ptq2, w_dn_ptq1, w_dn_ptq2}
++    //              OR single-gear+arena {w_gu_pin_or_arena, a_gu, w_dn_pin_or_arena, a_dn}
++    //   src[4]: exp_map (I16/I32 [n_exp, 2]), src[5]: x_in (F32 [K_in, 1, 1]), src[6]: sel_exps (I32 [K_used, 1]),
++    //   src[7]: weights (F32 [1, K_used, 1]), src[8]: rot_mid_signs (F32 [rdim] or NULL)
++    GGML_API struct ggml_tensor * ggml_ts_moe_3gear_fused_t1_ex(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * w_gu_ptq1,
++            struct ggml_tensor  * w_gu_ptq2,
++            struct ggml_tensor  * w_dn_ptq1,
++            struct ggml_tensor  * w_dn_ptq2,
++            struct ggml_tensor  * a_gu_ptq1,
++            struct ggml_tensor  * a_gu_ptq2,
++            struct ggml_tensor  * a_dn_ptq1,
++            struct ggml_tensor  * a_dn_ptq2,
++            struct ggml_tensor  * exp_map,
++            struct ggml_tensor  * x_in,
++            struct ggml_tensor  * sel_exps,
++            struct ggml_tensor  * weights,
++            struct ggml_tensor  * rot_mid_signs,
++            int32_t               gid_ptq1,
++            int32_t               gid_ptq2,
++            int32_t               n_pinned_gu,
++            int32_t               n_pinned_dn,
++            float                 swiglu_limit);
++
+     // Runtime toggle for native GPU 3-gear MoE op (-1 = env TRITSPEED_DISABLE_MOE_3GEAR, 0 = disabled, 1 = enabled)
+     GGML_API void          ggml_ts_set_moe_3gear_enabled(int mode);
+     GGML_API bool          ggml_ts_moe_3gear_enabled(void);
++    // Opt-in Pascal (sm_61) / low-VRAM CUDA MoE toggles (all default OFF = 0)
++    GGML_API void          ggml_ts_set_cuda_pascal_lut(int mode);
++    GGML_API int           ggml_ts_get_cuda_pascal_lut(void);
++    GGML_API void          ggml_ts_set_cuda_fused_moe(int mode);
++    GGML_API int           ggml_ts_get_cuda_fused_moe(void);
++    GGML_API void          ggml_ts_set_cuda_pascal_grouped(int mode);
++    GGML_API int           ggml_ts_get_cuda_pascal_grouped(void);
++    GGML_API void          ggml_ts_set_cuda_pascal_dp4a(int mode);
++    GGML_API int           ggml_ts_get_cuda_pascal_dp4a(void);
+ 
+     // ggml threadpool
+     // TODO: currently, only a few functions are in the base ggml API, while the rest are in the CPU backend
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 953eb42..794c90a 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1537,6 +1537,22 @@ struct ggml_backend_cuda_context {
+     cudaEvent_t  h2d_events[GGML_CUDA_MAX_DEVICES] = {};
+     cudaEvent_t  h2d_done_events[GGML_CUDA_MAX_DEVICES] = {};
+ 
++    // Persistent self-resetting per-stream CTA completion counter for single-launch fused MoE (CUDA Graph safe!)
++    int32_t * ts_fused_done_ctrs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
++
++    int32_t * ts_fused_done_ctr(int dev, int stream_no) {
++        if (ts_fused_done_ctrs[dev][stream_no] == nullptr) {
++            ggml_cuda_set_device(dev);
++            CUDA_CHECK(cudaMalloc(&ts_fused_done_ctrs[dev][stream_no], sizeof(int32_t)));
++            CUDA_CHECK(cudaMemset(ts_fused_done_ctrs[dev][stream_no], 0, sizeof(int32_t)));
++        }
++        return ts_fused_done_ctrs[dev][stream_no];
++    }
++
++    int32_t * ts_fused_done_ctr() {
++        return ts_fused_done_ctr(device, curr_stream_no);
++    }
++
+     int curr_stream_no = 0;
+     // Exclusive upper bound on cgraph node index for intra-stream fusion (INT_MAX = unrestricted)
+     int curr_stream_fuse_limit = INT_MAX;
+@@ -1614,6 +1630,7 @@ struct ggml_backend_cuda_context {
+             (void) stream(dev, s);
+             (void) cublas_handle();
+             (void) pool(dev);
++            (void) ts_fused_done_ctr(dev, s);
+         }
+         curr_stream_no = saved_stream_no;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 19515ce..e6a689e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1026,6 +1026,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+             if (cublas_workspaces[i][j] != nullptr) {
+                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+             }
++            if (ts_fused_done_ctrs[i][j] != nullptr) {
++                CUDA_CHECK(cudaFree(ts_fused_done_ctrs[i][j]));
++            }
+         }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+         if (cublaslt_handles[i] != nullptr) {
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
+index 7146c2c..5f02c78 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cu
++++ b/ggml/src/ggml-cuda/ts-cuda.cu
+@@ -2537,7 +2537,7 @@ static __device__ __forceinline__ float ts_ptq_dot_q_x5_raw(
+     return s;
+ }
+ 
+-static __device__ __forceinline__ float ts_ptq_dot_q_x5(
++[[maybe_unused]] static __device__ __forceinline__ float ts_ptq_dot_q_x5(
+         const uint32_t q, const float d, const bool is_4trit,
+         const float x0, const float x1, const float x2, const float x3, const float x4) {
+     return ts_ptq_dot_q_x5_raw(q, is_4trit, x0, x1, x2, x3, x4) * d;
+@@ -5310,7 +5310,7 @@ struct ts_tq2_mma_smem {
+     float tile_amax[4];
+ };
+ 
+-static __device__ __forceinline__ void ts_dequant_tq1_0_block_warp_lut(
++[[maybe_unused]] static __device__ __forceinline__ void ts_dequant_tq1_0_block_warp_lut(
+         const block_tq1_0 * __restrict__ blk, half * __restrict__ yo, int lane, const uint32_t lut27) {
+     const float d = __half2float(__ldg(&blk->d));
+     {
+@@ -5347,7 +5347,7 @@ static __device__ __forceinline__ void ts_dequant_tq1_0_block_warp_lut(
+     }
+ }
+ 
+-static __device__ __forceinline__ void ts_dequant_tq2_0_block_warp_lut(
++[[maybe_unused]] static __device__ __forceinline__ void ts_dequant_tq2_0_block_warp_lut(
+         const block_ts_tq2_0 * __restrict__ blk, half * __restrict__ yo, int lane, const uint32_t lut27) {
+     const float2 dd = __half22float2(__ldg(reinterpret_cast<const __half2 *>(&blk->d1)));
+     const float d1 = dd.x;
+@@ -7877,6 +7877,75 @@ bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
+                (gu->ne[0] % (2 * rdim) == 0) &&
+                (sg == nullptr || (sg->type == GGML_TYPE_F32 && ggml_is_contiguous(sg)));
+     }
++    if (mode == GGML_TS_MOE_3GEAR_FUSED_T1) {
++        if (ggml_ts_get_cuda_fused_moe() == 0) {
++            return false;
++        }
++        const ggml_tensor * exp_map  = op->src[4];
++        const ggml_tensor * x_in     = op->src[5];
++        const ggml_tensor * sel_exps = op->src[6];
++        const ggml_tensor * weights  = op->src[7];
++        const int32_t mask_word      = ggml_get_op_params_i32(op, 3);
++        const int32_t present_mask   = mask_word & 0x3;
++        const int32_t arena_mask     = (mask_word >> 4) & 0x3;
++        const bool    has_rot_mid    = ((mask_word >> 8) & 1) != 0;
++        const ggml_tensor * rot_mid  = has_rot_mid ? op->src[8] : nullptr;
++        if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3] ||
++            !exp_map || !x_in || !sel_exps || !weights) {
++            return false;
++        }
++        if ((present_mask | arena_mask) == 0) {
++            return false;
++        }
++        if (arena_mask != 0 && (present_mask | arena_mask) != 1 && (present_mask | arena_mask) != 2) {
++            return false; // arena mode supports single-gear (e.g. twinplane TS_PTQ2_0)
++        }
++        if ((exp_map->type != GGML_TYPE_I16 && exp_map->type != GGML_TYPE_I32) ||
++            !ggml_is_contiguous(exp_map) || exp_map->ne[1] != 2) {
++            return false;
++        }
++        if (x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in) ||
++            sel_exps->type != GGML_TYPE_I32 || sel_exps->ne[1] != 1 ||
++            weights->type != GGML_TYPE_F32) {
++            return false;
++        }
++        const int64_t k_in   = x_in->ne[0];
++        const int64_t n_ff_e = op->src[0]->ne[1] / 2;
++        if (k_in <= 0 || k_in > 2048 || (k_in % QK_TS_PTQ1_0 != 0) ||
++            n_ff_e <= 0 || n_ff_e > 512 || (n_ff_e % QK_TS_PTQ1_0 != 0) ||
++            op->src[0]->ne[1] != 2 * n_ff_e || op->src[2]->ne[0] != n_ff_e) {
++            return false;
++        }
++        if (rot_mid != nullptr) {
++            if (rot_mid->type != GGML_TYPE_F32 || !ggml_is_contiguous(rot_mid) ||
++                (rot_mid->ne[0] != 128 && rot_mid->ne[0] != 256) || (n_ff_e % rot_mid->ne[0] != 0)) {
++                return false;
++            }
++        }
++        auto check_ptq_src = [&](const ggml_tensor * t, ggml_type expected) -> bool {
++            if (!t || t->type != expected) return false;
++            ggml_backend_buffer_t b = t->view_src ? t->view_src->buffer : t->buffer;
++            if (b && ggml_backend_buffer_is_host(b) && ggml_cuda_ts_resolve_uva_ptr(t, device) == nullptr) {
++                return false;
++            }
++            return true;
++        };
++        if (arena_mask != 0) {
++            const ggml_type expected = ((present_mask | arena_mask) == 2) ? GGML_TYPE_TS_PTQ2_0 : GGML_TYPE_TS_PTQ1_0;
++            if (!check_ptq_src(op->src[0], expected) || !check_ptq_src(op->src[1], expected) ||
++                !check_ptq_src(op->src[2], expected) || !check_ptq_src(op->src[3], expected)) {
++                return false;
++            }
++        } else {
++            if ((present_mask & 1) && (!check_ptq_src(op->src[0], GGML_TYPE_TS_PTQ1_0) || !check_ptq_src(op->src[2], GGML_TYPE_TS_PTQ1_0))) {
++                return false;
++            }
++            if ((present_mask & 2) && (!check_ptq_src(op->src[1], GGML_TYPE_TS_PTQ2_0) || !check_ptq_src(op->src[3], GGML_TYPE_TS_PTQ2_0))) {
++                return false;
++            }
++        }
++        return true;
++    }
+     if (mode == GGML_TS_MOE_3GEAR_GATE_UP || mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
+         static const bool s_disable_moe_3gear = []() {
+             const char * e = std::getenv("TRITSPEED_CUDA_MOE_3GEAR");
+@@ -7978,7 +8047,58 @@ bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
+ //     exp_map split into per-gear ids + F16 Tensor Core mul_mat_f_ids<half2> / cuBLAS
+ // ============================================================================
+ 
+-template <bool HAS_ARENA = false>
++// ============================================================================
++// Pascal (sm_61) Zero-SMEM, Zero-I2F, Zero-XMAD Bit-Exact Trit Decoder &
++// High-Occupancy Fused / Grouped PTQ MoE Kernels
++//   - Replaces 9 XMAD + 5 I2F (1/4-rate on Pascal) and bank-conflicted SMEM LUTs
++//     with 1-cycle shift-add (q + (q<<1)) + IEEE-754 (0x4B000000 | u) - 8388609.0f
++//     yielding bit-exact {-1.0f, 0.0f, +1.0f} with 0 SMEM and full-rate FP32 ALU.
++//   - Zero FP16 arithmetic, zero CPU-GPU sync, supports both resident and HAS_ARENA.
++// ============================================================================
++
++static __device__ __forceinline__ void ts_ptq_unpack5_f32_pascal(
++        const uint32_t q, const bool is_4trit,
++        float & w0, float & w1, float & w2, float & w3, float & w4) {
++    uint32_t v = q + (q << 1);
++    w0 = __uint_as_float(0x4B000000u | (v >> 8)) - 8388609.0f;
++    v &= 0xFFu; v = v + (v << 1);
++    w1 = __uint_as_float(0x4B000000u | (v >> 8)) - 8388609.0f;
++    v &= 0xFFu; v = v + (v << 1);
++    w2 = __uint_as_float(0x4B000000u | (v >> 8)) - 8388609.0f;
++    v &= 0xFFu; v = v + (v << 1);
++    w3 = __uint_as_float(0x4B000000u | (v >> 8)) - 8388609.0f;
++    if (!is_4trit) {
++        v &= 0xFFu; v = v + (v << 1);
++        w4 = __uint_as_float(0x4B000000u | (v >> 8)) - 8388609.0f;
++    } else {
++        w4 = 0.0f;
++    }
++}
++
++static __device__ __forceinline__ float ts_ptq_dot_q_x5_pascal(
++        const uint32_t q, const bool is_4trit,
++        const float x0, const float x1, const float x2, const float x3, const float x4) {
++    float w0, w1, w2, w3, w4;
++    ts_ptq_unpack5_f32_pascal(q, is_4trit, w0, w1, w2, w3, w4);
++    float s = fmaf(w0, x0, 0.0f);
++    s = fmaf(w1, x1, s);
++    s = fmaf(w2, x2, s);
++    s = fmaf(w3, x3, s);
++    if (!is_4trit) {
++        s = fmaf(w4, x4, s);
++    }
++    return s;
++}
++
++static __device__ __forceinline__ int32_t ts_pack_s8x4(int8_t a, int8_t b, int8_t c, int8_t d) {
++    return (int32_t)(
++        ((uint32_t)(uint8_t)a) |
++        (((uint32_t)(uint8_t)b) << 8u) |
++        (((uint32_t)(uint8_t)c) << 16u) |
++        (((uint32_t)(uint8_t)d) << 24u));
++}
++
++template <bool HAS_ARENA = false, bool USE_LUT = false>
+ __launch_bounds__(128, 4)
+ static __global__ void k_ts_moe_ptq_gate_up(
+         const char * __restrict__ w_ptq1,
+@@ -8097,8 +8217,13 @@ static __global__ void k_ts_moe_ptq_gate_up(
+                                 const float x2 = ts_ldg_f32(xb + base + 2 * stride);
+                                 const float x3 = ts_ldg_f32(xb + base + 3 * stride);
+                                 const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
+-                                acc0 = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
+-                                acc1 = fmaf(ts_ptq_dot_q_x5_raw(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                if constexpr (USE_LUT) {
++                                    acc0 = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                                    acc1 = fmaf(ts_ptq_dot_q_x5_pascal(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                } else {
++                                    acc0 = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                                    acc1 = fmaf(ts_ptq_dot_q_x5_raw(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                }
+                             }
+                             acc = acc0 + acc1;
+                         } else {
+@@ -8112,7 +8237,11 @@ static __global__ void k_ts_moe_ptq_gate_up(
+                                 const float x2 = ts_ldg_f32(xb + base + 2 * stride);
+                                 const float x3 = ts_ldg_f32(xb + base + 3 * stride);
+                                 const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
+-                                acc = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                if constexpr (USE_LUT) {
++                                    acc = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                } else {
++                                    acc = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                }
+                             }
+                         }
+                     }
+@@ -8128,7 +8257,7 @@ static __global__ void k_ts_moe_ptq_gate_up(
+     GGML_UNUSED_VARS(a_ptq1, a_ptq2, na_ptq1, na_ptq2, np_ptq1, np_ptq2, nba_ptq1_1, nba_ptq1_2, nba_ptq2_1, nba_ptq2_2, arena_mask, exp_map_i32);
+ }
+ 
+-template <bool HAS_ARENA = false>
++template <bool HAS_ARENA = false, bool USE_LUT = false>
+ __launch_bounds__(128, 4)
+ static __global__ void k_ts_moe_ptq_down_slots(
+         const char * __restrict__ w_ptq1,
+@@ -8240,8 +8369,13 @@ static __global__ void k_ts_moe_ptq_down_slots(
+                                 const float x2 = ts_ldg_f32(xb + base + 2 * stride);
+                                 const float x3 = ts_ldg_f32(xb + base + 3 * stride);
+                                 const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
+-                                acc0 = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
+-                                acc1 = fmaf(ts_ptq_dot_q_x5_raw(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                if constexpr (USE_LUT) {
++                                    acc0 = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                                    acc1 = fmaf(ts_ptq_dot_q_x5_pascal(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                } else {
++                                    acc0 = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                                    acc1 = fmaf(ts_ptq_dot_q_x5_raw(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                                }
+                             }
+                             acc = acc0 + acc1;
+                         } else {
+@@ -8255,7 +8389,11 @@ static __global__ void k_ts_moe_ptq_down_slots(
+                                 const float x2 = ts_ldg_f32(xb + base + 2 * stride);
+                                 const float x3 = ts_ldg_f32(xb + base + 3 * stride);
+                                 const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
+-                                acc = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                if constexpr (USE_LUT) {
++                                    acc = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                } else {
++                                    acc = fmaf(ts_ptq_dot_q_x5_raw(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                                }
+                             }
+                         }
+                     }
+@@ -8271,6 +8409,925 @@ static __global__ void k_ts_moe_ptq_down_slots(
+     GGML_UNUSED_VARS(a_ptq1, a_ptq2, na_ptq1, na_ptq2, np_ptq1, np_ptq2, nba_ptq1_1, nba_ptq1_2, nba_ptq2_1, nba_ptq2_2, arena_mask, exp_map_i32);
+ }
+ 
++// High-Occupancy 2-Kernel Fused T=1 PTQ MoE Layer (`GGML_TS_MOE_3GEAR_FUSED_T1`, BIT-EXACT to unfused!)
++// Replaces the 8-CTA wave-tail single-CTA design (which left 4/6 SMs idle on GP107M) and bank-conflicted
++// SMEM LUTs with:
++//   1) `k_ts_moe_ptq_gu_swiglu_t1`: grid=(n_blks, k_used, 1) (e.g. 4x8 = 32 CTAs on Qwen4, 1 balanced wave
++//      across 6 SMs at 40-48 warps/SM, 10 KB SMEM), fusing GATE_UP + SwiGLU + H128/H256 in registers.
++//   2) `k_ts_moe_ptq_dn_reduce_t1`: grid=((d_out+7)/8, 1, 1) (256 CTAs, 100% SM balance), fusing DOWN +
++//      deterministic slot=0..k_used-1 weighted REDUCE directly to dst with ZERO y_tmp and ZERO atomics!
++template <bool HAS_ARENA = false>
++__launch_bounds__(256, 3)
++static __global__ void k_ts_moe_ptq_gu_swiglu_t1(
++        const char * __restrict__ w_gu_0,
++        const char * __restrict__ w_gu_1,
++        const void * __restrict__ exp_map,
++        const float * __restrict__ x_in,
++        const int32_t * __restrict__ sel_exps,
++        const float * __restrict__ rot_mid_signs,
++        float * __restrict__ mid_buf,
++        const int64_t k_in,
++        const int64_t n_ff_e,
++        const int64_t n_exp,
++        const int64_t k_used,
++        const int64_t rdim,
++        const int64_t blk_rows,
++        const float   swiglu_limit,
++        const int64_t ne_gu_0, const int64_t ne_gu_1,
++        const int32_t np_gu,
++        const size_t  nb_gu0_1, const size_t nb_gu0_2,
++        const size_t  nb_gu1_1, const size_t nb_gu1_2,
++        const int64_t x_ne1,
++        const int     x_is_3d,
++        const size_t  sx1,
++        const size_t  si0,
++        const int32_t gid_ptq1, const int32_t gid_ptq2,
++        const int32_t present_mask,
++        const int32_t arena_mask,
++        const int     exp_map_i32) {
++    __shared__ float s_x[2048];
++    __shared__ float s_gu[512]; // [0..blk_rows) = gate, [blk_rows..2*blk_rows) = up (blk_rows <= 256)
++
++    const int lane = (int)threadIdx.x;
++    const int wid  = (int)threadIdx.y; // 0..7
++    const int tid  = wid * 32 + lane;  // 0..255
++    const int64_t blk  = (int64_t)blockIdx.x;
++    const int64_t slot = (int64_t)blockIdx.y;
++    const int64_t row_base  = blk * blk_rows;
++    const int64_t rows_this = (row_base + blk_rows <= n_ff_e) ? blk_rows : (n_ff_e - row_base);
++    if (slot >= k_used || rows_this <= 0) {
++        return;
++    }
++
++    const float * x_src = (x_is_3d && x_ne1 > 1) ? (x_in + (size_t)(slot % x_ne1) * sx1) : x_in;
++    for (int i = tid; i < (int)k_in; i += 256) {
++        s_x[i] = __ldg(&x_src[i]);
++    }
++    __syncthreads();
++
++    const int32_t exp_id = sel_exps[slot * si0];
++    const bool active_lane = (lane < 26);
++    int base = 0, stride = 0;
++    bool is_4trit = false;
++    if (lane < 16)      { base = lane;             stride = 16; is_4trit = false; }
++    else if (lane < 24) { base = 80 + (lane - 16); stride = 8;  is_4trit = false; }
++    else if (lane < 26) { base = 120 + (lane - 24); stride = 2; is_4trit = true;  }
++
++    const char * w_exp = nullptr;
++    size_t row_stride = 0;
++    int n_planes = 0;
++    if (exp_id >= 0 && exp_id < n_exp) {
++        int gid = 0, loc = 0;
++        bool is_missing = true;
++        if constexpr (HAS_ARENA) {
++            ts_moe_3gear_decode_map(exp_map, exp_id, exp_map_i32, gid, loc, is_missing);
++            if (!is_missing) {
++                const int active_gear_planes = ((present_mask | arena_mask) == 2) ? 2 : 1;
++                const int active_gid = (active_gear_planes == 2) ? gid_ptq2 : gid_ptq1;
++                if (gid == active_gid) {
++                    if (present_mask != 0 && loc < np_gu && loc < ne_gu_0) {
++                        w_exp = w_gu_0 + (size_t)loc * nb_gu0_2;
++                        row_stride = nb_gu0_1;
++                        n_planes = active_gear_planes;
++                    } else if (arena_mask != 0 && w_gu_1 && loc >= np_gu && (loc - np_gu) < ne_gu_1) {
++                        w_exp = w_gu_1 + (size_t)(loc - np_gu) * nb_gu1_2;
++                        row_stride = nb_gu1_1;
++                        n_planes = active_gear_planes;
++                    }
++                }
++            }
++        } else {
++            const int16_t raw = ((const int16_t *)exp_map)[exp_id];
++            if (raw >= 0) {
++                const uint16_t code = (uint16_t)raw;
++                gid = (int)((code >> 12) & 0x7u);
++                loc = (int)(code & 0xFFFu);
++                is_missing = (loc == 0xFFF);
++            }
++            if (!is_missing) {
++                if (gid == gid_ptq2 && (present_mask & 2) && loc < ne_gu_1) {
++                    w_exp = w_gu_1 + (size_t)loc * nb_gu1_2;
++                    row_stride = nb_gu1_1;
++                    n_planes = 2;
++                } else if (gid == gid_ptq1 && (present_mask & 1) && loc < ne_gu_0) {
++                    w_exp = w_gu_0 + (size_t)loc * nb_gu0_2;
++                    row_stride = nb_gu0_1;
++                    n_planes = 1;
++                }
++            }
++        }
++    }
++
++    const int64_t nb_gu = k_in / QK_TS_PTQ1_0;
++    const int64_t total_r = 2 * rows_this;
++    for (int64_t r = wid; r < total_r; r += 8) {
++        const bool    is_up     = (r >= rows_this);
++        const int64_t loc_r     = is_up ? (r - rows_this) : r;
++        const int64_t w_row_idx = is_up ? (n_ff_e + row_base + loc_r) : (row_base + loc_r);
++        float acc = 0.0f;
++        if (n_planes != 0 && active_lane) {
++            const block_ts_ptq1_0 * planes = (const block_ts_ptq1_0 *)(w_exp + (size_t)w_row_idx * row_stride);
++            if (n_planes == 2) {
++                float acc0 = 0.0f, acc1 = 0.0f;
++                for (int64_t ib = 0; ib < nb_gu; ++ib) {
++                    const block_ts_ptq1_0 * b0 = planes + ib * 2;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    const uint32_t q1 = (uint32_t)ts_load_u8<false>(&(b0 + 1)->qs[lane]);
++                    const float    d1 = ts_load_half_f32<false>(&(b0 + 1)->d);
++                    const float * xb = s_x + ib * QK_TS_PTQ1_0;
++                    const float x0 = xb[base + 0 * stride];
++                    const float x1 = xb[base + 1 * stride];
++                    const float x2 = xb[base + 2 * stride];
++                    const float x3 = xb[base + 3 * stride];
++                    const float x4 = is_4trit ? 0.0f : xb[base + 4 * stride];
++                    acc0 = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                    acc1 = fmaf(ts_ptq_dot_q_x5_pascal(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                }
++                acc = acc0 + acc1;
++            } else {
++                for (int64_t ib = 0; ib < nb_gu; ++ib) {
++                    const block_ts_ptq1_0 * b0 = planes + ib;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    const float * xb = s_x + ib * QK_TS_PTQ1_0;
++                    const float x0 = xb[base + 0 * stride];
++                    const float x1 = xb[base + 1 * stride];
++                    const float x2 = xb[base + 2 * stride];
++                    const float x3 = xb[base + 3 * stride];
++                    const float x4 = is_4trit ? 0.0f : xb[base + 4 * stride];
++                    acc = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                }
++            }
++        }
++        acc = warp_reduce_sum(acc);
++        if (lane == 0) {
++            s_gu[is_up ? (blk_rows + loc_r) : loc_r] = acc;
++        }
++    }
++    __syncthreads();
++
++    float * drow = mid_buf + (size_t)slot * (size_t)n_ff_e + (size_t)row_base;
++    if (rdim == 128) {
++        if (wid == 0) {
++            const float * grow = s_gu;
++            const float * urow = s_gu + blk_rows;
++            const float scale  = 0.08838834764831845f; // 1 / sqrt(128)
++            float reg[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int idx = i * 32 + lane;
++                float g = grow[idx];
++                float u = urow[idx];
++                if (swiglu_limit > 0.0f) {
++                    g = fminf(g, swiglu_limit);
++                    u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++                }
++                const float silu_g = g / (1.0f + expf(-g));
++                const float sgn = rot_mid_signs ? rot_mid_signs[idx] : 1.0f;
++                reg[i] = (silu_g * u) * sgn * scale;
++            }
++#pragma unroll
++            for (int h = 1; h < 32; h <<= 1) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float v  = reg[j];
++                    const float v2 = ggml_cuda_shfl_xor(v, h, 32);
++                    reg[j] = ((lane & h) == 0) ? (v + v2) : (v2 - v);
++                }
++            }
++#pragma unroll
++            for (int step = 1; step < 4; step <<= 1) {
++#pragma unroll
++                for (int j = 0; j < 4; j += 2 * step) {
++#pragma unroll
++                    for (int k = 0; k < step; ++k) {
++                        const float a = reg[j + k];
++                        const float b = reg[j + k + step];
++                        reg[j + k]        = a + b;
++                        reg[j + k + step] = a - b;
++                    }
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                drow[i * 32 + lane] = reg[i];
++            }
++        }
++    } else if (rdim == 256) {
++        if (wid == 0) {
++            const float * grow = s_gu;
++            const float * urow = s_gu + blk_rows;
++            const float scale  = 1.0f / 16.0f; // 1 / sqrt(256)
++            float reg[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int idx = i * 32 + lane;
++                float g = grow[idx];
++                float u = urow[idx];
++                if (swiglu_limit > 0.0f) {
++                    g = fminf(g, swiglu_limit);
++                    u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++                }
++                const float silu_g = g / (1.0f + expf(-g));
++                const float sgn = rot_mid_signs ? rot_mid_signs[idx] : 1.0f;
++                reg[i] = (silu_g * u) * sgn * scale;
++            }
++#pragma unroll
++            for (int h = 1; h < 32; h <<= 1) {
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const float v  = reg[j];
++                    const float v2 = ggml_cuda_shfl_xor(v, h, 32);
++                    reg[j] = ((lane & h) == 0) ? (v + v2) : (v2 - v);
++                }
++            }
++#pragma unroll
++            for (int step = 1; step < 8; step <<= 1) {
++#pragma unroll
++                for (int j = 0; j < 8; j += 2 * step) {
++#pragma unroll
++                    for (int k = 0; k < step; ++k) {
++                        const float a = reg[j + k];
++                        const float b = reg[j + k + step];
++                        reg[j + k]        = a + b;
++                        reg[j + k + step] = a - b;
++                    }
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                drow[i * 32 + lane] = reg[i];
++            }
++        }
++    } else {
++        for (int i = tid; i < (int)rows_this; i += 256) {
++            float g = s_gu[i];
++            float u = s_gu[blk_rows + i];
++            if (swiglu_limit > 0.0f) {
++                g = fminf(g, swiglu_limit);
++                u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
++            }
++            drow[i] = (g / (1.0f + expf(-g))) * u;
++        }
++    }
++    GGML_UNUSED_VARS(np_gu, arena_mask, exp_map_i32);
++}
++
++template <bool HAS_ARENA = false>
++__launch_bounds__(256, 3)
++static __global__ void k_ts_moe_ptq_dn_reduce_t1(
++        const char * __restrict__ w_dn_0,
++        const char * __restrict__ w_dn_1,
++        const void * __restrict__ exp_map,
++        const float * __restrict__ mid_buf,
++        const int32_t * __restrict__ sel_exps,
++        const float * __restrict__ weights,
++        float * __restrict__ dst_base,
++        const int64_t n_ff_e,
++        const int64_t d_out,
++        const int64_t n_exp,
++        const int64_t k_used,
++        const int64_t ne_dn_0, const int64_t ne_dn_1,
++        const int32_t np_dn,
++        const size_t  nb_dn0_1, const size_t nb_dn0_2,
++        const size_t  nb_dn1_1, const size_t nb_dn1_2,
++        const size_t  si0,
++        const size_t  sw_slot,
++        const int32_t gid_ptq1, const int32_t gid_ptq2,
++        const int32_t present_mask,
++        const int32_t arena_mask,
++        const int     exp_map_i32) {
++    __shared__ float   s_mid[4096]; // 16 KB: holds all k_used*n_ff_e when <= 4096 (e.g. 8*512 = 4096!)
++    __shared__ int32_t s_exp[64];
++    __shared__ float   s_rw[64];
++
++    const int lane = (int)threadIdx.x;
++    const int wid  = (int)threadIdx.y; // 0..7
++    const int tid  = wid * 32 + lane;  // 0..255
++    const int64_t row       = (int64_t)blockIdx.x * 8 + wid;
++    const bool    row_valid = (row < d_out);
++
++    const bool cache_meta = (k_used <= 64);
++    if (cache_meta && tid < (int)k_used) {
++        s_exp[tid] = __ldg(&sel_exps[(size_t)tid * si0]);
++        s_rw[tid]  = __ldg(&weights[(size_t)tid * sw_slot]);
++    }
++    const int64_t total_mid     = k_used * n_ff_e;
++    const bool    cache_all_mid = (total_mid <= 4096);
++    if (cache_all_mid) {
++        for (int i = tid; i < (int)total_mid; i += 256) {
++            s_mid[i] = __ldg(&mid_buf[i]);
++        }
++    }
++    __syncthreads();
++
++    const int64_t nb_dn = n_ff_e / QK_TS_PTQ1_0;
++    const bool active_lane = (lane < 26);
++    int base = 0, stride = 0;
++    bool is_4trit = false;
++    if (lane < 16)      { base = lane;             stride = 16; is_4trit = false; }
++    else if (lane < 24) { base = 80 + (lane - 16); stride = 8;  is_4trit = false; }
++    else if (lane < 26) { base = 120 + (lane - 24); stride = 2; is_4trit = true;  }
++
++    float out_acc = 0.0f;
++    for (int64_t s = 0; s < k_used; ++s) {
++        const float * cur_mid = nullptr;
++        if (cache_all_mid) {
++            cur_mid = s_mid + s * n_ff_e;
++        } else {
++            const float * src_m = mid_buf + (size_t)s * (size_t)n_ff_e;
++            for (int i = tid; i < (int)n_ff_e; i += 256) {
++                s_mid[i] = __ldg(&src_m[i]);
++            }
++            __syncthreads();
++            cur_mid = s_mid;
++        }
++
++        if (row_valid) {
++            const int32_t exp_id = cache_meta ? s_exp[s] : __ldg(&sel_exps[(size_t)s * si0]);
++            float acc = 0.0f;
++            if (exp_id >= 0 && exp_id < n_exp) {
++                int gid = 0, loc = 0;
++                bool is_missing = true;
++                if constexpr (HAS_ARENA) {
++                    ts_moe_3gear_decode_map(exp_map, n_exp + exp_id, exp_map_i32, gid, loc, is_missing);
++                } else {
++                    const int16_t raw = ((const int16_t *)exp_map)[n_exp + exp_id];
++                    if (raw >= 0) {
++                        const uint16_t code = (uint16_t)raw;
++                        gid = (int)((code >> 12) & 0x7u);
++                        loc = (int)(code & 0xFFFu);
++                        is_missing = (loc == 0xFFF);
++                    }
++                }
++                const char * w_row = nullptr;
++                int n_planes = 0;
++                if (!is_missing) {
++                    if constexpr (HAS_ARENA) {
++                        const int active_gear_planes = ((present_mask | arena_mask) == 2) ? 2 : 1;
++                        const int active_gid = (active_gear_planes == 2) ? gid_ptq2 : gid_ptq1;
++                        if (gid == active_gid) {
++                            if (present_mask != 0 && loc < np_dn && loc < ne_dn_0) {
++                                w_row = w_dn_0 + (size_t)loc * nb_dn0_2 + (size_t)row * nb_dn0_1;
++                                n_planes = active_gear_planes;
++                            } else if (arena_mask != 0 && w_dn_1 && loc >= np_dn && (loc - np_dn) < ne_dn_1) {
++                                w_row = w_dn_1 + (size_t)(loc - np_dn) * nb_dn1_2 + (size_t)row * nb_dn1_1;
++                                n_planes = active_gear_planes;
++                            }
++                        }
++                    } else {
++                        if (gid == gid_ptq2 && (present_mask & 2) && loc < ne_dn_1) {
++                            w_row = w_dn_1 + (size_t)loc * nb_dn1_2 + (size_t)row * nb_dn1_1;
++                            n_planes = 2;
++                        } else if (gid == gid_ptq1 && (present_mask & 1) && loc < ne_dn_0) {
++                            w_row = w_dn_0 + (size_t)loc * nb_dn0_2 + (size_t)row * nb_dn0_1;
++                            n_planes = 1;
++                        }
++                    }
++                }
++                if (n_planes != 0 && active_lane) {
++                    const block_ts_ptq1_0 * planes = (const block_ts_ptq1_0 *)w_row;
++                    if (n_planes == 2) {
++                        float acc0 = 0.0f, acc1 = 0.0f;
++                        for (int64_t ib = 0; ib < nb_dn; ++ib) {
++                            const block_ts_ptq1_0 * b0 = planes + ib * 2;
++                            const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                            const float    d0 = ts_load_half_f32<false>(&b0->d);
++                            const uint32_t q1 = (uint32_t)ts_load_u8<false>(&(b0 + 1)->qs[lane]);
++                            const float    d1 = ts_load_half_f32<false>(&(b0 + 1)->d);
++                            const float * xb = cur_mid + ib * QK_TS_PTQ1_0;
++                            const float x0 = xb[base + 0 * stride];
++                            const float x1 = xb[base + 1 * stride];
++                            const float x2 = xb[base + 2 * stride];
++                            const float x3 = xb[base + 3 * stride];
++                            const float x4 = is_4trit ? 0.0f : xb[base + 4 * stride];
++                            acc0 = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc0);
++                            acc1 = fmaf(ts_ptq_dot_q_x5_pascal(q1, is_4trit, x0, x1, x2, x3, x4), d1, acc1);
++                        }
++                        acc = acc0 + acc1;
++                    } else {
++                        for (int64_t ib = 0; ib < nb_dn; ++ib) {
++                            const block_ts_ptq1_0 * b0 = planes + ib;
++                            const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                            const float    d0 = ts_load_half_f32<false>(&b0->d);
++                            const float * xb = cur_mid + ib * QK_TS_PTQ1_0;
++                            const float x0 = xb[base + 0 * stride];
++                            const float x1 = xb[base + 1 * stride];
++                            const float x2 = xb[base + 2 * stride];
++                            const float x3 = xb[base + 3 * stride];
++                            const float x4 = is_4trit ? 0.0f : xb[base + 4 * stride];
++                            acc = fmaf(ts_ptq_dot_q_x5_pascal(q0, is_4trit, x0, x1, x2, x3, x4), d0, acc);
++                        }
++                    }
++                }
++                acc = warp_reduce_sum(acc);
++                if (lane == 0) {
++                    const float rw = cache_meta ? s_rw[s] : __ldg(&weights[(size_t)s * sw_slot]);
++                    out_acc = fmaf(rw, acc, out_acc);
++                }
++            }
++        }
++        if (!cache_all_mid) {
++            __syncthreads();
++        }
++    }
++
++    if (row_valid && lane == 0) {
++        dst_base[row] = out_acc;
++    }
++    GGML_UNUSED_VARS(np_dn, arena_mask, exp_map_i32);
++}
++
++// Pascal (sm_61) Zero-Sync Bit-Exact Grouped FP32 PTQ MoE GEMM (TN=4 tokens/tile, 5 KB SMEM LUT)
++// Eliminates per-token weight re-reads, FP16 arithmetic, F16 dequant VRAM, and CPU-GPU sync!
++// Supports BOTH resident (HAS_ARENA=false) AND ram-cache/gguf/tses (HAS_ARENA=true, I32 exp_map).
++template <bool HAS_ARENA, bool IS_DOWN>
++__launch_bounds__(128, 4)
++static __global__ void k_ts_moe_ptq_grouped_f32(
++        const char * __restrict__ w_ptq1,
++        const char * __restrict__ w_ptq2,
++        const char * __restrict__ a_ptq1,
++        const char * __restrict__ a_ptq2,
++        const void * __restrict__ exp_map,
++        const float * __restrict__ x_in,
++        const int32_t * __restrict__ offsets,
++        const int32_t * __restrict__ active_exps,
++        const int32_t * __restrict__ tok_idx,
++        const int32_t * __restrict__ slot_idx,
++        float * __restrict__ dst_base,
++        const int64_t k_in,
++        const int64_t n_rows,
++        const int64_t map_off_base,
++        const int64_t n_exp,
++        const int64_t k_used,
++        const int64_t ne_ptq1, const int64_t ne_ptq2,
++        const int64_t na_ptq1, const int64_t na_ptq2,
++        const int32_t np_ptq1, const int32_t np_ptq2,
++        const size_t  nb_ptq1_1, const size_t nb_ptq1_2,
++        const size_t  nb_ptq2_1, const size_t nb_ptq2_2,
++        const size_t  nba_ptq1_1, const size_t nba_ptq1_2,
++        const size_t  nba_ptq2_1, const size_t nba_ptq2_2,
++        const size_t  sx1, const size_t sx2,
++        const size_t  sd1, const size_t sd2,
++        const int32_t gid_ptq1, const int32_t gid_ptq2,
++        const int32_t present_mask,
++        const int32_t arena_mask,
++        const int     exp_map_i32) {
++    const int32_t exp_id = active_exps ? active_exps[blockIdx.y] : (int32_t)blockIdx.y;
++    if (exp_id < 0 || exp_id >= n_exp) {
++        return;
++    }
++    const int32_t start = offsets[exp_id];
++    const int32_t end   = offsets[exp_id + 1];
++    if (start >= end) {
++        return;
++    }
++
++    const int lane = (int)threadIdx.x;
++    const int wid  = (int)threadIdx.y;
++
++    const int64_t row = (int64_t)blockIdx.x * 4 + wid;
++    if (row >= n_rows) {
++        return;
++    }
++    const int64_t slice_id = IS_DOWN ? 0 : (int64_t)blockIdx.z;
++    const int64_t map_idx  = (IS_DOWN ? map_off_base : (slice_id * n_exp)) + exp_id;
++
++    int gid = 0, loc = 0;
++    bool is_missing = true;
++    if constexpr (HAS_ARENA) {
++        ts_moe_3gear_decode_map(exp_map, map_idx, exp_map_i32, gid, loc, is_missing);
++    } else {
++        const int16_t raw = ((const int16_t *)exp_map)[map_idx];
++        if (raw >= 0) {
++            const uint16_t code = (uint16_t)raw;
++            gid = (int)((code >> 12) & 0x7u);
++            loc = (int)(code & 0xFFFu);
++            is_missing = (loc == 0xFFF);
++        }
++    }
++
++    const char * w_row = nullptr;
++    int n_planes = 0;
++    if (!is_missing) {
++        if constexpr (HAS_ARENA) {
++            if (gid == gid_ptq2) {
++                if ((present_mask & 2) && loc < np_ptq2 && loc < ne_ptq2) {
++                    w_row = w_ptq2 + (size_t)loc * nb_ptq2_2 + (size_t)row * nb_ptq2_1;
++                    n_planes = 2;
++                } else if ((arena_mask & 2) && a_ptq2 && loc >= np_ptq2 && (loc - np_ptq2) < na_ptq2) {
++                    w_row = a_ptq2 + (size_t)(loc - np_ptq2) * nba_ptq2_2 + (size_t)row * nba_ptq2_1;
++                    n_planes = 2;
++                }
++            } else if (gid == gid_ptq1) {
++                if ((present_mask & 1) && loc < np_ptq1 && loc < ne_ptq1) {
++                    w_row = w_ptq1 + (size_t)loc * nb_ptq1_2 + (size_t)row * nb_ptq1_1;
++                    n_planes = 1;
++                } else if ((arena_mask & 1) && a_ptq1 && loc >= np_ptq1 && (loc - np_ptq1) < na_ptq1) {
++                    w_row = a_ptq1 + (size_t)(loc - np_ptq1) * nba_ptq1_2 + (size_t)row * nba_ptq1_1;
++                    n_planes = 1;
++                }
++            }
++        } else {
++            if (gid == gid_ptq2 && (present_mask & 2) && loc < ne_ptq2) {
++                w_row = w_ptq2 + (size_t)loc * nb_ptq2_2 + (size_t)row * nb_ptq2_1;
++                n_planes = 2;
++            } else if (gid == gid_ptq1 && (present_mask & 1) && loc < ne_ptq1) {
++                w_row = w_ptq1 + (size_t)loc * nb_ptq1_2 + (size_t)row * nb_ptq1_1;
++                n_planes = 1;
++            }
++        }
++    }
++
++    const int64_t out_row = IS_DOWN ? row : (slice_id * n_rows + row);
++    if (n_planes == 0) {
++        if (lane == 0) {
++            for (int32_t t = start; t < end; ++t) {
++                const int64_t tok = tok_idx[t];
++                const int64_t sl  = slot_idx[t];
++                if constexpr (IS_DOWN) {
++                    dst_base[((size_t)tok * (size_t)k_used + (size_t)sl) * (size_t)n_rows + (size_t)row] = 0.0f;
++                } else {
++                    dst_base[(size_t)sl * sd1 + (size_t)tok * sd2 + (size_t)out_row] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++
++    const int64_t nb          = k_in / QK_TS_PTQ1_0;
++    const bool    active_lane = (lane < 26);
++    int base = 0, stride = 0;
++    bool is_4trit = false;
++    if (lane < 16)      { base = lane;             stride = 16; is_4trit = false; }
++    else if (lane < 24) { base = 80 + (lane - 16); stride = 8;  is_4trit = false; }
++    else if (lane < 26) { base = 120 + (lane - 24); stride = 2; is_4trit = true;  }
++
++    const block_ts_ptq1_0 * planes = (const block_ts_ptq1_0 *)w_row;
++
++    for (int32_t t0 = start; t0 < end; t0 += 4) {
++        const int tn = (end - t0 < 4) ? (int)(end - t0) : 4;
++        int64_t toks[4]  = { 0, 0, 0, 0 };
++        int64_t slots[4] = { 0, 0, 0, 0 };
++        const float * x_ptrs[4] = { nullptr, nullptr, nullptr, nullptr };
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (j < tn) {
++                toks[j]  = tok_idx[t0 + j];
++                slots[j] = slot_idx[t0 + j];
++                x_ptrs[j] = IS_DOWN
++                    ? (x_in + (size_t)slots[j] * sx1 + (size_t)toks[j] * sx2)
++                    : (x_in + (size_t)toks[j] * sx1);
++            }
++        }
++
++        float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++        float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++        if (active_lane) {
++            if (n_planes == 2) {
++                for (int64_t ib = 0; ib < nb; ++ib) {
++                    const block_ts_ptq1_0 * b0 = planes + ib * 2;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    const uint32_t q1 = (uint32_t)ts_load_u8<false>(&(b0 + 1)->qs[lane]);
++                    const float    d1 = ts_load_half_f32<false>(&(b0 + 1)->d);
++                    float w0_0, w0_1, w0_2, w0_3, w0_4;
++                    float w1_0, w1_1, w1_2, w1_3, w1_4;
++                    ts_ptq_unpack5_f32_pascal(q0, is_4trit, w0_0, w0_1, w0_2, w0_3, w0_4);
++                    ts_ptq_unpack5_f32_pascal(q1, is_4trit, w1_0, w1_1, w1_2, w1_3, w1_4);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        if (j < tn) {
++                            const float * xb = x_ptrs[j] + ib * QK_TS_PTQ1_0;
++                            const float x0 = ts_ldg_f32(xb + base + 0 * stride);
++                            const float x1 = ts_ldg_f32(xb + base + 1 * stride);
++                            const float x2 = ts_ldg_f32(xb + base + 2 * stride);
++                            const float x3 = ts_ldg_f32(xb + base + 3 * stride);
++                            const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
++                            float p0 = fmaf(w0_0, x0, 0.0f);
++                            p0 = fmaf(w0_1, x1, p0);
++                            p0 = fmaf(w0_2, x2, p0);
++                            p0 = fmaf(w0_3, x3, p0);
++                            if (!is_4trit) p0 = fmaf(w0_4, x4, p0);
++                            acc0[j] = fmaf(p0, d0, acc0[j]);
++
++                            float p1 = fmaf(w1_0, x0, 0.0f);
++                            p1 = fmaf(w1_1, x1, p1);
++                            p1 = fmaf(w1_2, x2, p1);
++                            p1 = fmaf(w1_3, x3, p1);
++                            if (!is_4trit) p1 = fmaf(w1_4, x4, p1);
++                            acc1[j] = fmaf(p1, d1, acc1[j]);
++                        }
++                    }
++                }
++            } else {
++                for (int64_t ib = 0; ib < nb; ++ib) {
++                    const block_ts_ptq1_0 * b0 = planes + ib;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    float w0_0, w0_1, w0_2, w0_3, w0_4;
++                    ts_ptq_unpack5_f32_pascal(q0, is_4trit, w0_0, w0_1, w0_2, w0_3, w0_4);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        if (j < tn) {
++                            const float * xb = x_ptrs[j] + ib * QK_TS_PTQ1_0;
++                            const float x0 = ts_ldg_f32(xb + base + 0 * stride);
++                            const float x1 = ts_ldg_f32(xb + base + 1 * stride);
++                            const float x2 = ts_ldg_f32(xb + base + 2 * stride);
++                            const float x3 = ts_ldg_f32(xb + base + 3 * stride);
++                            const float x4 = is_4trit ? 0.0f : ts_ldg_f32(xb + base + 4 * stride);
++                            float p0 = fmaf(w0_0, x0, 0.0f);
++                            p0 = fmaf(w0_1, x1, p0);
++                            p0 = fmaf(w0_2, x2, p0);
++                            p0 = fmaf(w0_3, x3, p0);
++                            if (!is_4trit) p0 = fmaf(w0_4, x4, p0);
++                            acc0[j] = fmaf(p0, d0, acc0[j]);
++                        }
++                    }
++                }
++            }
++        }
++
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (j < tn) {
++                float tot = (n_planes == 2) ? (acc0[j] + acc1[j]) : acc0[j];
++                tot = warp_reduce_sum(tot);
++                if (lane == 0) {
++                    if constexpr (IS_DOWN) {
++                        dst_base[((size_t)toks[j] * (size_t)k_used + (size_t)slots[j]) * (size_t)n_rows + (size_t)row] = tot;
++                    } else {
++                        dst_base[(size_t)slots[j] * sd1 + (size_t)toks[j] * sd2 + (size_t)out_row] = tot;
++                    }
++                }
++            }
++        }
++    }
++    GGML_UNUSED_VARS(a_ptq1, a_ptq2, na_ptq1, na_ptq2, np_ptq1, np_ptq2, nba_ptq1_1, nba_ptq1_2, nba_ptq2_1, nba_ptq2_2, arena_mask, exp_map_i32, sd1, sd2, k_used);
++}
++
++// Pascal (sm_61) Zero-Sync 4x-Rate __dp4a Ozaki-3 Grouped PTQ MoE GEMM (TN=8 tokens/tile)
++// Exploits GP107M's native IDP4A.S8.S8 (8 TOPS INT8 = 4x FP32, 256x FP16) with per-128 Ozaki-3
++// (~24-bit FP32-exact, rel_l2 ~ 4e-7, non-bit-identical summation order; opt-in via --ts-cuda-pascal-dp4a).
++// Supports BOTH resident (HAS_ARENA=false) AND ram-cache/gguf/tses (HAS_ARENA=true, I32 exp_map).
++template <bool HAS_ARENA, bool IS_DOWN>
++__launch_bounds__(128, 4)
++static __global__ void k_ts_moe_ptq_grouped_dp4a_oz3(
++        const char * __restrict__ w_ptq1,
++        const char * __restrict__ w_ptq2,
++        const char * __restrict__ a_ptq1,
++        const char * __restrict__ a_ptq2,
++        const void * __restrict__ exp_map,
++        const int8_t * __restrict__ oz_q,
++        const float  * __restrict__ oz_s,
++        const int32_t * __restrict__ offsets,
++        const int32_t * __restrict__ active_exps,
++        const int32_t * __restrict__ tok_idx,
++        const int32_t * __restrict__ slot_idx,
++        float * __restrict__ dst_base,
++        const int64_t k_in,
++        const int64_t n_rows,
++        const int64_t map_off_base,
++        const int64_t n_exp,
++        const int64_t k_used,
++        const int64_t ne_ptq1, const int64_t ne_ptq2,
++        const int64_t na_ptq1, const int64_t na_ptq2,
++        const int32_t np_ptq1, const int32_t np_ptq2,
++        const size_t  nb_ptq1_1, const size_t nb_ptq1_2,
++        const size_t  nb_ptq2_1, const size_t nb_ptq2_2,
++        const size_t  nba_ptq1_1, const size_t nba_ptq1_2,
++        const size_t  nba_ptq2_1, const size_t nba_ptq2_2,
++        const size_t  sd1, const size_t sd2,
++        const int32_t gid_ptq1, const int32_t gid_ptq2,
++        const int32_t present_mask,
++        const int32_t arena_mask,
++        const int     exp_map_i32) {
++    const int32_t exp_id = active_exps ? active_exps[blockIdx.y] : (int32_t)blockIdx.y;
++    if (exp_id < 0 || exp_id >= n_exp) {
++        return;
++    }
++    const int32_t start = offsets[exp_id];
++    const int32_t end   = offsets[exp_id + 1];
++    if (start >= end) {
++        return;
++    }
++
++    __shared__ ts_tq2_i8_lut_smem s_lut;           // 1,280 B
++    __shared__ int32_t            s_x4[8][3][26];  // 2,496 B (pre-packed 4x int8 per lane!)
++    __shared__ int8_t             s_x1[8][3][24];  //   576 B (5th element for lanes 0..23)
++    __shared__ float              s_xs[8][3];      //    96 B
++
++    const int lane = (int)threadIdx.x;
++    const int wid  = (int)threadIdx.y;
++    const int tid  = wid * 32 + lane; // 0..127
++    ts_tq2_init_i8_lut_smem(s_lut, tid, 128);
++    __syncthreads();
++
++    const int64_t row       = (int64_t)blockIdx.x * 4 + wid;
++    const bool    row_valid = (row < n_rows);
++    const int64_t slice_id  = IS_DOWN ? 0 : (int64_t)blockIdx.z;
++    const int64_t map_idx   = (IS_DOWN ? map_off_base : (slice_id * n_exp)) + exp_id;
++
++    int gid = 0, loc = 0;
++    bool is_missing = true;
++    if constexpr (HAS_ARENA) {
++        ts_moe_3gear_decode_map(exp_map, map_idx, exp_map_i32, gid, loc, is_missing);
++    } else {
++        const int16_t raw = ((const int16_t *)exp_map)[map_idx];
++        if (raw >= 0) {
++            const uint16_t code = (uint16_t)raw;
++            gid = (int)((code >> 12) & 0x7u);
++            loc = (int)(code & 0xFFFu);
++            is_missing = (loc == 0xFFF);
++        }
++    }
++
++    const char * w_exp = nullptr;
++    size_t row_stride = 0;
++    int n_planes = 0;
++    if (!is_missing) {
++        if constexpr (HAS_ARENA) {
++            if (gid == gid_ptq2) {
++                if ((present_mask & 2) && loc < np_ptq2 && loc < ne_ptq2) {
++                    w_exp = w_ptq2 + (size_t)loc * nb_ptq2_2;
++                    row_stride = nb_ptq2_1;
++                    n_planes = 2;
++                } else if ((arena_mask & 2) && a_ptq2 && loc >= np_ptq2 && (loc - np_ptq2) < na_ptq2) {
++                    w_exp = a_ptq2 + (size_t)(loc - np_ptq2) * nba_ptq2_2;
++                    row_stride = nba_ptq2_1;
++                    n_planes = 2;
++                }
++            } else if (gid == gid_ptq1) {
++                if ((present_mask & 1) && loc < np_ptq1 && loc < ne_ptq1) {
++                    w_exp = w_ptq1 + (size_t)loc * nb_ptq1_2;
++                    row_stride = nb_ptq1_1;
++                    n_planes = 1;
++                } else if ((arena_mask & 1) && a_ptq1 && loc >= np_ptq1 && (loc - np_ptq1) < na_ptq1) {
++                    w_exp = a_ptq1 + (size_t)(loc - np_ptq1) * nba_ptq1_2;
++                    row_stride = nba_ptq1_1;
++                    n_planes = 1;
++                }
++            }
++        } else {
++            if (gid == gid_ptq2 && (present_mask & 2) && loc < ne_ptq2) {
++                w_exp = w_ptq2 + (size_t)loc * nb_ptq2_2;
++                row_stride = nb_ptq2_1;
++                n_planes = 2;
++            } else if (gid == gid_ptq1 && (present_mask & 1) && loc < ne_ptq1) {
++                w_exp = w_ptq1 + (size_t)loc * nb_ptq1_2;
++                row_stride = nb_ptq1_1;
++                n_planes = 1;
++            }
++        }
++    }
++
++    const int64_t out_row = IS_DOWN ? row : (slice_id * n_rows + row);
++    if (n_planes == 0) {
++        if (row_valid && lane == 0) {
++            for (int32_t t = start; t < end; ++t) {
++                const int64_t tok = tok_idx[t];
++                const int64_t sl  = slot_idx[t];
++                if constexpr (IS_DOWN) {
++                    dst_base[((size_t)tok * (size_t)k_used + (size_t)sl) * (size_t)n_rows + (size_t)row] = 0.0f;
++                } else {
++                    dst_base[(size_t)sl * sd1 + (size_t)tok * sd2 + (size_t)out_row] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++
++    const int64_t nb128       = k_in / QK_TS_PTQ1_0;
++    const int64_t nb256       = k_in / 256;
++    const bool    active_lane = (lane < 26);
++    int base = 0, stride = 0;
++    bool is_4trit = false;
++    if (lane < 16)      { base = lane;             stride = 16; is_4trit = false; }
++    else if (lane < 24) { base = 80 + (lane - 16); stride = 8;  is_4trit = false; }
++    else if (lane < 26) { base = 120 + (lane - 24); stride = 2; is_4trit = true;  }
++
++    const block_ts_ptq1_0 * planes = row_valid ? (const block_ts_ptq1_0 *)(w_exp + (size_t)row * row_stride) : nullptr;
++
++    for (int32_t t0 = start; t0 < end; t0 += 8) {
++        const int tn = (end - t0 < 8) ? (int)(end - t0) : 8;
++        int64_t toks[8], slots[8], v_idx[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            if (j < tn) {
++                toks[j]  = tok_idx[t0 + j];
++                slots[j] = slot_idx[t0 + j];
++                v_idx[j] = IS_DOWN ? (toks[j] * k_used + slots[j]) : toks[j];
++            } else {
++                toks[j] = 0; slots[j] = 0; v_idx[j] = 0;
++            }
++        }
++
++        float acc0[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++        float acc1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++
++        for (int64_t ib = 0; ib < nb128; ++ib) {
++            const int64_t ib256    = ib >> 1;
++            const int     half_idx = (int)(ib & 1);
++            // Cooperatively pre-pack tn x 3 Ozaki-3 INT8 slices ONCE into s_x4/s_x1 across the 4 warps
++            // (eliminates 4x redundant strided byte packing inside every warp's inner dot loop!).
++            for (int p = wid; p < tn * 3; p += 4) {
++                const int j  = p / 3;
++                const int sl = p % 3;
++                const int64_t bg = v_idx[j] * nb256 + ib256;
++                const int8_t * qp = oz_q + (size_t)(bg * 3 + sl) * 256 + half_idx * 128;
++                if (active_lane) {
++                    s_x4[j][sl][lane] = ts_pack_s8x4(
++                        __ldg(&qp[base + 0 * stride]),
++                        __ldg(&qp[base + 1 * stride]),
++                        __ldg(&qp[base + 2 * stride]),
++                        __ldg(&qp[base + 3 * stride]));
++                    if (!is_4trit) {
++                        s_x1[j][sl][lane] = __ldg(&qp[base + 4 * stride]);
++                    }
++                }
++                if (lane == 0) {
++                    s_xs[j][sl] = __ldg(&oz_s[(size_t)bg * 6 + half_idx * 3 + sl]);
++                }
++            }
++            __syncthreads();
++
++            if (row_valid && active_lane) {
++                if (n_planes == 2) {
++                    const block_ts_ptq1_0 * b0 = planes + ib * 2;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    const uint32_t q1 = (uint32_t)ts_load_u8<false>(&(b0 + 1)->qs[lane]);
++                    const float    d1 = ts_load_half_f32<false>(&(b0 + 1)->d);
++                    const int32_t w0_4 = (int32_t)s_lut.lut4[q0];
++                    const int32_t w0_1 = (int32_t)s_lut.lut1[q0];
++                    const int32_t w1_4 = (int32_t)s_lut.lut4[q1];
++                    const int32_t w1_1 = (int32_t)s_lut.lut1[q1];
++
++                    for (int j = 0; j < tn; ++j) {
++                        const int32_t x4_0 = s_x4[j][0][lane];
++                        const int32_t x4_1 = s_x4[j][1][lane];
++                        const int32_t x4_2 = s_x4[j][2][lane];
++
++                        int32_t i0a = ggml_cuda_dp4a(w0_4, x4_0, 0);
++                        int32_t i0b = ggml_cuda_dp4a(w0_4, x4_1, 0);
++                        int32_t i0c = ggml_cuda_dp4a(w0_4, x4_2, 0);
++                        int32_t i1a = ggml_cuda_dp4a(w1_4, x4_0, 0);
++                        int32_t i1b = ggml_cuda_dp4a(w1_4, x4_1, 0);
++                        int32_t i1c = ggml_cuda_dp4a(w1_4, x4_2, 0);
++                        if (!is_4trit) {
++                            const int32_t x1_0 = (int32_t)s_x1[j][0][lane];
++                            const int32_t x1_1 = (int32_t)s_x1[j][1][lane];
++                            const int32_t x1_2 = (int32_t)s_x1[j][2][lane];
++                            i0a += w0_1 * x1_0; i0b += w0_1 * x1_1; i0c += w0_1 * x1_2;
++                            i1a += w1_1 * x1_0; i1b += w1_1 * x1_1; i1c += w1_1 * x1_2;
++                        }
++                        const float s0 = s_xs[j][0], s1 = s_xs[j][1], s2 = s_xs[j][2];
++                        const float f0 = fmaf((float)i0a, s0, fmaf((float)i0b, s1, (float)i0c * s2));
++                        const float f1 = fmaf((float)i1a, s0, fmaf((float)i1b, s1, (float)i1c * s2));
++                        acc0[j] = fmaf(f0, d0, acc0[j]);
++                        acc1[j] = fmaf(f1, d1, acc1[j]);
++                    }
++                } else {
++                    const block_ts_ptq1_0 * b0 = planes + ib;
++                    const uint32_t q0 = (uint32_t)ts_load_u8<false>(&b0->qs[lane]);
++                    const float    d0 = ts_load_half_f32<false>(&b0->d);
++                    const int32_t w0_4 = (int32_t)s_lut.lut4[q0];
++                    const int32_t w0_1 = (int32_t)s_lut.lut1[q0];
++
++                    for (int j = 0; j < tn; ++j) {
++                        int32_t i0a = ggml_cuda_dp4a(w0_4, s_x4[j][0][lane], 0);
++                        int32_t i0b = ggml_cuda_dp4a(w0_4, s_x4[j][1][lane], 0);
++                        int32_t i0c = ggml_cuda_dp4a(w0_4, s_x4[j][2][lane], 0);
++                        if (!is_4trit) {
++                            i0a += w0_1 * (int32_t)s_x1[j][0][lane];
++                            i0b += w0_1 * (int32_t)s_x1[j][1][lane];
++                            i0c += w0_1 * (int32_t)s_x1[j][2][lane];
++                        }
++                        const float f0 = fmaf((float)i0a, s_xs[j][0], fmaf((float)i0b, s_xs[j][1], (float)i0c * s_xs[j][2]));
++                        acc0[j] = fmaf(f0, d0, acc0[j]);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++
++        for (int j = 0; j < tn; ++j) {
++            float tot = (n_planes == 2) ? (acc0[j] + acc1[j]) : acc0[j];
++            tot = warp_reduce_sum(tot);
++            if (row_valid && lane == 0) {
++                if constexpr (IS_DOWN) {
++                    dst_base[((size_t)toks[j] * (size_t)k_used + (size_t)slots[j]) * (size_t)n_rows + (size_t)row] = tot;
++                } else {
++                    dst_base[(size_t)slots[j] * sd1 + (size_t)toks[j] * sd2 + (size_t)out_row] = tot;
++                }
++            }
++        }
++    }
++    GGML_UNUSED_VARS(a_ptq1, a_ptq2, na_ptq1, na_ptq2, np_ptq1, np_ptq2, nba_ptq1_1, nba_ptq1_2, nba_ptq2_1, nba_ptq2_2, arena_mask, exp_map_i32, sd1, sd2, k_used);
++}
++
+ static __global__ void k_ts_moe_ptq_split_ids(
+         const int32_t * __restrict__ sel_exps,
+         const int16_t * __restrict__ exp_map,
+@@ -8453,6 +9510,14 @@ bool ggml_cuda_ts_moe_3gear_needs_sync(const ggml_tensor * op, int cc) {
+     if (oz3_active) {
+         return false; // Ozaki-3 INT8 Tensor Core MMA path is 100% zero-sync (CUDA Graph safe!)
+     }
++    const bool pascal_grouped_active =
++        (n_tok >= 2) && (n_exp <= 4096) &&
++        (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE || x_shared_per_tok) &&
++        ((ggml_ts_get_cuda_pascal_dp4a() != 0 && !ts_ptq_exact_fp32_enabled() && k_in >= 256 && (k_in % 256 == 0)) ||
++         (ggml_ts_get_cuda_pascal_grouped() != 0));
++    if (pascal_grouped_active) {
++        return false; // Pascal zero-sync grouped FP32 / __dp4a path is 100% zero-sync (CUDA Graph safe!)
++    }
+     if (n_tok <= ts_ptq_moe_mmv_max_t()) {
+         return false; // zero-SMEM NR=1 decode path is 100% zero-sync
+     }
+@@ -8509,6 +9574,7 @@ void ggml_cuda_ts_prewarm(ggml_backend_cuda_context & ctx) {
+     cudaStream_t stream = ctx.stream(ctx.device, 0);
+     ts_cuda_sync_const_cb(ctx.device, stream);
+     ts_cuda_init_oz3_carveout_once(ctx.device, stream);
++    (void) ctx.ts_fused_done_ctr(ctx.device, 0);
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11000)
+     if (ggml_cuda_ts_get_l2_pin_deltanet()) {
+         (void) ts_cuda_init_l2_limit_once(ctx.device);
+@@ -8558,6 +9624,103 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         return;
+     }
+ 
++    if (mode == GGML_TS_MOE_3GEAR_FUSED_T1) {
++        const ggml_tensor * w_gu_0   = dst->src[0];
++        const ggml_tensor * w_gu_1   = dst->src[1];
++        const ggml_tensor * w_dn_0   = dst->src[2];
++        const ggml_tensor * w_dn_1   = dst->src[3];
++        const ggml_tensor * exp_map  = dst->src[4];
++        const ggml_tensor * x_in     = dst->src[5];
++        const ggml_tensor * sel_exps = dst->src[6];
++        const ggml_tensor * weights  = dst->src[7];
++        const int32_t gid_ptq1       = ggml_get_op_params_i32(dst, 1);
++        const int32_t gid_ptq2       = ggml_get_op_params_i32(dst, 2);
++        const int32_t mask_word      = ggml_get_op_params_i32(dst, 3);
++        const int32_t present_mask   = mask_word & 0x3;
++        const int32_t arena_mask     = (mask_word >> 4) & 0x3;
++        const bool    has_rot_mid    = ((mask_word >> 8) & 1) != 0;
++        const ggml_tensor * rot_mid  = has_rot_mid ? dst->src[8] : nullptr;
++        const int32_t np_gu          = ggml_get_op_params_i32(dst, 4);
++        const int32_t np_dn          = ggml_get_op_params_i32(dst, 5);
++        const float   swiglu_limit   = ggml_get_op_params_f32(dst, 6);
++
++        const int64_t k_in   = x_in->ne[0];
++        const int64_t n_ff_e = w_gu_0->ne[1] / 2;
++        const int64_t d_out  = dst->ne[0];
++        const int64_t n_exp  = exp_map->ne[0];
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t rdim   = rot_mid ? rot_mid->ne[0] : 0;
++        if (k_used <= 0 || d_out <= 0) {
++            return;
++        }
++
++        auto resolve_ptr_f = [&](const ggml_tensor * t) -> const char * {
++            if (!t || !t->data) return nullptr;
++            ggml_backend_buffer_t b = t->view_src ? t->view_src->buffer : t->buffer;
++            if (b && ggml_backend_buffer_is_host(b)) {
++                return (const char *)ggml_cuda_ts_resolve_uva_ptr(t, ctx.device);
++            }
++            return (const char *)t->data;
++        };
++
++        const char * p_gu0 = resolve_ptr_f(w_gu_0);
++        const char * p_gu1 = resolve_ptr_f(w_gu_1);
++        const char * p_dn0 = resolve_ptr_f(w_dn_0);
++        const char * p_dn1 = resolve_ptr_f(w_dn_1);
++
++        const int    x_is_3d = (x_in->ne[2] == 1 && x_in->ne[1] > 1) ? 1 : 0;
++        const size_t sx1     = x_in->nb[1] / sizeof(float);
++        const size_t si0     = sel_exps->nb[0] / sizeof(int32_t);
++        const bool   w_is_3d = (weights->ne[0] == 1 && weights->ne[1] == k_used);
++        const size_t sw_slot = (w_is_3d ? weights->nb[1] : weights->nb[0]) / sizeof(float);
++        const int    exp_map_i32 = (exp_map->type == GGML_TYPE_I32) ? 1 : 0;
++        const bool   use_arena   = (arena_mask != 0) || (exp_map_i32 != 0);
++
++        ggml_cuda_pool_alloc<float> buf_mid(ctx.pool(), (size_t)k_used * (size_t)n_ff_e);
++
++        const int64_t blk_rows = (rdim == 256) ? 256 : 128;
++        const int64_t n_blks   = (n_ff_e + blk_rows - 1) / blk_rows;
++        const dim3 grid_gu((unsigned int)n_blks, (unsigned int)k_used, 1);
++        const dim3 grid_dn((unsigned int)((d_out + 7) / 8), 1, 1);
++        const dim3 block_f(32, 8, 1);
++        if (use_arena) {
++            k_ts_moe_ptq_gu_swiglu_t1<true><<<grid_gu, block_f, 0, stream>>>(
++                p_gu0, p_gu1, exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                rot_mid ? (const float *)rot_mid->data : nullptr, buf_mid.get(),
++                k_in, n_ff_e, n_exp, k_used, rdim, blk_rows, swiglu_limit,
++                w_gu_0->ne[2], w_gu_1->ne[2], np_gu,
++                w_gu_0->nb[1], w_gu_0->nb[2], w_gu_1->nb[1], w_gu_1->nb[2],
++                x_in->ne[1], x_is_3d, sx1, si0,
++                gid_ptq1, gid_ptq2, present_mask, arena_mask, exp_map_i32);
++            k_ts_moe_ptq_dn_reduce_t1<true><<<grid_dn, block_f, 0, stream>>>(
++                p_dn0, p_dn1, exp_map->data, buf_mid.get(), (const int32_t *)sel_exps->data,
++                (const float *)weights->data, (float *)dst->data,
++                n_ff_e, d_out, n_exp, k_used,
++                w_dn_0->ne[2], w_dn_1->ne[2], np_dn,
++                w_dn_0->nb[1], w_dn_0->nb[2], w_dn_1->nb[1], w_dn_1->nb[2],
++                si0, sw_slot,
++                gid_ptq1, gid_ptq2, present_mask, arena_mask, exp_map_i32);
++        } else {
++            k_ts_moe_ptq_gu_swiglu_t1<false><<<grid_gu, block_f, 0, stream>>>(
++                p_gu0, p_gu1, exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                rot_mid ? (const float *)rot_mid->data : nullptr, buf_mid.get(),
++                k_in, n_ff_e, n_exp, k_used, rdim, blk_rows, swiglu_limit,
++                w_gu_0->ne[2], w_gu_1->ne[2], 0,
++                w_gu_0->nb[1], w_gu_0->nb[2], w_gu_1->nb[1], w_gu_1->nb[2],
++                x_in->ne[1], x_is_3d, sx1, si0,
++                gid_ptq1, gid_ptq2, present_mask, 0, 0);
++            k_ts_moe_ptq_dn_reduce_t1<false><<<grid_dn, block_f, 0, stream>>>(
++                p_dn0, p_dn1, exp_map->data, buf_mid.get(), (const int32_t *)sel_exps->data,
++                (const float *)weights->data, (float *)dst->data,
++                n_ff_e, d_out, n_exp, k_used,
++                w_dn_0->ne[2], w_dn_1->ne[2], 0,
++                w_dn_0->nb[1], w_dn_0->nb[2], w_dn_1->nb[1], w_dn_1->nb[2],
++                si0, sw_slot,
++                gid_ptq1, gid_ptq2, present_mask, 0, 0);
++        }
++        return;
++    }
++
+     const ggml_tensor * w_tq1    = dst->src[0];
+     const ggml_tensor * w_lm9    = dst->src[1];
+     const ggml_tensor * w_lm16   = dst->src[2];
+@@ -9254,12 +10417,169 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             }
+         }
+ 
++        // Pascal (sm_61) zero-sync grouped PTQ MoE paths (opt-in, default OFF; support BOTH resident & HAS_ARENA!):
++        //   - --ts-cuda-pascal-dp4a:    TN=8, 4x-rate hardware __dp4a Ozaki-3 (~24-bit FP32-exact, rel_l2 ~ 4e-7)
++        //   - --ts-cuda-pascal-grouped: TN=4, bit-exact FP32 with 5 KB SMEM LUT (0 FP16, 0 F16 dequant VRAM)
++        const bool want_pascal_dp4a =
++            (ggml_ts_get_cuda_pascal_dp4a() != 0) && !ts_ptq_exact_fp32_enabled() &&
++            (n_tok >= 2) && (k_in >= 256) && (k_in % 256 == 0) && (n_exp <= 4096);
++        const bool want_pascal_grp =
++            (ggml_ts_get_cuda_pascal_grouped() != 0) && (n_tok >= 2) && (n_exp <= 4096);
++        if (want_pascal_dp4a || want_pascal_grp) {
++            const int x_is_3d = (x_in->ne[2] == n_tok) ? 1 : 0;
++            const bool x_shared_per_tok = (!x_is_3d) || (x_in->ne[1] == 1);
++            if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE || x_shared_per_tok) {
++                const int64_t n_pairs = k_used * n_tok;
++                const bool use_fused_bkt = (n_exp <= 512) && (n_tok <= 32);
++                const int64_t max_active = use_fused_bkt ? MIN(n_exp, n_pairs) : n_exp;
++                const int64_t na1    = a_tq1 ? a_tq1->ne[2] : 0;
++                const int64_t na2    = a_lm9 ? a_lm9->ne[2] : 0;
++                const size_t  nba1_1 = a_tq1 ? a_tq1->nb[1] : 0;
++                const size_t  nba1_2 = a_tq1 ? a_tq1->nb[2] : 0;
++                const size_t  nba2_1 = a_lm9 ? a_lm9->nb[1] : 0;
++                const size_t  nba2_2 = a_lm9 ? a_lm9->nb[2] : 0;
++
++                ggml_cuda_pool_alloc<int32_t> buf_offsets(ctx.pool(), (size_t)n_exp + 1);
++                ggml_cuda_pool_alloc<int32_t> buf_tok    (ctx.pool(), (size_t)n_pairs);
++                ggml_cuda_pool_alloc<int32_t> buf_slot   (ctx.pool(), (size_t)n_pairs);
++                ggml_cuda_pool_alloc<int32_t> buf_aux1   (ctx.pool(), (size_t)(use_fused_bkt ? max_active : n_exp));
++                ggml_cuda_pool_alloc<int32_t> buf_aux2   (ctx.pool(), (size_t)(use_fused_bkt ? 1 : n_exp));
++                const int32_t * active_ptr = nullptr;
++                if (use_fused_bkt) {
++                    active_ptr = buf_aux1.get();
++                    k_ts_moe_bucket_fused_small<<<1, 256, 0, stream>>>(
++                        (const int32_t *)sel_exps->data, buf_offsets.get(), buf_aux1.get(),
++                        buf_tok.get(), buf_slot.get(), k_used, n_tok, n_exp, max_active, si0, si1);
++                } else {
++                    CUDA_CHECK(cudaMemsetAsync(buf_aux1.get(), 0, (size_t)n_exp * sizeof(int32_t), stream));
++                    const unsigned int bgrid = (unsigned int)((n_pairs + 255) / 256);
++                    k_ts_moe_bucket_count<<<bgrid, 256, 0, stream>>>(
++                        (const int32_t *)sel_exps->data, buf_aux1.get(), k_used, n_tok, n_exp, si0, si1);
++                    k_ts_moe_bucket_prefix<<<1, 1, 0, stream>>>(buf_aux1.get(), buf_offsets.get(), buf_aux2.get(), n_exp);
++                    k_ts_moe_bucket_scatter<<<bgrid, 256, 0, stream>>>(
++                        (const int32_t *)sel_exps->data, buf_aux2.get(), buf_tok.get(), buf_slot.get(), k_used, n_tok, n_exp, si0, si1);
++                }
++
++                if (mode == GGML_TS_MOE_3GEAR_GATE_UP) {
++                    const int64_t slice_rows  = (present_mask & 1) ? w_tq1->ne[1] :
++                                                (present_mask & 2) ? w_lm9->ne[1] :
++                                                (arena_mask & 1)   ? a_tq1->ne[1] : a_lm9->ne[1];
++                    const int64_t n_gu_slices = exp_map->ne[1] - 1;
++                    const size_t sx_tok = x_is_3d ? sx2 : sx1;
++                    const size_t sd1 = dst->nb[1] / sizeof(float);
++                    const size_t sd2 = dst->nb[2] / sizeof(float);
++                    const dim3 grid_pg((unsigned int)((slice_rows + 3) / 4), (unsigned int)max_active, (unsigned int)n_gu_slices);
++                    const dim3 block_pg(32, 4, 1);
++
++                    if (want_pascal_dp4a) {
++                        const int64_t nb = k_in / 256;
++                        const int64_t total_blks = n_tok * nb;
++                        ggml_cuda_pool_alloc<int8_t> buf_oz_q(ctx.pool(), (size_t)total_blks * 3 * 256);
++                        ggml_cuda_pool_alloc<float>  buf_oz_s(ctx.pool(), (size_t)total_blks * 6);
++                        k_ts_quantize_ozaki3_linear_128<<<dim3((unsigned int)((total_blks + 3) / 4), 1, 1), dim3(32, 4, 1), 0, stream>>>(
++                            (const float *)x_in->data, buf_oz_q.get(), buf_oz_s.get(), nb, 1, total_blks, 0, sx_tok);
++                        if (is_resident_i16) {
++                            k_ts_moe_ptq_grouped_dp4a_oz3<false, false><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, nullptr, nullptr, exp_map->data,
++                                buf_oz_q.get(), buf_oz_s.get(), buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
++                                k_in, slice_rows, 0, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                                sd1, sd2, gid_tq1, gid_lm9, present_mask, 0, 0);
++                        } else {
++                            k_ts_moe_ptq_grouped_dp4a_oz3<true, false><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr, exp_map->data,
++                                buf_oz_q.get(), buf_oz_s.get(), buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
++                                k_in, slice_rows, 0, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], nba1_1, nba1_2, nba2_1, nba2_2,
++                                sd1, sd2, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                        }
++                    } else {
++                        if (is_resident_i16) {
++                            k_ts_moe_ptq_grouped_f32<false, false><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, nullptr, nullptr, exp_map->data,
++                                (const float *)x_in->data, buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
++                                k_in, slice_rows, 0, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                                sx_tok, 0, sd1, sd2, gid_tq1, gid_lm9, present_mask, 0, 0);
++                        } else {
++                            k_ts_moe_ptq_grouped_f32<true, false><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr, exp_map->data,
++                                (const float *)x_in->data, buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), (float *)dst->data,
++                                k_in, slice_rows, 0, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], nba1_1, nba1_2, nba2_1, nba2_2,
++                                sx_tok, 0, sd1, sd2, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                        }
++                    }
++                    return;
++                }
++
++                if (mode == GGML_TS_MOE_3GEAR_DOWN_REDUCE) {
++                    const ggml_tensor * weights = dst->src[6];
++                    const bool w_is_3d = (weights->ne[0] == 1 && weights->ne[1] == k_used);
++                    const size_t sw_slot = (w_is_3d ? weights->nb[1] : weights->nb[0]) / sizeof(float);
++                    const size_t sw_tok  = (w_is_3d ? weights->nb[2] : weights->nb[1]) / sizeof(float);
++                    const size_t sd1     = dst->nb[1] / sizeof(float);
++                    const int64_t dn_map_off = (exp_map->ne[1] - 1) * n_exp;
++                    ggml_cuda_pool_alloc<float> buf_ytmp(ctx.pool(), (size_t)n_pairs * (size_t)n_out);
++                    const dim3 grid_pg((unsigned int)((n_out + 3) / 4), (unsigned int)max_active, 1);
++                    const dim3 block_pg(32, 4, 1);
++
++                    if (want_pascal_dp4a) {
++                        const int64_t nb = k_in / 256;
++                        const int64_t total_blks = n_pairs * nb;
++                        ggml_cuda_pool_alloc<int8_t> buf_oz_q(ctx.pool(), (size_t)total_blks * 3 * 256);
++                        ggml_cuda_pool_alloc<float>  buf_oz_s(ctx.pool(), (size_t)total_blks * 6);
++                        k_ts_quantize_ozaki3_linear_128<<<dim3((unsigned int)((total_blks + 3) / 4), 1, 1), dim3(32, 4, 1), 0, stream>>>(
++                            (const float *)x_in->data, buf_oz_q.get(), buf_oz_s.get(), nb, k_used, total_blks, sx1, sx2);
++                        if (is_resident_i16) {
++                            k_ts_moe_ptq_grouped_dp4a_oz3<false, true><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, nullptr, nullptr, exp_map->data,
++                                buf_oz_q.get(), buf_oz_s.get(), buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
++                                k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                                0, 0, gid_tq1, gid_lm9, present_mask, 0, 0);
++                        } else {
++                            k_ts_moe_ptq_grouped_dp4a_oz3<true, true><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr, exp_map->data,
++                                buf_oz_q.get(), buf_oz_s.get(), buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
++                                k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], nba1_1, nba1_2, nba2_1, nba2_2,
++                                0, 0, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                        }
++                    } else {
++                        if (is_resident_i16) {
++                            k_ts_moe_ptq_grouped_f32<false, true><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, nullptr, nullptr, exp_map->data,
++                                (const float *)x_in->data, buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
++                                k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                                sx1, sx2, 0, 0, gid_tq1, gid_lm9, present_mask, 0, 0);
++                        } else {
++                            k_ts_moe_ptq_grouped_f32<true, true><<<grid_pg, block_pg, 0, stream>>>(
++                                w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr, exp_map->data,
++                                (const float *)x_in->data, buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
++                                k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                                w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], nba1_1, nba1_2, nba2_1, nba2_2,
++                                sx1, sx2, 0, 0, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                        }
++                    }
++                    const int64_t red_elems = ((n_out & 3) == 0 && (sd1 & 3) == 0) ? (n_out / 4) : n_out;
++                    k_ts_moe_reduce_k_order<<<dim3((unsigned int)((red_elems + 255) / 256), (unsigned int)n_tok, 1), 256, 0, stream>>>(
++                        buf_ytmp.get(), (const int32_t *)sel_exps->data, (const float *)weights->data,
++                        (float *)dst->data, n_out, n_exp, k_used, n_tok, si0, si1, sw_slot, sw_tok, sd1);
++                    return;
++                }
++            }
++        }
++
+         const bool is_vram_f16_ok =
+             is_resident_i16 &&
+             (!(present_mask & 1) || w_tq1_ptr == (const char *)w_tq1->data) &&
+             (!(present_mask & 2) || w_lm9_ptr == (const char *)w_lm9->data);
+         if (n_tok <= ts_ptq_moe_mmv_max_t() || !is_vram_f16_ok) {
+             constexpr int NW = 4;
++            const bool use_pas_lut = (ggml_ts_get_cuda_pascal_lut() != 0);
++            const size_t lut_smem  = 0; // Zero-SMEM IEEE-754 bit-trick decoder needs 0 B SMEM!
+             const int64_t na1    = a_tq1 ? a_tq1->ne[2] : 0;
+             const int64_t na2    = a_lm9 ? a_lm9->ne[2] : 0;
+             const size_t  nba1_1 = a_tq1 ? a_tq1->nb[1] : 0;
+@@ -9279,26 +10599,51 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)MIN(n_tok,  (int64_t)UINT16_MAX));
+                 const dim3 block_dims(32, NW, 1);
+                 if (is_resident_i16) {
+-                    k_ts_moe_ptq_gate_up<false><<<grid_dims, block_dims, 0, stream>>>(
+-                        w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
+-                        exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+-                        (float *)dst->data,
+-                        k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+-                        w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
+-                        w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
+-                        x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
+-                        gid_tq1, gid_lm9, present_mask, 0, 0);
++                    if (use_pas_lut) {
++                        k_ts_moe_ptq_gate_up<false, true><<<grid_dims, block_dims, lut_smem, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            (float *)dst->data,
++                            k_in, n_out, slice_rows, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                            x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
++                            gid_tq1, gid_lm9, present_mask, 0, 0);
++                    } else {
++                        k_ts_moe_ptq_gate_up<false, false><<<grid_dims, block_dims, 0, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            (float *)dst->data,
++                            k_in, n_out, slice_rows, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                            x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
++                            gid_tq1, gid_lm9, present_mask, 0, 0);
++                    }
+                 } else {
+-                    k_ts_moe_ptq_gate_up<true><<<grid_dims, block_dims, 0, stream>>>(
+-                        w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
+-                        exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+-                        (float *)dst->data,
+-                        k_in, n_out, slice_rows, n_exp, k_used, n_tok,
+-                        w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
+-                        w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
+-                        nba1_1, nba1_2, nba2_1, nba2_2,
+-                        x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
+-                        gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    if (use_pas_lut) {
++                        k_ts_moe_ptq_gate_up<true, true><<<grid_dims, block_dims, lut_smem, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            (float *)dst->data,
++                            k_in, n_out, slice_rows, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
++                            nba1_1, nba1_2, nba2_1, nba2_2,
++                            x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
++                            gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    } else {
++                        k_ts_moe_ptq_gate_up<true, false><<<grid_dims, block_dims, 0, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            (float *)dst->data,
++                            k_in, n_out, slice_rows, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
++                            nba1_1, nba1_2, nba2_1, nba2_2,
++                            x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, sd1, sd2,
++                            gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    }
+                 }
+                 return;
+             }
+@@ -9317,24 +10662,47 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+                     (unsigned int)MIN(n_tok,  (int64_t)UINT16_MAX));
+                 const dim3 block_dn(32, NW, 1);
+                 if (is_resident_i16) {
+-                    k_ts_moe_ptq_down_slots<false><<<grid_dn, block_dn, 0, stream>>>(
+-                        w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
+-                        exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+-                        buf_ytmp.get(),
+-                        k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
+-                        w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
+-                        w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
+-                        sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, 0, 0);
++                    if (use_pas_lut) {
++                        k_ts_moe_ptq_down_slots<false, true><<<grid_dn, block_dn, lut_smem, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            buf_ytmp.get(),
++                            k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                            sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, 0, 0);
++                    } else {
++                        k_ts_moe_ptq_down_slots<false, false><<<grid_dn, block_dn, 0, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            buf_ytmp.get(),
++                            k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], 0, 0, 0, 0,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                            sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, 0, 0);
++                    }
+                 } else {
+-                    k_ts_moe_ptq_down_slots<true><<<grid_dn, block_dn, 0, stream>>>(
+-                        w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
+-                        exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
+-                        buf_ytmp.get(),
+-                        k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
+-                        w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
+-                        w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
+-                        nba1_1, nba1_2, nba2_1, nba2_2,
+-                        sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    if (use_pas_lut) {
++                        k_ts_moe_ptq_down_slots<true, true><<<grid_dn, block_dn, lut_smem, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            buf_ytmp.get(),
++                            k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
++                            nba1_1, nba1_2, nba2_1, nba2_2,
++                            sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    } else {
++                        k_ts_moe_ptq_down_slots<true, false><<<grid_dn, block_dn, 0, stream>>>(
++                            w_tq1_ptr, w_lm9_ptr, a_tq1_ptr, a_lm9_ptr,
++                            exp_map->data, (const float *)x_in->data, (const int32_t *)sel_exps->data,
++                            buf_ytmp.get(),
++                            k_in, n_out, dn_map_off, n_exp, k_used, n_tok,
++                            w_tq1->ne[2], w_lm9->ne[2], na1, na2, np_tq1, np_lm9,
++                            w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2],
++                            nba1_1, nba1_2, nba2_1, nba2_2,
++                            sx1, sx2, si0, si1, gid_tq1, gid_lm9, present_mask, arena_mask, exp_map_i32);
++                    }
+                 }
+ 
+                 const int64_t red_elems = ((n_out & 3) == 0 && (sd1 & 3) == 0) ? (n_out / 4) : n_out;
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 538a4d5..ad27ec4 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -2545,19 +2545,35 @@ static volatile LONG g_ts_l2_pin_override     = -1;
+ static volatile LONG g_ts_l2_pin_env_cache    = -1;
+ static volatile LONG g_ts_metal_res_override  = -1;
+ static volatile LONG g_ts_metal_res_env_cache = -1;
+-static volatile LONG g_ts_moe_3gear_override  = -1;
+-static volatile LONG g_ts_moe_3gear_env_cache = -1;
++static volatile LONG g_ts_moe_3gear_override      = -1;
++static volatile LONG g_ts_moe_3gear_env_cache     = -1;
++static volatile LONG g_ts_cuda_pas_lut_override   = -1;
++static volatile LONG g_ts_cuda_pas_lut_env_cache  = -1;
++static volatile LONG g_ts_cuda_fused_override     = -1;
++static volatile LONG g_ts_cuda_fused_env_cache    = -1;
++static volatile LONG g_ts_cuda_pas_grp_override   = -1;
++static volatile LONG g_ts_cuda_pas_grp_env_cache  = -1;
++static volatile LONG g_ts_cuda_pas_dp4a_override  = -1;
++static volatile LONG g_ts_cuda_pas_dp4a_env_cache = -1;
+ static inline int ts_atomic_load_i32(volatile LONG * p) { return (int) InterlockedCompareExchange(p, 0, 0); }
+ static inline void ts_atomic_store_i32(volatile LONG * p, int v) { InterlockedExchange(p, (LONG) v); }
+ #else
+-static int g_ts_fast_int8_override  = -1;
+-static int g_ts_fast_int8_env_cache = -1;
+-static int g_ts_l2_pin_override     = -1;
+-static int g_ts_l2_pin_env_cache    = -1;
+-static int g_ts_metal_res_override  = -1;
+-static int g_ts_metal_res_env_cache = -1;
+-static int g_ts_moe_3gear_override  = -1;
+-static int g_ts_moe_3gear_env_cache = -1;
++static int g_ts_fast_int8_override      = -1;
++static int g_ts_fast_int8_env_cache     = -1;
++static int g_ts_l2_pin_override         = -1;
++static int g_ts_l2_pin_env_cache        = -1;
++static int g_ts_metal_res_override      = -1;
++static int g_ts_metal_res_env_cache     = -1;
++static int g_ts_moe_3gear_override      = -1;
++static int g_ts_moe_3gear_env_cache     = -1;
++static int g_ts_cuda_pas_lut_override   = -1;
++static int g_ts_cuda_pas_lut_env_cache  = -1;
++static int g_ts_cuda_fused_override     = -1;
++static int g_ts_cuda_fused_env_cache    = -1;
++static int g_ts_cuda_pas_grp_override   = -1;
++static int g_ts_cuda_pas_grp_env_cache  = -1;
++static int g_ts_cuda_pas_dp4a_override  = -1;
++static int g_ts_cuda_pas_dp4a_env_cache = -1;
+ static inline int ts_atomic_load_i32(const int * p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+ static inline void ts_atomic_store_i32(int * p, int v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+ #endif
+@@ -2709,6 +2725,70 @@ bool ggml_ts_moe_3gear_enabled(void) {
+     return cached != 0;
+ }
+ 
++void ggml_ts_set_cuda_pascal_lut(int mode) {
++    ts_atomic_store_i32(&g_ts_cuda_pas_lut_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_cuda_pascal_lut(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_cuda_pas_lut_override);
++    if (ov >= 0) return ov;
++    int cached = ts_atomic_load_i32(&g_ts_cuda_pas_lut_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_CUDA_PASCAL_LUT");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_cuda_pas_lut_env_cache, cached);
++    }
++    return cached;
++}
++
++void ggml_ts_set_cuda_fused_moe(int mode) {
++    ts_atomic_store_i32(&g_ts_cuda_fused_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_cuda_fused_moe(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_cuda_fused_override);
++    if (ov >= 0) return ov;
++    int cached = ts_atomic_load_i32(&g_ts_cuda_fused_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_CUDA_PTQ_FUSED_LAYER");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_cuda_fused_env_cache, cached);
++    }
++    return cached;
++}
++
++void ggml_ts_set_cuda_pascal_grouped(int mode) {
++    ts_atomic_store_i32(&g_ts_cuda_pas_grp_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_cuda_pascal_grouped(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_cuda_pas_grp_override);
++    if (ov >= 0) return ov;
++    int cached = ts_atomic_load_i32(&g_ts_cuda_pas_grp_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_CUDA_PASCAL_GROUPED");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_cuda_pas_grp_env_cache, cached);
++    }
++    return cached;
++}
++
++void ggml_ts_set_cuda_pascal_dp4a(int mode) {
++    ts_atomic_store_i32(&g_ts_cuda_pas_dp4a_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_cuda_pascal_dp4a(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_cuda_pas_dp4a_override);
++    if (ov >= 0) return ov;
++    int cached = ts_atomic_load_i32(&g_ts_cuda_pas_dp4a_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_CUDA_PASCAL_DP4A");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_cuda_pas_dp4a_env_cache, cached);
++    }
++    return cached;
++}
++
+ static inline uint16_t ggml_ts_lm9_pack5(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
+     const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
+                        (uint32_t)d3 * 9u + (uint32_t)d4;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index a330259..d1f98ee 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7118,6 +7118,83 @@ struct ggml_tensor * ggml_ts_moe_3gear_swiglu_r256(
+     return ggml_ts_moe_3gear_swiglu_r256_clamp(ctx, gate_up, rot_mid_signs, 0.0f);
+ }
+ 
++struct ggml_tensor * ggml_ts_moe_3gear_fused_t1_ex(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * w_gu_ptq1,
++        struct ggml_tensor  * w_gu_ptq2,
++        struct ggml_tensor  * w_dn_ptq1,
++        struct ggml_tensor  * w_dn_ptq2,
++        struct ggml_tensor  * a_gu_ptq1,
++        struct ggml_tensor  * a_gu_ptq2,
++        struct ggml_tensor  * a_dn_ptq1,
++        struct ggml_tensor  * a_dn_ptq2,
++        struct ggml_tensor  * exp_map,
++        struct ggml_tensor  * x_in,
++        struct ggml_tensor  * sel_exps,
++        struct ggml_tensor  * weights,
++        struct ggml_tensor  * rot_mid_signs,
++        int32_t               gid_ptq1,
++        int32_t               gid_ptq2,
++        int32_t               n_pinned_gu,
++        int32_t               n_pinned_dn,
++        float                 swiglu_limit) {
++    struct ggml_tensor * w_gu_any = w_gu_ptq1 ? w_gu_ptq1 : (w_gu_ptq2 ? w_gu_ptq2 : (a_gu_ptq1 ? a_gu_ptq1 : a_gu_ptq2));
++    struct ggml_tensor * w_dn_any = w_dn_ptq1 ? w_dn_ptq1 : (w_dn_ptq2 ? w_dn_ptq2 : (a_dn_ptq1 ? a_dn_ptq1 : a_dn_ptq2));
++    GGML_ASSERT(w_gu_any != NULL && w_dn_any != NULL);
++    GGML_ASSERT(exp_map != NULL && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && exp_map->ne[1] == 2);
++    GGML_ASSERT(x_in != NULL && x_in->type == GGML_TYPE_F32 && x_in->ne[0] == w_gu_any->ne[0]);
++    GGML_ASSERT(sel_exps != NULL && sel_exps->type == GGML_TYPE_I32 && sel_exps->ne[1] == 1);
++    GGML_ASSERT(weights != NULL && weights->type == GGML_TYPE_F32);
++    GGML_ASSERT(w_gu_any->ne[1] == 2 * w_dn_any->ne[0]);
++
++    int32_t present_mask = 0;
++    if (w_gu_ptq1 && w_dn_ptq1) present_mask |= 1;
++    if (w_gu_ptq2 && w_dn_ptq2) present_mask |= 2;
++    int32_t arena_mask = 0;
++    if (a_gu_ptq1 && a_dn_ptq1) arena_mask |= 1;
++    if (a_gu_ptq2 && a_dn_ptq2) arena_mask |= 2;
++    GGML_ASSERT((present_mask | arena_mask) != 0);
++
++    const int64_t d_out = w_dn_any->ne[1];
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, 1);
++    result->op = GGML_OP_TS_MOE_3GEAR;
++    if (arena_mask != 0) {
++        // Single-gear with arena (e.g. twinplane Qwen4 TS_PTQ2_0 under --ts-cold-tier ram-cache / gguf / tses)
++        GGML_ASSERT(((present_mask | arena_mask) == 1) || ((present_mask | arena_mask) == 2));
++        const bool is_p2 = ((present_mask | arena_mask) == 2);
++        struct ggml_tensor * wp_gu = is_p2 ? w_gu_ptq2 : w_gu_ptq1;
++        struct ggml_tensor * wa_gu = is_p2 ? a_gu_ptq2 : a_gu_ptq1;
++        struct ggml_tensor * wp_dn = is_p2 ? w_dn_ptq2 : w_dn_ptq1;
++        struct ggml_tensor * wa_dn = is_p2 ? a_dn_ptq2 : a_dn_ptq1;
++        result->src[0] = wp_gu ? wp_gu : wa_gu;
++        result->src[1] = wa_gu;
++        result->src[2] = wp_dn ? wp_dn : wa_dn;
++        result->src[3] = wa_dn;
++    } else {
++        // Resident dual-gear (PTQ1 + PTQ2) or resident single-gear
++        result->src[0] = w_gu_ptq1 ? w_gu_ptq1 : w_gu_any;
++        result->src[1] = w_gu_ptq2 ? w_gu_ptq2 : w_gu_any;
++        result->src[2] = w_dn_ptq1 ? w_dn_ptq1 : w_dn_any;
++        result->src[3] = w_dn_ptq2 ? w_dn_ptq2 : w_dn_any;
++    }
++    result->src[4] = exp_map;
++    result->src[5] = x_in;
++    result->src[6] = sel_exps;
++    result->src[7] = weights;
++    result->src[8] = rot_mid_signs;
++    result->src[9] = NULL;
++
++    const int32_t has_rot_mid = (rot_mid_signs != NULL) ? 1 : 0;
++    ggml_set_op_params_i32(result, 0, GGML_TS_MOE_3GEAR_FUSED_T1);
++    ggml_set_op_params_i32(result, 1, gid_ptq1);
++    ggml_set_op_params_i32(result, 2, gid_ptq2);
++    ggml_set_op_params_i32(result, 3, present_mask | (arena_mask << 4) | (has_rot_mid << 8));
++    ggml_set_op_params_i32(result, 4, n_pinned_gu);
++    ggml_set_op_params_i32(result, 5, n_pinned_dn);
++    ggml_set_op_params_f32(result, 6, swiglu_limit);
++    return result;
++}
++
+ struct ggml_tensor * ggml_ts_svd_lmhead(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * w_exact,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 476264c..043bcad 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3212,6 +3212,96 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+ 
+     if (use_moe_3gear) {
+         ggml_tensor * cur_rot_c = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
++        ggml_tensor * wgt_c     = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
++
++        // Opt-in single-launch fused T=1 PTQ MoE layer (`--ts-cuda-fused-moe` / TRITSPEED_CUDA_PTQ_FUSED_LAYER=1, default OFF):
++        // Fuses GATE_UP + SwiGLU + H128/H256 + DOWN + deterministic slot=0..K-1 REDUCE into ONE kernel launch per layer!
++        if (ggml_ts_get_cuda_fused_moe() != 0 &&
++            n_tokens_cur == 1 &&
++            heretic_hl == nullptr &&
++            exp_map_dev->ne[1] == 2 &&
++            w_gu_any->buffer != nullptr &&
++            layer.ffn_gate_up_exps_ts[2] == nullptr &&
++            layer.ffn_down_exps_ts[2] == nullptr &&
++            arena_gu[2] == nullptr &&
++            arena_dn[2] == nullptr) {
++            ggml_tensor * rot_mid_s = nullptr;
++            if (!model.ts.rot_mid_signs_f32.empty()) {
++                auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
++                rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
++                    ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
++            }
++            const int64_t n_ff_e_f = w_gu_any->ne[1] / 2;
++            const int64_t rdim_f   = rot_mid_s ? rot_mid_s->ne[0] : 0;
++            const int32_t pm_f = ((layer.ffn_gate_up_exps_ts[0] && layer.ffn_down_exps_ts[0]) ? 1 : 0) |
++                                 ((layer.ffn_gate_up_exps_ts[1] && layer.ffn_down_exps_ts[1]) ? 2 : 0);
++            const int32_t am_f = ((arena_gu[0] && arena_dn[0]) ? 1 : 0) |
++                                 ((arena_gu[1] && arena_dn[1]) ? 2 : 0);
++            const bool sym_gears =
++                (bool(layer.ffn_gate_up_exps_ts[0]) == bool(layer.ffn_down_exps_ts[0])) &&
++                (bool(layer.ffn_gate_up_exps_ts[1]) == bool(layer.ffn_down_exps_ts[1])) &&
++                (bool(arena_gu[0]) == bool(arena_dn[0])) &&
++                (bool(arena_gu[1]) == bool(arena_dn[1]));
++            const bool arena_shape_ok = sym_gears && ((am_f == 0) || ((pm_f | am_f) == 1) || ((pm_f | am_f) == 2));
++            const bool rdim_ok = (rdim_f == 0 || rdim_f == 128 || rdim_f == 256) &&
++                                 (rdim_f == 0 || (n_ff_e_f % rdim_f == 0));
++            const bool dims_ok = (w_gu_any->ne[0] <= 2048) && (n_ff_e_f <= 512) &&
++                                 (w_gu_any->ne[0] % 128 == 0) && (n_ff_e_f % 128 == 0);
++            if (arena_shape_ok && rdim_ok && dims_ok && (pm_f | am_f) != 0) {
++                ggml_backend_dev_t f_dev = ggml_backend_buft_get_device(layer_buft);
++                if (f_dev != nullptr && ggml_backend_dev_type(f_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                    const int active_g = ((pm_f | am_f) == 2) ? 1 : 0;
++                    ggml_tensor f_probe = {};
++                    f_probe.type  = GGML_TYPE_F32;
++                    f_probe.op    = GGML_OP_TS_MOE_3GEAR;
++                    f_probe.ne[0] = w_dn_any->ne[1];
++                    f_probe.ne[1] = 1;
++                    f_probe.ne[2] = 1;
++                    f_probe.ne[3] = 1;
++                    if (am_f != 0) {
++                        ggml_tensor * wp_gu = layer.ffn_gate_up_exps_ts[active_g];
++                        ggml_tensor * wa_gu = arena_gu[active_g];
++                        ggml_tensor * wp_dn = layer.ffn_down_exps_ts[active_g];
++                        ggml_tensor * wa_dn = arena_dn[active_g];
++                        f_probe.src[0] = wp_gu ? wp_gu : wa_gu;
++                        f_probe.src[1] = wa_gu;
++                        f_probe.src[2] = wp_dn ? wp_dn : wa_dn;
++                        f_probe.src[3] = wa_dn;
++                    } else {
++                        f_probe.src[0] = layer.ffn_gate_up_exps_ts[0] ? layer.ffn_gate_up_exps_ts[0] : w_gu_any;
++                        f_probe.src[1] = layer.ffn_gate_up_exps_ts[1] ? layer.ffn_gate_up_exps_ts[1] : w_gu_any;
++                        f_probe.src[2] = layer.ffn_down_exps_ts[0]    ? layer.ffn_down_exps_ts[0]    : w_dn_any;
++                        f_probe.src[3] = layer.ffn_down_exps_ts[1]    ? layer.ffn_down_exps_ts[1]    : w_dn_any;
++                    }
++                    f_probe.src[4] = exp_map_dev;
++                    f_probe.src[5] = cur_rot_c;
++                    f_probe.src[6] = sel_cont;
++                    f_probe.src[7] = wgt_c;
++                    f_probe.src[8] = rot_mid_s;
++                    f_probe.op_params[0] = GGML_TS_MOE_3GEAR_FUSED_T1;
++                    f_probe.op_params[1] = gid_tq1;
++                    f_probe.op_params[2] = gid_g1;
++                    f_probe.op_params[3] = pm_f | (am_f << 4) | ((rot_mid_s != nullptr ? 1 : 0) << 8);
++                    f_probe.op_params[4] = n_pinned_gu[active_g];
++                    f_probe.op_params[5] = n_pinned_dn[active_g];
++                    if (ggml_backend_dev_supports_op(f_dev, &f_probe)) {
++                        ggml_tensor * moe_out = ggml_ts_moe_3gear_fused_t1_ex(
++                            ctx0,
++                            layer.ffn_gate_up_exps_ts[0], layer.ffn_gate_up_exps_ts[1],
++                            layer.ffn_down_exps_ts[0],    layer.ffn_down_exps_ts[1],
++                            arena_gu[0],                  arena_gu[1],
++                            arena_dn[0],                  arena_dn[1],
++                            exp_map_dev, cur_rot_c, sel_cont, wgt_c, rot_mid_s,
++                            gid_tq1, gid_g1,
++                            n_pinned_gu[active_g], n_pinned_dn[active_g],
++                            swiglu_limit);
++                        cb(moe_out, "ffn_moe_out", il);
++                        return moe_out;
++                    }
++                }
++            }
++        }
++
+         ggml_tensor * gate_up = ggml_ts_moe_3gear_gate_up_ex(
+             ctx0,
+             layer.ffn_gate_up_exps_ts[0],
+@@ -3285,7 +3375,6 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         }
+ 
+         ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+-        ggml_tensor * wgt_c     = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+         if (heretic_hl == nullptr) {
+             ggml_tensor * moe_out = ggml_ts_moe_3gear_down_reduce_ex(
+                 ctx0,
+-- 
+2.56.0
+
