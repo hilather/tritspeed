@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for tritspeed-convert (MIT, tritspeed)."""
+from pathlib import Path
+import sys
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from ts_convert.convert import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
