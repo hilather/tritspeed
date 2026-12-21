@@ -1,19 +1,19 @@
-From c9283bbbb62966930f26aafa45ec7de49baf2b3f Mon Sep 17 00:00:00 2001
+From c4e0b77b00f3ef04ba9fc055cc2b539663c74f6d Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:44:07 -0500
-Subject: [PATCH 50/51] V2-41: Pascal sm_61 CUDA kernels (SMEM LUT,
- single-launch fused MoE, grouped FP32 & __dp4a)
+Subject: [PATCH] V2-41: Pascal sm_61 CUDA kernels (SMEM LUT, single-launch
+ fused MoE, grouped FP32 & __dp4a)
 
 ---
  common/arg.cpp                  |   28 +
  ggml/include/ggml.h             |   37 +
  ggml/src/ggml-cuda/common.cuh   |   17 +
  ggml/src/ggml-cuda/ggml-cuda.cu |    3 +
- ggml/src/ggml-cuda/ts-cuda.cu   | 1462 ++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ts-cuda.cu   | 1464 ++++++++++++++++++++++++++++++-
  ggml/src/ggml-quants.c          |  100 ++-
  ggml/src/ggml.c                 |   77 ++
  src/llama-graph.cpp             |   91 +-
- 8 files changed, 1757 insertions(+), 58 deletions(-)
+ 8 files changed, 1758 insertions(+), 59 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 8ce8ea3..62296d5 100644
@@ -162,7 +162,7 @@ index 19515ce..e6a689e 100644
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
          if (cublaslt_handles[i] != nullptr) {
 diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
-index 7146c2c..5f02c78 100644
+index 7146c2c..c7775e2 100644
 --- a/ggml/src/ggml-cuda/ts-cuda.cu
 +++ b/ggml/src/ggml-cuda/ts-cuda.cu
 @@ -2537,7 +2537,7 @@ static __device__ __forceinline__ float ts_ptq_dot_q_x5_raw(
@@ -192,6 +192,15 @@ index 7146c2c..5f02c78 100644
          const block_ts_tq2_0 * __restrict__ blk, half * __restrict__ yo, int lane, const uint32_t lut27) {
      const float2 dd = __half22float2(__ldg(reinterpret_cast<const __half2 *>(&blk->d1)));
      const float d1 = dd.x;
+@@ -6727,7 +6727,7 @@ static __device__ __forceinline__ void ts_ldmatrix_x4(
+ #endif
+ 
+ // Unpack 4 consecutive TQ1 bytes into 5 packed uint32_t (each holding 4 consecutive trits).
+-static __device__ __forceinline__ void ts_unpack4_bytes_i8(
++[[maybe_unused]] static __device__ __forceinline__ void ts_unpack4_bytes_i8(
+         uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3,
+         const ts_tq2_i8_lut_smem & lut,
+         uint32_t & p0, uint32_t & p1, uint32_t & p2, uint32_t & p3, uint32_t & p4) {
 @@ -7877,6 +7877,75 @@ bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
                 (gu->ne[0] % (2 * rdim) == 0) &&
                 (sg == nullptr || (sg->type == GGML_TYPE_F32 && ggml_is_contiguous(sg)));
