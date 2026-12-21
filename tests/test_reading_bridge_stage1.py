@@ -127,7 +127,7 @@ def _make_random_state(
             gdn_conv[il] = rng.standard_normal(
                 (spec.gdn_conv_tail, spec.gdn_conv_channels)
             ).astype(np.float32)
-            if include_ple_conv:
+            if include_ple_conv and il in spec.ple_layers:
                 ple_conv[il] = rng.standard_normal((32,)).astype(np.float32)
 
     return HybridReadingState(
@@ -269,8 +269,24 @@ class TestReadingBridgeStateIO(unittest.TestCase):
             np.testing.assert_allclose(rt_ggsq.attn_k[il], st.attn_k[il], atol=2e-3, rtol=2e-3)
             np.testing.assert_allclose(rt_ggsq.attn_v[il], st.attn_v[il], atol=2e-3, rtol=2e-3)
             np.testing.assert_allclose(rt_ggsq.idx_k[il], st.idx_k[il], atol=2e-3, rtol=2e-3)
-        for il in spec.gdn_layers:
+        self.assertEqual(set(rt_ggsq.ple_conv.keys()), set(spec.ple_layers))
+        for il in spec.ple_layers:
             self.assertTrue(np.array_equal(rt_ggsq.ple_conv[il], st.ple_conv[il]))
+
+        # 1b. Real Qwen4Exp llama_kv_cell_ext (12 bytes: int32 x, y, tok) round-trip + mem_idx!
+        raw_ext = serialize_llama_state(
+            st, container="ggsn", kv_type=GGML_TYPE_F16, v_trans=False, include_idx=True, has_cell_ext=True
+        )
+        raw_no_ext = serialize_llama_state(
+            st, container="ggsn", kv_type=GGML_TYPE_F16, v_trans=False, include_idx=True, has_cell_ext=False
+        )
+        # Exactly 12 bytes per cell in BOTH mem_attn and mem_idx sections -> 2 * 18 * 12 = 432 extra bytes!
+        self.assertEqual(len(raw_ext) - len(raw_no_ext), 2 * 18 * 12)
+        rt_ext = parse_llama_state(raw_ext, spec, has_ple_conv=True, has_idx_section=True, has_cell_ext=True)
+        self.assertIsNotNone(rt_ext.cell_ext)
+        assert rt_ext.cell_ext is not None
+        self.assertEqual(rt_ext.cell_ext.shape, (18, 3))
+        self.assertTrue(np.array_equal(rt_ext.cell_ext[:, 2], st.tokens))
 
         # 2. GGSN v11 + Q8_0 KV
         raw_q8 = serialize_llama_state(st, container="ggsn", kv_type=GGML_TYPE_Q8_0, v_trans=False, include_idx=False)
@@ -357,6 +373,22 @@ class TestReadingBridgeStage1Harness(unittest.TestCase):
         kl_pos = compute_next_token_kl(p_logits, q_logits, max_tokens=256)
         self.assertGreater(kl_pos["mean_kl_nats"], 0.01)
         self.assertGreaterEqual(kl_pos["p95_kl_nats"], kl_pos["p50_kl_nats"])
+
+        # Sparse top-K KL MUST align by token ID (not rank!): identical probs on disjoint IDs -> high KL, 0 top1!
+        lp_rank = np.log(np.array([[0.8, 0.15, 0.05], [0.7, 0.2, 0.1]], dtype=np.float32))
+        ids_ref = np.array([[10, 20, 30], [40, 50, 60]], dtype=np.int32)
+        ids_disjoint = np.array([[100, 200, 300], [400, 500, 600]], dtype=np.int32)
+        kl_same_sparse = compute_next_token_kl(
+            lp_rank, lp_rank, ref_token_ids=ids_ref, cand_token_ids=ids_ref
+        )
+        self.assertAlmostEqual(kl_same_sparse["mean_kl_nats"], 0.0, places=6)
+        self.assertEqual(kl_same_sparse["top1_agreement"], 1.0)
+
+        kl_diff_sparse = compute_next_token_kl(
+            lp_rank, lp_rank, ref_token_ids=ids_ref, cand_token_ids=ids_disjoint
+        )
+        self.assertGreater(kl_diff_sparse["mean_kl_nats"], 5.0)
+        self.assertEqual(kl_diff_sparse["top1_agreement"], 0.0)
 
     def test_transfer_vs_npu_reread_breakeven(self) -> None:
         # 243 MiB at 4,800 tokens: NPU re-read ~64s vs 100 MB/s transfer ~2.43s (~26x speedup)

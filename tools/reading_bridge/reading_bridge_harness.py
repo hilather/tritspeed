@@ -87,11 +87,11 @@ class ReadingEvalItem:
 class GenerationResult:
     answer_text: str
     answer_tokens: list[int]
-    # [T, V] log-probabilities over next-token distribution at each of the first <=256 answer steps
-    # (or sparse top-K dicts converted to aligned dense vectors during KL computation).
-    next_token_logprobs: np.ndarray  # float32 [T, V]
+    # [T, V] dense log-probabilities OR [T, K] sparse top-K log-probabilities paired with `next_token_top_ids`.
+    next_token_logprobs: np.ndarray  # float32 [T, V] or [T, K]
     ttft_ms: float
     timings_ms: dict[str, float] = field(default_factory=dict)
+    next_token_top_ids: np.ndarray | None = None  # optional int32 [T, K] token IDs for sparse top-K KL alignment
 
 
 # ---------------------------------------------------------------------------
@@ -136,11 +136,17 @@ def compute_next_token_kl(
     ref_logprobs: np.ndarray,
     cand_logprobs: np.ndarray,
     max_tokens: int = 256,
+    *,
+    ref_token_ids: np.ndarray | None = None,
+    cand_token_ids: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Compute forward KL(P_ref || P_cand) in nats over the first `max_tokens` answer positions.
 
-    Inputs are float32/float64 arrays of shape `[T, V]` containing log-probabilities (normalized
-    defensively via log-softmax so slight rounding never yields negative KL).
+    Supports both:
+      - Dense aligned arrays (`ref_token_ids is None and cand_token_ids is None`): `[T, V]` log-probs.
+      - Sparse top-K arrays (`ref_token_ids` and `cand_token_ids` of shape `[T, K]`): aligns distributions
+        by actual token ID per step with residual tail probability mass so differing token predictions
+        cannot falsely appear identical by rank!
     """
     t = min(int(ref_logprobs.shape[0]), int(cand_logprobs.shape[0]), int(max_tokens))
     if t <= 0:
@@ -152,6 +158,69 @@ def compute_next_token_kl(
             "max_kl_nats": 0.0,
             "top1_agreement": 1.0,
         }
+
+    if ref_token_ids is not None or cand_token_ids is not None:
+        if ref_token_ids is None or cand_token_ids is None:
+            raise ValueError("Both ref_token_ids and cand_token_ids must be provided for sparse KL")
+        kl_list: list[float] = []
+        top1_hits = 0
+        eps = 1e-12
+        for i in range(t):
+            r_ids = np.asarray(ref_token_ids[i], dtype=np.int64)
+            c_ids = np.asarray(cand_token_ids[i], dtype=np.int64)
+            r_lp = np.asarray(ref_logprobs[i], dtype=np.float64)
+            c_lp = np.asarray(cand_logprobs[i], dtype=np.float64)
+
+            r_valid = r_ids >= 0
+            c_valid = c_ids >= 0
+            r_map = {int(tid): float(np.exp(lp)) for tid, lp in zip(r_ids[r_valid], r_lp[r_valid])}
+            c_map = {int(tid): float(np.exp(lp)) for tid, lp in zip(c_ids[c_valid], c_lp[c_valid])}
+            if not r_map or not c_map:
+                kl_list.append(0.0)
+                continue
+
+            r_top1 = max(r_map.items(), key=lambda kv: kv[1])[0]
+            c_top1 = max(c_map.items(), key=lambda kv: kv[1])[0]
+            if r_top1 == c_top1:
+                top1_hits += 1
+
+            # Normalize probabilities cleanly while preserving residual tail mass if top-K sums < 1
+            r_sum = sum(r_map.values())
+            c_sum = sum(c_map.values())
+            if r_sum > 1.0:
+                r_map = {k: v / r_sum for k, v in r_map.items()}
+                r_tail = 0.0
+            else:
+                r_tail = max(0.0, 1.0 - r_sum)
+            if c_sum > 1.0:
+                c_map = {k: v / c_sum for k, v in c_map.items()}
+                c_tail = 0.0
+            else:
+                c_tail = max(0.0, 1.0 - c_sum)
+
+            # Distribute cand's residual tail across unseen ref tokens (bounded away from 0 by eps)
+            unseen_in_c = [tid for tid in r_map if tid not in c_map]
+            c_fallback = max(eps, (c_tail / max(len(unseen_in_c) + 1, 1)) if c_tail > 0.0 else eps)
+            # Re-normalize aligned distribution over union + shared tail bucket
+            union_ids = sorted(set(r_map.keys()) | set(c_map.keys()))
+            p_vec = np.array([r_map.get(tid, 0.0) for tid in union_ids] + [r_tail], dtype=np.float64)
+            q_vec = np.array([c_map.get(tid, c_fallback) for tid in union_ids] + [max(c_tail, eps)], dtype=np.float64)
+            p_vec = p_vec / max(float(p_vec.sum()), eps)
+            q_vec = q_vec / max(float(q_vec.sum()), eps)
+            nz = p_vec > 0.0
+            kl_i = float(np.sum(p_vec[nz] * (np.log(p_vec[nz]) - np.log(np.maximum(q_vec[nz], eps)))))
+            kl_list.append(max(0.0, kl_i))
+
+        kl_arr = np.asarray(kl_list, dtype=np.float64)
+        return {
+            "n_tokens": t,
+            "mean_kl_nats": float(np.mean(kl_arr)),
+            "p50_kl_nats": float(np.percentile(kl_arr, 50)),
+            "p95_kl_nats": float(np.percentile(kl_arr, 95)),
+            "max_kl_nats": float(np.max(kl_arr)),
+            "top1_agreement": float(top1_hits / float(t)),
+        }
+
     p_log = np.asarray(ref_logprobs[:t], dtype=np.float64)
     q_log = np.asarray(cand_logprobs[:t], dtype=np.float64)
     # Normalize log-probs safely
@@ -557,16 +626,21 @@ class LlamaServerBackend:
         probs_raw = res.get("completion_probabilities", [])
         ans_toks: list[int] = []
         lp_rows: list[np.ndarray] = []
+        id_rows: list[np.ndarray] = []
         for step in probs_raw[:max_new_tokens]:
             top = step.get("probs", [])
             if top:
                 ans_toks.append(int(top[0].get("id", 0)))
                 row = np.full((self.n_probs,), -20.0, dtype=np.float32)
+                ids = np.full((self.n_probs,), -1, dtype=np.int32)
                 for j, entry in enumerate(top[: self.n_probs]):
                     p = max(float(entry.get("prob", 1e-9)), 1e-9)
                     row[j] = math.log(p)
+                    ids[j] = int(entry.get("id", -1))
                 lp_rows.append(row)
+                id_rows.append(ids)
         lp_arr = np.stack(lp_rows, axis=0) if lp_rows else np.zeros((0, self.n_probs), dtype=np.float32)
+        id_arr = np.stack(id_rows, axis=0) if id_rows else np.zeros((0, self.n_probs), dtype=np.int32)
         total_ms = (time.perf_counter() - t0) * 1000.0
         return GenerationResult(
             answer_text=content,
@@ -574,6 +648,7 @@ class LlamaServerBackend:
             next_token_logprobs=lp_arr,
             ttft_ms=total_ms,
             timings_ms={"load_ms": load_ms, "decode_first_tok_ms": max(0.0, total_ms - load_ms)},
+            next_token_top_ids=id_arr,
         )
 
 
@@ -779,7 +854,11 @@ def run_direction_experiment(
                 raise ValueError(f"Unknown Stage 1 condition: {cond}")
 
             kl_stats = compute_next_token_kl(
-                ref_res.next_token_logprobs, res.next_token_logprobs, max_tokens=cfg.kl_tokens
+                ref_res.next_token_logprobs,
+                res.next_token_logprobs,
+                max_tokens=cfg.kl_tokens,
+                ref_token_ids=ref_res.next_token_top_ids,
+                cand_token_ids=res.next_token_top_ids,
             )
             agree = answer_exact_agreement(res.answer_text, ref_res.answer_text)
             f1 = answer_token_f1(res.answer_text, ref_res.answer_text)
@@ -963,6 +1042,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conv.add_argument("--target-sig", type=lambda x: int(x, 0), default=0)
     p_conv.add_argument("--target-shape", type=lambda x: int(x, 0), default=0)
     p_conv.add_argument("--has-mtp", action="store_true")
+    p_conv.add_argument("--has-ple-conv", action="store_true")
+    p_conv.add_argument("--has-cell-ext", action="store_true")
     p_conv.add_argument("--container", choices=("ggsn", "ggsq"), default="ggsn")
 
     p_drift = sub.add_parser("profile-drift", help="Compute per-layer KV & GDN drift between two saved state files")
@@ -984,9 +1065,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_sig=args.target_sig,
                 target_shape=args.target_shape,
                 has_mtp=args.has_mtp,
+                has_ple_conv=args.has_ple_conv,
+                has_cell_ext=args.has_cell_ext,
             )
         else:
-            rep = convert_tfstate1_file_to_llama(args.src, args.dst, spec, container=args.container)
+            rep = convert_tfstate1_file_to_llama(
+                args.src, args.dst, spec, container=args.container, has_cell_ext=args.has_cell_ext
+            )
         print(json.dumps(rep, indent=2))
         return 0
 

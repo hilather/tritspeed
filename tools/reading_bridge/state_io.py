@@ -249,10 +249,12 @@ class ModelStateSpec:
     hc_mult: int = 4
     ple_conv: int = 4
     ple_ngram: int = 3
+    ple_layers: tuple[int, ...] = (1,)
     gdn_undo_stride: int = 260
     indexer_n_head: int = 0
     indexer_head_size: int = 0
     v_head_reorder: bool = True
+    has_cell_ext: bool = False
 
     @property
     def full_attn_layers(self) -> tuple[int, ...]:
@@ -397,6 +399,7 @@ class HybridReadingState:
     idx_k: dict[int, np.ndarray] = field(default_factory=dict)
     idx_v: dict[int, np.ndarray] = field(default_factory=dict)
     positions: np.ndarray | None = None  # int32 [n_tokens]; defaults to arange(n_tokens)
+    cell_ext: np.ndarray | None = None   # int32 [n_tokens, 3] = (x, y, tok) for llama_kv_cell_ext
     # Optional Android TFSTATE1 auxiliary state (preserved on round-trip; zero-initialized when converting from llama.cpp)
     tf_header: TfState1Header | None = None
     tf_mtp_k: np.ndarray | None = None          # float32 [n_tokens, n_kv_heads, head_dim]
@@ -426,6 +429,7 @@ class HybridReadingState:
             idx_k={k: np.array(v, copy=True) for k, v in self.idx_k.items()},
             idx_v={k: np.array(v, copy=True) for k, v in self.idx_v.items()},
             positions=None if self.positions is None else np.array(self.positions, copy=True),
+            cell_ext=None if self.cell_ext is None else np.array(self.cell_ext, copy=True),
             tf_header=None if self.tf_header is None else TfState1Header(**self.tf_header.__dict__),
             tf_mtp_k=None if self.tf_mtp_k is None else np.array(self.tf_mtp_k, copy=True),
             tf_mtp_v=None if self.tf_mtp_v is None else np.array(self.tf_mtp_v, copy=True),
@@ -748,6 +752,9 @@ def _write_llama_kv_section(
     seq_id: int,
     n_rot_k: int = 0,
     n_rot_v: int = 0,
+    has_cell_ext: bool = False,
+    cell_ext: np.ndarray | None = None,
+    tokens: np.ndarray | None = None,
 ) -> None:
     """Serialize a `llama_kv_cache::state_write` section (used by both `mem_attn` and `mem_idx`)."""
     n_stream = 1
@@ -756,12 +763,19 @@ def _write_llama_kv_section(
     if cell_count == 0:
         return
 
-    # state_write_meta
-    for p in positions:
-        if seq_id == -1:
-            buf.write(struct.pack("<iIi", int(p), 1, 0))
-        else:
-            buf.write(struct.pack("<iIi", int(p), 1, int(seq_id)))
+    # state_write_meta (matches llama-kv-cache.cpp:2572-2583: pos, n_seq_id, [ext: x,y,tok (12 B)], seq_ids[])
+    eff_sid = 0 if seq_id == -1 else int(seq_id)
+    for i, p in enumerate(positions):
+        buf.write(struct.pack("<iI", int(p), 1))
+        if has_cell_ext:
+            if cell_ext is not None and i < len(cell_ext):
+                ex_x, ex_y, ex_tok = int(cell_ext[i, 0]), int(cell_ext[i, 1]), int(cell_ext[i, 2])
+            else:
+                ex_x = 0
+                ex_y = 0
+                ex_tok = int(tokens[i]) if (tokens is not None and i < len(tokens)) else -1
+            buf.write(struct.pack("<iii", ex_x, ex_y, ex_tok))
+        buf.write(struct.pack("<i", eff_sid))
 
     # state_write_data
     buf.write(struct.pack("<IIII", 1 if v_trans else 0, len(layers), n_rot_k, n_rot_v))
@@ -807,24 +821,36 @@ def _read_llama_kv_section(
     if n_stream < 1:
         raise ValueError(f"Invalid llama_kv_cache n_stream={n_stream}")
     all_positions: list[int] = []
+    all_cell_ext: list[tuple[int, int, int]] = []
     k_out: dict[int, np.ndarray] = {}
     v_out: dict[int, np.ndarray] = {}
-    info: dict[str, Any] = {"n_stream": n_stream, "v_trans": False, "k_types": {}, "v_types": {}}
+    info: dict[str, Any] = {
+        "n_stream": n_stream,
+        "v_trans": False,
+        "has_cell_ext": bool(has_cell_ext),
+        "k_types": {},
+        "v_types": {},
+    }
 
     for s in range(n_stream):
         (cell_count,) = rd.unpack("<I")
         if cell_count == 0:
             continue
         pos_list: list[int] = []
+        ext_list: list[tuple[int, int, int]] = []
         for _ in range(cell_count):
             pos_val, n_seq_id = rd.unpack("<iI")
             pos_list.append(pos_val)
             if has_cell_ext:
-                rd.read(8)
+                # llama_kv_cell_ext (llama-kv-cells.h:45-52): {int32 x, int32 y, int32 tok} = 12 bytes
+                ex_x, ex_y, ex_tok = rd.unpack("<iii")
+                ext_list.append((ex_x, ex_y, ex_tok))
             if n_seq_id:
                 rd.read(4 * n_seq_id)
         if s == 0:
             all_positions = pos_list
+            if has_cell_ext:
+                all_cell_ext = ext_list
 
         v_trans_u, n_layer, n_rot_k, n_rot_v = rd.unpack("<IIII")
         v_trans = v_trans_u != 0
@@ -862,6 +888,8 @@ def _read_llama_kv_section(
                     if s == 0:
                         v_out[il] = np.ascontiguousarray(arr_t.T)
 
+    if all_cell_ext:
+        info["cell_ext"] = np.array(all_cell_ext, dtype=np.int32)
     return np.array(all_positions, dtype=np.int32), k_out, v_out, info
 
 
@@ -882,20 +910,30 @@ def parse_llama_state(
     spec: ModelStateSpec,
     *,
     has_ple_conv: bool = False,
+    ple_layers: Sequence[int] | None = None,
     has_idx_section: bool | None = None,
     idx_has_v: bool = False,
+    has_cell_ext: bool | None = None,
     rs_replay: bool = False,
 ) -> HybridReadingState:
     """Parse a `llama.cpp` Qwen4Exp state file (`GGSN` session v11 or `GGSQ` seq v4).
 
     Automatically handles:
       - `GGSN` (session file with `arch_str`) and `GGSQ` (sequence state file)
-      - `mem_attn` (`v_trans=0` or `v_trans=1`, F32/F16/BF16/Q8_0)
+      - `mem_attn` (`v_trans=0` or `v_trans=1`, F32/F16/BF16/Q8_0, optional 12-byte `llama_kv_cell_ext`)
       - `mem_recr` (`r_l` `[CH, conv_k-1]` FP32 -> canonical `[conv_k-1, CH]` + HF V-heads,
         `s_l` `[H_v, S_v, S_k]` FP32 -> **128×128 per-head transpose** to canonical `[H_v, S_k, S_v]` + HF V-heads,
-        optional `p_l` PLE conv rows)
+        optional `p_l` PLE conv rows on `ple_layers` — layer 1 only on Qwen4Exp)
       - Optional `mem_idx` (QSA indexer cache suffix)
     """
+    if rs_replay:
+        raise NotImplementedError(
+            "rs_replay=True with pending spk/spv/spgb replay tensors is not supported; "
+            "flush pending replay state before saving."
+        )
+    eff_cell_ext = spec.has_cell_ext if has_cell_ext is None else bool(has_cell_ext)
+    eff_ple_layers = set(spec.ple_layers if ple_layers is None else (int(x) for x in ple_layers))
+
     rd = _BinReader(data)
     magic, version = rd.unpack("<II")
     if magic == LLAMA_SESSION_MAGIC:
@@ -921,7 +959,9 @@ def parse_llama_state(
     gdn_layers = spec.gdn_layers
 
     # 1. mem_attn
-    positions, raw_k, raw_v, attn_info = _read_llama_kv_section(rd, full_layers, expect_v=True)
+    positions, raw_k, raw_v, attn_info = _read_llama_kv_section(
+        rd, full_layers, expect_v=True, has_cell_ext=eff_cell_ext
+    )
     n_cells = int(positions.shape[0])
     attn_k: dict[int, np.ndarray] = {}
     attn_v: dict[int, np.ndarray] = {}
@@ -937,8 +977,6 @@ def parse_llama_state(
         _rpos, r_n_seq = rd.unpack("<iI")
         if r_n_seq:
             rd.read(4 * r_n_seq)
-        if rs_replay:
-            rd.read(4)
 
     s_trans, n_layer_recr = rd.unpack("<II")
     if s_trans != 0:
@@ -971,7 +1009,7 @@ def parse_llama_state(
         else:
             gdn_conv[il] = np.zeros((spec.gdn_conv_tail, spec.gdn_conv_channels), dtype=np.float32)
 
-        if has_ple_conv:
+        if has_ple_conv and il in eff_ple_layers:
             (p_size_row,) = rd.unpack("<Q")
             raw_p = rd.read(recr_cells * p_size_row)
             if recr_cells > 0:
@@ -999,11 +1037,14 @@ def parse_llama_state(
     idx_v: dict[int, np.ndarray] = {}
     should_read_idx = (rd.remaining > 0) if has_idx_section is None else has_idx_section
     if should_read_idx and rd.remaining > 0:
-        _, idx_k, idx_v, _ = _read_llama_kv_section(rd, full_layers, expect_v=idx_has_v)
+        _, idx_k, idx_v, _ = _read_llama_kv_section(
+            rd, full_layers, expect_v=idx_has_v, has_cell_ext=eff_cell_ext
+        )
 
     if rd.remaining != 0:
         raise ValueError(f"llama.cpp state has {rd.remaining} unread trailing bytes")
 
+    cell_ext_arr = attn_info.pop("cell_ext", None)
     return HybridReadingState(
         spec=spec,
         tokens=tokens,
@@ -1015,6 +1056,7 @@ def parse_llama_state(
         idx_k=idx_k,
         idx_v=idx_v,
         positions=positions if n_cells > 0 else np.arange(len(tokens), dtype=np.int32),
+        cell_ext=cell_ext_arr,
         meta={
             "source_format": fmt,
             "arch": arch_str,
@@ -1022,6 +1064,7 @@ def parse_llama_state(
             "attn_info": attn_info,
             "recr_cells": recr_cells,
             "has_idx": bool(idx_k),
+            "has_cell_ext": eff_cell_ext,
         },
     )
 
@@ -1033,6 +1076,7 @@ def serialize_llama_state(
     kv_type: int = GGML_TYPE_F16,
     v_trans: bool = False,
     include_idx: bool = True,
+    has_cell_ext: bool | None = None,
     recr_cells: int | None = None,
     seq_id: int = -1,
 ) -> bytes:
@@ -1042,9 +1086,15 @@ def serialize_llama_state(
       - GDN `S`: HF grouped `[H_v, S_k, S_v]` -> llama.cpp tiled `[H_v, S_v, S_k]` (128×128 transpose!)
       - GDN `conv`: `[conv_k - 1, CH]` -> `[CH, conv_k - 1]` FP32 with tiled V-heads
       - Full-attn KV: `[n_tokens, NKV, HD]` -> `kv_type` (F16 / BF16 / F32 / Q8_0), optional `v_trans`
+        and optional 12-byte `llama_kv_cell_ext` (`x, y, tok`)
       - Optional `mem_idx` suffix if present and `include_idx=True`
     """
     spec = state.spec
+    eff_cell_ext = (
+        (spec.has_cell_ext or state.cell_ext is not None)
+        if has_cell_ext is None
+        else bool(has_cell_ext)
+    )
     buf = io.BytesIO()
     n_tok = state.n_tokens
 
@@ -1079,7 +1129,18 @@ def serialize_llama_state(
         for il in full_layers
     }
     _write_llama_kv_section(
-        buf, full_layers, k_map, v_map, positions, k_type=kv_type, v_type=kv_type, v_trans=v_trans, seq_id=eff_seq_id
+        buf,
+        full_layers,
+        k_map,
+        v_map,
+        positions,
+        k_type=kv_type,
+        v_type=kv_type,
+        v_trans=v_trans,
+        seq_id=eff_seq_id,
+        has_cell_ext=eff_cell_ext,
+        cell_ext=state.cell_ext,
+        tokens=state.tokens,
     )
 
     # 2. mem_recr
@@ -1150,6 +1211,9 @@ def serialize_llama_state(
             v_type=kv_type,
             v_trans=False,
             seq_id=eff_seq_id,
+            has_cell_ext=eff_cell_ext,
+            cell_ext=state.cell_ext,
+            tokens=state.tokens,
         )
 
     return buf.getvalue()
@@ -1164,10 +1228,11 @@ def convert_llama_file_to_tfstate1(
     target_shape: int = 0,
     has_mtp: bool = False,
     has_ple_conv: bool = False,
+    has_cell_ext: bool | None = None,
 ) -> dict[str, Any]:
     """File-level converter: `llama.cpp` state (`GGSN`/`GGSQ`) -> PR #27 `TFSTATE1`."""
     raw = Path(src_path).read_bytes()
-    st = parse_llama_state(raw, spec, has_ple_conv=has_ple_conv)
+    st = parse_llama_state(raw, spec, has_ple_conv=has_ple_conv, has_cell_ext=has_cell_ext)
     out_bytes = serialize_tfstate1(st, sig=target_sig, shape=target_shape, has_mtp=has_mtp)
     out_p = Path(dst_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1192,11 +1257,14 @@ def convert_tfstate1_file_to_llama(
     container: str = "ggsn",
     kv_type: int = GGML_TYPE_F16,
     v_trans: bool = False,
+    has_cell_ext: bool | None = None,
 ) -> dict[str, Any]:
     """File-level converter: PR #27 `TFSTATE1` -> `llama.cpp` state (`GGSN`/`GGSQ`)."""
     raw = Path(src_path).read_bytes()
     st = parse_tfstate1(raw, spec)
-    out_bytes = serialize_llama_state(st, container=container, kv_type=kv_type, v_trans=v_trans)
+    out_bytes = serialize_llama_state(
+        st, container=container, kv_type=kv_type, v_trans=v_trans, has_cell_ext=has_cell_ext
+    )
     out_p = Path(dst_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_bytes(out_bytes)
@@ -1249,6 +1317,8 @@ def truncate_state_tail(state: HybridReadingState, drop_last_n: int) -> tuple[Hy
     out.tokens = np.array(state.tokens[:keep], copy=True)
     if out.positions is not None:
         out.positions = np.array(out.positions[:keep], copy=True)
+    if out.cell_ext is not None:
+        out.cell_ext = np.array(out.cell_ext[:keep], copy=True)
     for il in list(out.attn_k):
         out.attn_k[il] = np.array(out.attn_k[il][:keep], copy=True)
     for il in list(out.attn_v):
