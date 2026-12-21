@@ -573,15 +573,41 @@ def export_lora_adapter(
                 f"{sorted(set(lora_out.keys()) ^ set(dense_expected.keys()))}"
             )
 
-        # Verify every adapted tensor exists in base GGUF with exact matching logical shape
-        for gname, dw_exp in sorted(dense_expected.items()):
+        # Verify every adapted tensor exists in base GGUF with exact matching logical shape.
+        # For pruned routers (`blk.N.ffn_gate_inp.weight`), automatically slice `lora_b` rows by `ffn_exp_keep`
+        # (or `tritspeed.expert_keep.N` KV) so zero-runtime-gather router LoRAs match pre-sliced routers.
+        import re as _re
+        _router_re = _re.compile(r"^blk\.(\d+)\.ffn_gate_inp\.weight$")
+        for gname in sorted(dense_expected.keys()):
+            dw_exp = dense_expected[gname]
             if gname not in base_gguf.tensor_map:
                 raise SystemExit(f"REFUSE: LoRA target {gname!r} not found in base GGUF {base_p}")
             base_sh = base_gguf.tensor_map[gname].shape_c
             if tuple(dw_exp.shape) != base_sh:
-                raise SystemExit(
-                    f"REFUSE: LoRA target {gname!r} delta shape {tuple(dw_exp.shape)} != base shape {base_sh}"
-                )
+                rm = _router_re.match(gname)
+                sliced_router = False
+                if rm is not None and len(base_sh) == 2 and dw_exp.shape[1] == base_sh[1]:
+                    li_r = int(rm.group(1))
+                    keep_arr: np.ndarray | None = None
+                    kp_name = f"blk.{li_r}.ffn_exp_keep"
+                    if kp_name in base_gguf.tensor_map:
+                        keep_arr = np.array(
+                            base_gguf.tensor_u8_view(kp_name).view("<i4"), dtype=np.int64, copy=True
+                        )
+                    else:
+                        kv_kp = base_gguf.kv_value(f"tritspeed.expert_keep.{li_r}")
+                        if kv_kp is not None:
+                            keep_arr = np.array(kv_kp, dtype=np.int64)
+                    if keep_arr is not None and keep_arr.size == base_sh[0] and int(np.max(keep_arr)) < dw_exp.shape[0]:
+                        k_t = torch.from_numpy(keep_arr)
+                        la_r, lb_r, sc_r = lora_out[gname]
+                        lora_out[gname] = (la_r, lb_r[k_t].contiguous(), sc_r)
+                        dense_expected[gname] = dw_exp[k_t].contiguous()
+                        sliced_router = True
+                if not sliced_router:
+                    raise SystemExit(
+                        f"REFUSE: LoRA target {gname!r} delta shape {tuple(dw_exp.shape)} != base shape {base_sh}"
+                    )
 
         # Pre-cast float64 algebraic parity check (verifies modify_tensors reorder on A/B == reorder on dense ΔW!)
         for gname in sorted(lora_out.keys()):

@@ -257,7 +257,7 @@ def test_52_pruned_experts(td: Path, check_bin: Path, eval_bin: Path) -> None:
         assert gi.tensor_map["blk.0.ffn_gate_inp.weight"].ggml_type == GGML_TYPE_Q8_0
         assert gi.tensor_map["blk.0.ffn_gate_inp.weight"].shape_c == (3, 256)
 
-    # Varying kept counts per layer -> MUST REFUSE cleanly (needs Part C-2 engine support)
+    # Varying kept counts per layer -> supported via Part C-2 blk.N.ffn_exp_keep (V2-45)
     pf_vary = td / "c52_vary.tsplanes.safetensors"
     write_plane_file(
         pf_vary,
@@ -265,12 +265,19 @@ def test_52_pruned_experts(td: Path, check_bin: Path, eval_bin: Path) -> None:
         weights,
         extra_tensors={"blk.0.keep": np.array([1, 0, 1, 1], dtype=np.uint8), "blk.1.keep": np.array([1, 0, 0, 1], dtype=np.uint8)},
     )
-    try:
-        pack_model(body, td / "c52_vary_out.gguf", planes_path=pf_vary, layout="split-gear",
-                   check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None)
-        raise AssertionError("expected refusal for varying kept counts")
-    except SystemExit as exc:
-        assert "REFUSE" in str(exc) and "vary" in str(exc)
+    out_vary = td / "c52_vary_out.gguf"
+    rep_vary = pack_model(
+        body, out_vary, planes_path=pf_vary, layout="split-gear",
+        check_bin=check_bin, eval_bin=eval_bin, check3_tokens=16, log=lambda *_: None,
+    )
+    assert rep_vary.summary["pruning"]["varying"] is True
+    assert rep_vary.summary["pruning"]["kept_by_layer"] == {"0": 3, "1": 2}
+    with GgufInput(out_vary) as gi:
+        assert gi.kv_value("qwen4exp.expert_count") == 4
+        assert gi.tensor_map["blk.0.ffn_exp_keep"].shape_c == (3,)
+        assert gi.tensor_map["blk.1.ffn_exp_keep"].shape_c == (2,)
+        assert gi.tensor_map["blk.0.ffn_gate_inp.weight"].shape_c == (3, 256)
+        assert gi.tensor_map["blk.1.ffn_gate_inp.weight"].shape_c == (2, 256)
 
     # Non-renormalizing arch (minicpm5_moe with expert_weights_norm=False) -> REFUSE without --allow-reweight, PASS with it!
     mc_u, mc_r = td / "c52_mc_u.gguf", td / "c52_mc_r.gguf"
@@ -380,17 +387,20 @@ def test_53_and_54_peel_corr_and_router(td: Path, check_bin: Path, eval_bin: Pat
     )
     out_peel = td / "c53_peel_out.gguf"
     # Default MUST REFUSE engine-pending peel tensors (requires PR #54) unless --allow-engine-pending is set
-    try:
-        pack_model(
-            body, out_peel, planes_path=pf_peel, layout="split-gear",
-            check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
-        )
-        raise AssertionError("expected refusal for engine-pending peel tensors without --allow-engine-pending")
-    except SystemExit as exc:
-        assert "REFUSE" in str(exc) and "peel-pr54" in str(exc) and "--allow-engine-pending" in str(exc)
+    # On Part C-2 (stacked on PR #54 peel + PR #55 + V2-45/46), peel-pr54 is supported so peel packs by default
+    # and still records tritspeed.requires=["peel-pr54"]. Also verify check_engine_pending_requirements refuses when
+    # peel-pr54 is omitted from supported_features.
+    from ts_gguf.part_c import check_engine_pending_requirements
+    from ts_gguf.planes import PlaneFile
+    with PlaneFile(pf_peel) as pf_chk:
+        try:
+            check_engine_pending_requirements(pf_chk, allow_engine_pending=False, supported_features=set())
+            raise AssertionError("expected refusal for engine-pending peel tensors without --allow-engine-pending")
+        except SystemExit as exc:
+            assert "REFUSE" in str(exc) and "peel-pr54" in str(exc) and "--allow-engine-pending" in str(exc)
 
     rep_peel = pack_model(
-        body, out_peel, planes_path=pf_peel, layout="split-gear", allow_engine_pending=True,
+        body, out_peel, planes_path=pf_peel, layout="split-gear",
         check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
     )
     assert rep_peel.checks["readback"]["ok"] is True
@@ -466,55 +476,72 @@ def test_53_and_54_peel_corr_and_router(td: Path, check_bin: Path, eval_bin: Pat
         assert "REFUSE" in str(exc) and "un-rotated" in str(exc)
 
     # 3d. Extra non-peel corr_* with binary Q1_0 factor (width=256) + F16 corr_b (r=16) + float64 rotation fold!
-    # Construct exact binary factor AFTER un-rotating so Q1_0 triggers cleanly (and verify un-rotated Q1_0 check1!)
+    # Uniform: rotated -> unrotated fold produces exact binary Q1_0 and corr_basis="unrotated".
+    # Split-gear: unrotated -> rotated fold produces exact binary Q1_0 and corr_basis="rotated" (keeps fused swiglu_r256 ON!).
     signs_b = rng.choice([-1, 1], size=(2, 16, D)).astype(np.int8)
     scales_b = rng.uniform(0.02, 0.06, size=(2, 16, D // 128)).astype("<f2")
     raw_q1 = encode_q1_0(signs_b, scales_b)
-    corr_a_unrot_true = dequant_q1_0(raw_q1, (2, 16, D))
-    # Rotate into rotated basis in float64 -> packer must fold it back in float64 to exact binary factor -> Q1_0!
-    corr_a_rot = apply_hadamard_last_axis(corr_a_unrot_true.astype(np.float64), 128).astype("<f4")
+    corr_a_target_true = dequant_q1_0(raw_q1, (2, 16, D))
+    # Rotate into opposite basis in float64 -> packer must fold it back in float64 to exact binary factor -> Q1_0!
+    corr_a_opp = apply_hadamard_last_axis(corr_a_target_true.astype(np.float64), 128).astype("<f4")
     corr_b = (rng.standard_normal((2, 2 * I, 16)) * 0.02).astype("<f2")
     corr_map = np.array([[0, -1, 1, -1], [-1, -1, -1, -1]], dtype="<i2")
 
-    pf_corr = td / "c53_corr.tsplanes.safetensors"
+    pf_corr_uni = td / "c53_corr_uni.tsplanes.safetensors"
     write_plane_file(
-        pf_corr,
+        pf_corr_uni,
         PlaneFileHeader(
             rotation=RotationSpec(mode="hadamard", block_in=128, block_mid=128, signs="identity"),
             corr={"basis": "rotated", "binary": True, "scale": 0.5},
         ),
         weights,
         extra_tensors={
-            "blk.0.ffn_gate_up_exps.corr_a": corr_a_rot,
+            "blk.0.ffn_gate_up_exps.corr_a": corr_a_opp,
             "blk.0.ffn_gate_up_exps.corr_b": corr_b,
             "blk.0.ffn_exp_corr_map": corr_map,
         },
     )
-    out_corr = td / "c53_corr_out.gguf"
-    # Default MUST REFUSE engine-pending corr_* tensors (requires Part C-2) unless --allow-engine-pending is set
-    try:
-        pack_model(
-            body, out_corr, planes_path=pf_corr, layout="split-gear",
-            check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
-        )
-        raise AssertionError("expected refusal for engine-pending corr_* tensors without --allow-engine-pending")
-    except SystemExit as exc:
-        assert "REFUSE" in str(exc) and "corr-c2" in str(exc) and "--allow-engine-pending" in str(exc)
-
-    rep_corr = pack_model(
-        body, out_corr, planes_path=pf_corr, layout="split-gear", allow_engine_pending=True,
+    out_corr_uni = td / "c53_corr_uni_out.gguf"
+    rep_corr_uni = pack_model(
+        body, out_corr_uni, planes_path=pf_corr_uni, layout="uniform",
         check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
     )
-    assert rep_corr.checks["readback"]["ok"] is True
-    assert rep_corr.summary["requires"] == ["corr-c2"]
-    assert "corr-c2" in rep_corr.to_text()
-    with GgufInput(out_corr) as gi:
+    assert rep_corr_uni.checks["readback"]["ok"] is True
+    assert rep_corr_uni.summary["requires"] == ["corr-c2"]
+    assert "corr-c2" in rep_corr_uni.to_text()
+    with GgufInput(out_corr_uni) as gi:
         assert gi.kv_value("tritspeed.requires") == ["corr-c2"]
         assert gi.kv_value("tritspeed.corr_basis") == "unrotated"
         assert abs(float(gi.kv_value("tritspeed.corr_scale")) - 0.5) < 1e-6
         assert gi.tensor_map["blk.0.ffn_gate_up_exps.corr_a"].ggml_type == GGML_TYPE_Q1_0
         assert gi.tensor_map["blk.0.ffn_gate_up_exps.corr_b"].ggml_type == GGML_TYPE_F16
-    print("    PASS: §5.3 PR #54 peel + extra Q1_0 corr w/ float64 basis fold & §5.4 replacement router")
+
+    pf_corr_sg = td / "c53_corr_sg.tsplanes.safetensors"
+    write_plane_file(
+        pf_corr_sg,
+        PlaneFileHeader(
+            rotation=RotationSpec(mode="hadamard", block_in=128, block_mid=128, signs="identity"),
+            corr={"basis": "unrotated", "binary": True, "scale": 0.5},
+        ),
+        weights,
+        extra_tensors={
+            "blk.0.ffn_gate_up_exps.corr_a": corr_a_opp,
+            "blk.0.ffn_gate_up_exps.corr_b": corr_b,
+            "blk.0.ffn_exp_corr_map": corr_map,
+        },
+    )
+    out_corr_sg = td / "c53_corr_sg_out.gguf"
+    rep_corr_sg = pack_model(
+        body, out_corr_sg, planes_path=pf_corr_sg, layout="split-gear",
+        check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+    )
+    assert rep_corr_sg.checks["readback"]["ok"] is True
+    with GgufInput(out_corr_sg) as gi:
+        assert gi.kv_value("tritspeed.requires") == ["corr-c2"]
+        assert gi.kv_value("tritspeed.corr_basis") == "rotated"
+        assert gi.tensor_map["blk.0.ffn_gate_up_exps.corr_a"].ggml_type == GGML_TYPE_Q1_0
+        assert gi.tensor_map["blk.0.ffn_gate_up_exps.corr_b"].ggml_type == GGML_TYPE_F16
+    print("    PASS: §5.3 PR #54 peel + extra Q1_0 corr w/ float64 basis fold (uniform->unrot & sg->rot) & §5.4 router")
 
 
 def _build_qwen4_gdn_v_grouped_copy(unrot_path: Path, grouped_rot_path: Path) -> None:

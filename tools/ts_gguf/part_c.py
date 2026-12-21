@@ -94,6 +94,7 @@ def dequant_q1_0(raw: bytes, shape_c: tuple[int, ...]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Engine-Pending Requirement Gate (PR #61 review item 1)
 # ---------------------------------------------------------------------------
 
@@ -129,26 +130,30 @@ def check_engine_pending_requirements(
 
 
 # ---------------------------------------------------------------------------
-# §5.2 Uniform-Count Pruned Experts (Keep Lists)
+# §5.2 Pruned Experts (Uniform Packer-Only & Varying Per-Layer Engine Keep Lists)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class PrunePlan:
     arch: str
     n_expert_orig: int
-    n_kept: int
-    keep_by_layer: dict[int, np.ndarray]  # layer_idx -> sorted int32 kept expert ids [n_kept]
+    n_kept: int | None                     # uniform kept count across all layers, or None when varying
+    varying: bool                          # True -> emit blk.N.ffn_exp_keep (Part C-2 engine path)
+    keep_by_layer: dict[int, np.ndarray]   # layer_idx -> sorted int32 kept expert ids [E_kept(li)]
     renormalizes: bool
     reweighted: bool
 
     def to_report_dict(self) -> dict[str, Any]:
+        min_kept = min(int(idx.size) for idx in self.keep_by_layer.values())
         return {
             "n_expert_orig": self.n_expert_orig,
             "n_kept": self.n_kept,
+            "varying": self.varying,
+            "kept_by_layer": {str(li): int(idx.size) for li, idx in sorted(self.keep_by_layer.items())},
             "n_pruned_layers": len(self.keep_by_layer),
             "renormalizes": self.renormalizes,
             "reweighted": self.reweighted,
-            "topk_norm_k_max_safe": self.n_kept,
+            "topk_norm_k_max_safe": min_kept,
             "invalidates_tsusage1": True,
         }
 
@@ -243,23 +248,20 @@ def analyze_pruning(
         counts[li] = n_k
 
     unique_counts = sorted(set(counts.values()))
-    if len(unique_counts) != 1:
-        raise SystemExit(
-            f"REFUSE: per-layer kept expert counts vary ({counts}); varying kept counts per layer require "
-            f"engine blk.N.ffn_exp_keep support (Part C-2)"
-        )
-    n_kept = unique_counts[0]
+    varying = len(unique_counts) != 1
+    n_kept = None if varying else unique_counts[0]
 
-    # PR #55 TRITSPEED_TOPK_NORM_K matches masking only when K <= kept experts
+    # PR #55 TRITSPEED_TOPK_NORM_K matches masking only when K <= min kept experts across layers
+    min_kept = min(counts.values())
     env_topk_norm = os.environ.get("TRITSPEED_TOPK_NORM_K")
     if env_topk_norm is not None and env_topk_norm.strip():
         try:
             k_override = int(env_topk_norm.strip())
         except ValueError as exc:
             raise SystemExit(f"REFUSE: invalid TRITSPEED_TOPK_NORM_K={env_topk_norm!r}") from exc
-        if k_override > n_kept:
+        if k_override > min_kept:
             raise SystemExit(
-                f"REFUSE: TRITSPEED_TOPK_NORM_K={k_override} exceeds kept expert count {n_kept} "
+                f"REFUSE: TRITSPEED_TOPK_NORM_K={k_override} exceeds kept expert count {min_kept} "
                 f"(PR #55 top-k norm matches masking only when K <= kept experts)"
             )
 
@@ -275,6 +277,7 @@ def analyze_pruning(
         arch=arch,
         n_expert_orig=n_expert_orig,
         n_kept=n_kept,
+        varying=varying,
         keep_by_layer=keep_by_layer,
         renormalizes=renormalizes,
         reweighted=not renormalizes,
@@ -345,6 +348,32 @@ def build_expert_keep_kvs(prune_plan: PrunePlan) -> list[GgufKV]:
     return out
 
 
+def build_varying_keep_specs(
+    prune_plan: PrunePlan,
+    sha_fn: Callable[[np.ndarray], str],
+) -> list[tuple[OutputTensorSpec, TensorReportEntry, str]]:
+    """Build per-layer `blk.<N>.ffn_exp_keep` I32 tensors for varying-count pruning (§5.2, V2-45)."""
+    out: list[tuple[OutputTensorSpec, TensorReportEntry, str]] = []
+    for li, keep_idx in sorted(prune_plan.keep_by_layer.items()):
+        if int(keep_idx.size) == prune_plan.n_expert_orig and np.array_equal(
+            keep_idx, np.arange(prune_plan.n_expert_orig, dtype=np.int32)
+        ):
+            continue
+        arr = np.ascontiguousarray(keep_idx, dtype="<i4")
+        b = arr.tobytes()
+        nm = f"blk.{li}.ffn_exp_keep"
+        spec = OutputTensorSpec(
+            name=nm, shape_c=(arr.size,), ggml_type=GGML_TYPE_I32, nbytes=len(b),
+            data_fn=lambda bb=b: np.frombuffer(bb, dtype=np.uint8),
+        )
+        rep = TensorReportEntry(
+            name=nm, shape=[int(arr.size)], type_in="planes(keep)", type_out="I32",
+            status="added", n_elems=int(arr.size), bytes_out=len(b), bpw=32.0,
+        )
+        out.append((spec, rep, sha_fn(arr.astype(np.float32))))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # §5.4 Replacement Router
 # ---------------------------------------------------------------------------
@@ -399,7 +428,6 @@ def build_peel_specs_and_kvs(
     arch = str(body.kv_value("general.architecture") or "")
     n_layer = int(body.kv_value(f"{arch}.block_count") or 0)
     n_expert_orig = int(body.kv_value(f"{arch}.expert_count") or 0)
-    n_expert_eff = prune_plan.n_kept if prune_plan is not None else n_expert_orig
     if n_layer <= 0:
         raise SystemExit(f"REFUSE: missing {arch}.block_count for PR #54 peel metadata")
 
@@ -431,6 +459,7 @@ def build_peel_specs_and_kvs(
             raise SystemExit(f"REFUSE: layer {li} peel down requires both down lr_a and lr_b")
 
         keep_idx = prune_plan.keep_by_layer.get(li) if prune_plan is not None else None
+        n_expert_eff = int(keep_idx.size) if keep_idx is not None else n_expert_orig
         pl_l = planes_by_layer.get(li)
         pl_orig = orig_planes_by_layer.get(li) if orig_planes_by_layer is not None else None
         n_1p = int(np.sum(pl_l == 1)) if pl_l is not None else None
@@ -536,8 +565,15 @@ def build_extra_corr_specs_and_kvs(
     sha_fn: Callable[[np.ndarray], str],
     *,
     prune_plan: PrunePlan | None = None,
+    layout: str = "uniform",
 ) -> tuple[list[tuple[OutputTensorSpec, TensorReportEntry, Callable[[], str]]], list[GgufKV]]:
-    """Build non-peel §5.3 correction tensors (`*.corr_a`, `*.corr_b`, `*.ffn_exp_corr_map`) with float64 basis fold."""
+    """Build non-peel §5.3 correction tensors (`*.corr_a`, `*.corr_b`, `*.ffn_exp_corr_map`) with float64 basis fold.
+
+    For `split_gear_fused` with Hadamard rotation, folds H into `corr_a` (exact, H orthogonal) and writes
+    `tritspeed.corr_basis="rotated"` so the fused `swiglu_r256` kernel stays active (unless `corr.keep_unrotated=true`
+    is explicitly requested for A/B benchmarking). For `uniform`, always folds to `tritspeed.corr_basis="unrotated"`
+    because `prism.hadamard` is applied inside `build_lora_mm_id`.
+    """
     if not pf.extra_corr_tensors:
         return [], []
 
@@ -545,9 +581,15 @@ def build_extra_corr_specs_and_kvs(
     raw_basis = str(corr_meta.get("basis", "unrotated")).lower()
     if raw_basis not in ("unrotated", "rotated"):
         raise SystemExit(f"REFUSE: invalid corr.basis={raw_basis!r} (want 'unrotated' or 'rotated')")
+    force_unrotated = bool(corr_meta.get("keep_unrotated", False))
     want_binary = bool(corr_meta.get("binary", False))
-    corr_scale = float(corr_meta.get("scale", 1.0))
+    raw_scale = corr_meta.get("scale", 1.0)
     rot = pf.header.rotation
+    target_basis = (
+        "rotated"
+        if (layout == "split_gear_fused" and rot.mode == "hadamard" and not force_unrotated)
+        else "unrotated"
+    )
 
     # Validate / remap ffn_exp_corr_map when pruning renumbers experts
     remapped_slots: dict[tuple[int, int], np.ndarray] = {}  # (layer, row 0=gu/1=dn) -> old slot indices kept
@@ -613,15 +655,23 @@ def build_extra_corr_specs_and_kvs(
         if not np.all(np.isfinite(arr_f64)):
             raise SystemExit(f"REFUSE: correction tensor {key!r} contains NaN or Inf")
 
-        # Fold rotation into corr_a in float64 so corr_a reads un-rotated input `cur` (§5.3)
-        if ab == "a" and raw_basis == "rotated" and rot.mode == "hadamard":
+        # Fold rotation into corr_a in float64 to match target_basis:
+        #   - rotated -> unrotated (uniform):   A_unrot = H(A_rot) * s
+        #   - unrotated -> rotated (split-gear): A_rot  = H(A_unrot * s)
+        # Both are exact since H and diag(s) are symmetric orthogonal (H^2 = I, S^2 = I).
+        if ab == "a" and raw_basis != target_basis and rot.mode == "hadamard":
             is_down = proj == "down"
             bsz = rot.block_mid if is_down else rot.block_in
             sv = s_mid if is_down else s_in
             w_in = arr_f64.shape[-1]
-            arr_f64 = apply_hadamard_last_axis(arr_f64, bsz)
-            if sv is not None:
-                arr_f64 = arr_f64 * np.tile(sv.astype(np.float64), w_in // bsz)
+            if raw_basis == "rotated" and target_basis == "unrotated":
+                arr_f64 = apply_hadamard_last_axis(arr_f64, bsz)
+                if sv is not None:
+                    arr_f64 = arr_f64 * np.tile(sv.astype(np.float64), w_in // bsz)
+            elif raw_basis == "unrotated" and target_basis == "rotated":
+                if sv is not None:
+                    arr_f64 = arr_f64 * np.tile(sv.astype(np.float64), w_in // bsz)
+                arr_f64 = apply_hadamard_last_axis(arr_f64, bsz)
 
         arr_f32 = arr_f64.astype(np.float32)
         use_q1 = False
@@ -651,8 +701,17 @@ def build_extra_corr_specs_and_kvs(
         )
         specs_out.append((spec, rep, lambda s=out_sha: s))
 
+    if isinstance(raw_scale, dict):
+        import json as _json
+        scale_kv = GgufKV(
+            "tritspeed.corr_scale",
+            _json.dumps({str(k): float(v) for k, v in raw_scale.items()}, separators=(",", ":")),
+            int(GGUFValueType.STRING),
+        )
+    else:
+        scale_kv = GgufKV("tritspeed.corr_scale", float(raw_scale), int(GGUFValueType.FLOAT32))
     corr_kvs = [
-        GgufKV("tritspeed.corr_scale", corr_scale, int(GGUFValueType.FLOAT32)),
-        GgufKV("tritspeed.corr_basis", "unrotated", int(GGUFValueType.STRING)),
+        scale_kv,
+        GgufKV("tritspeed.corr_basis", target_basis, int(GGUFValueType.STRING)),
     ]
     return specs_out, corr_kvs
