@@ -42,7 +42,7 @@ def _ensure_gguf_py() -> Any:
                 return gguf
     raise RuntimeError(
         "REFUSE: patched gguf-py with TritSpeed v2 types (TS_PTQ1_0=203, TS_PTQ2_0=204) not found. "
-        "Apply patches/0047-*.patch to llama.cpp-tritspeed and set PYTHONPATH=<llama.cpp>/gguf-py "
+        "Apply patches/0052-*.patch to llama.cpp-tritspeed and set PYTHONPATH=<llama.cpp>/gguf-py "
         "or TRITSPEED_GGUF_PY."
     )
 

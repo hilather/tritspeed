@@ -1,7 +1,7 @@
 From b3b0f07ca472b0abbb088cca4cbe4999856b0033 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:50:01 -0500
-Subject: [PATCH 47/48] gguf-py: add TritSpeed v2 types (200-206) and
+Subject: [PATCH 52/53] gguf-py: add TritSpeed v2 types (200-206) and
  TS_PTQ1_0/TS_PTQ2_0 codecs
 
 ---

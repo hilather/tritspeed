@@ -1,7 +1,7 @@
 From 172e45e8010af6dcf37b56ad8b18f05dccbda60f Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:50:42 -0500
-Subject: [PATCH 48/48] llama: enable prism.hadamard for qwen4exp, minicpm5_moe
+Subject: [PATCH 53/53] llama: enable prism.hadamard for qwen4exp, minicpm5_moe
  and bitnet
 
 ---
