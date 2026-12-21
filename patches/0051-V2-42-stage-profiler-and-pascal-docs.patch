@@ -1,0 +1,621 @@
+From efe2b3b490bfaad06218be7beef927cbbb8db77e Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:49:31 -0500
+Subject: [PATCH 51/51] V2-42: Per-stage time breakdown profiler
+ (--ts-stage-profile) and Direct-PLE read timing
+
+---
+ common/arg.cpp                      |   7 +
+ ggml/include/ggml.h                 |   3 +
+ ggml/src/ggml-quants.c              |  20 +++
+ src/llama-context.cpp               | 249 +++++++++++++++++++++++++++-
+ src/llama-context.h                 |  47 ++++++
+ src/llama-ts-runtime.cpp            |  22 ++-
+ src/llama-ts-runtime.h              |   2 +
+ src/models/qwen4exp.cpp             |   1 +
+ tests/test-tritspeed-v2-runtime.cpp |  36 ++++
+ 9 files changed, 384 insertions(+), 3 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 62296d5..7734396 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2822,6 +2822,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             ggml_ts_set_cuda_pascal_dp4a(1);
+         }
+     ).set_env("TRITSPEED_CUDA_PASCAL_DP4A"));
++    add_opt(common_arg(
++        {"--ts-stage-profile"},
++        "print per-stage time breakdown (upload, expert_math, attention, head, ngram_reads, sync) per prompt and per token, including short runs (default: disabled)",
++        [](common_params & /*params*/) {
++            ggml_ts_set_stage_profile(1);
++        }
++    ).set_env("TRITSPEED_STAGE_PROFILE"));
+     add_opt(common_arg(
+         {"--ts-tses-path"}, "PATH",
+         "optional .tses v2 cold-expert sidecar path (used with --ts-cold-tier tses)",
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 02d6764..42e69eb 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -3078,6 +3078,9 @@ extern "C" {
+     GGML_API int           ggml_ts_get_cuda_pascal_grouped(void);
+     GGML_API void          ggml_ts_set_cuda_pascal_dp4a(int mode);
+     GGML_API int           ggml_ts_get_cuda_pascal_dp4a(void);
++    // Opt-in per-stage time breakdown profiler (upload/expert_math/attention/head/ngram_reads/sync; default OFF = 0)
++    GGML_API void          ggml_ts_set_stage_profile(int mode);
++    GGML_API int           ggml_ts_get_stage_profile(void);
+ 
+     // ggml threadpool
+     // TODO: currently, only a few functions are in the base ggml API, while the rest are in the CPU backend
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index ad27ec4..02fb17c 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -2555,6 +2555,8 @@ static volatile LONG g_ts_cuda_pas_grp_override   = -1;
+ static volatile LONG g_ts_cuda_pas_grp_env_cache  = -1;
+ static volatile LONG g_ts_cuda_pas_dp4a_override  = -1;
+ static volatile LONG g_ts_cuda_pas_dp4a_env_cache = -1;
++static volatile LONG g_ts_stage_prof_override     = -1;
++static volatile LONG g_ts_stage_prof_env_cache    = -1;
+ static inline int ts_atomic_load_i32(volatile LONG * p) { return (int) InterlockedCompareExchange(p, 0, 0); }
+ static inline void ts_atomic_store_i32(volatile LONG * p, int v) { InterlockedExchange(p, (LONG) v); }
+ #else
+@@ -2574,6 +2576,8 @@ static int g_ts_cuda_pas_grp_override   = -1;
+ static int g_ts_cuda_pas_grp_env_cache  = -1;
+ static int g_ts_cuda_pas_dp4a_override  = -1;
+ static int g_ts_cuda_pas_dp4a_env_cache = -1;
++static int g_ts_stage_prof_override     = -1;
++static int g_ts_stage_prof_env_cache    = -1;
+ static inline int ts_atomic_load_i32(const int * p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+ static inline void ts_atomic_store_i32(int * p, int v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+ #endif
+@@ -2789,6 +2793,22 @@ int ggml_ts_get_cuda_pascal_dp4a(void) {
+     return cached;
+ }
+ 
++void ggml_ts_set_stage_profile(int mode) {
++    ts_atomic_store_i32(&g_ts_stage_prof_override, (mode < 0) ? -1 : (mode ? 1 : 0));
++}
++
++int ggml_ts_get_stage_profile(void) {
++    const int ov = ts_atomic_load_i32(&g_ts_stage_prof_override);
++    if (ov >= 0) return ov;
++    int cached = ts_atomic_load_i32(&g_ts_stage_prof_env_cache);
++    if (cached < 0) {
++        const char * env = getenv("TRITSPEED_STAGE_PROFILE");
++        cached = (env != NULL && env[0] != '\0' && atoi(env) != 0) ? 1 : 0;
++        ts_atomic_store_i32(&g_ts_stage_prof_env_cache, cached);
++    }
++    return cached;
++}
++
+ static inline uint16_t ggml_ts_lm9_pack5(uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3, uint8_t d4) {
+     const uint32_t v = (uint32_t)d0 * 6561u + (uint32_t)d1 * 729u + (uint32_t)d2 * 81u +
+                        (uint32_t)d3 * 9u + (uint32_t)d4;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 805ea3b..e63c897 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -15,6 +15,7 @@
+ #include "llama.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -637,6 +638,10 @@ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    if (ggml_ts_get_stage_profile() != 0 && !ts_stage_prof.printed) {
++        perf_print_ts_stage_profile();
++    }
++
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -1007,7 +1012,16 @@ void llama_context::synchronize() {
+         return;
+     }
+ 
++    const bool stage_prof_on = (ggml_ts_get_stage_profile() != 0);
++    const auto t_sync0 = stage_prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     ggml_backend_sched_synchronize(sched.get());
++    if (stage_prof_on && ts_stage_prof.cur_bucket != nullptr) {
++        const uint64_t sync_ns = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_sync0).count());
++        ts_stage_prof.cur_bucket->sync_ns  += sync_ns;
++        ts_stage_prof.cur_bucket->total_ns += sync_ns;
++        ts_stage_prof.cur_bucket = nullptr;
++    }
+ 
+     if (model.ts_residency) {
+         for (auto & res : gf_res_prev) {
+@@ -1935,7 +1949,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         res->reset();
+ 
+         ggml_backend_sched_reset(sched.get());
+-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        if (ggml_ts_get_stage_profile() != 0 && cparams.cb_eval == nullptr) {
++            ggml_backend_sched_set_eval_callback(sched.get(), &llama_context::ts_stage_eval_cb, this);
++        } else {
++            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        }
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
+@@ -1968,7 +1986,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const bool stage_prof_on = (ggml_ts_get_stage_profile() != 0);
++    std::chrono::steady_clock::time_point t_step0{};
++    if (stage_prof_on) {
++        if (cparams.cb_eval == nullptr) {
++            ggml_backend_sched_set_eval_callback(sched.get(), &llama_context::ts_stage_eval_cb, this);
++        }
++        const bool is_prompt_step = (ubatch.n_tokens > 1) || !ts_stage_prof.had_first_eval;
++        ts_stage_prof.had_first_eval = true;
++        static const bool s_coarse = []() {
++            const char * e = std::getenv("TRITSPEED_STAGE_PROFILE_COARSE");
++            return (e != nullptr && std::atoi(e) != 0);
++        }();
++        ts_stage_prof.coarse_mode = s_coarse;
++        ts_stage_prof.cur_bucket  = is_prompt_step ? &ts_stage_prof.prompt : &ts_stage_prof.gen;
++        ts_stage_prof.cur_bucket->calls  += 1;
++        ts_stage_prof.cur_bucket->tokens += (uint64_t) ubatch.n_tokens;
++        ts_stage_prof.cur_graph_op_sum_ns = 0;
++        t_step0 = std::chrono::steady_clock::now();
++    }
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (stage_prof_on && ts_stage_prof.cur_bucket != nullptr) {
++        const uint64_t step_ns = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_step0).count());
++        ts_stage_prof.cur_bucket->total_ns += step_ns;
++        if (step_ns > ts_stage_prof.cur_graph_op_sum_ns) {
++            ts_stage_prof.cur_bucket->sync_ns += (step_ns - ts_stage_prof.cur_graph_op_sum_ns);
++        }
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -4403,6 +4449,7 @@ void llama_context::perf_reset() {
+     t_eval_us   = n_eval = 0;
+     t_p_eval_us = n_p_eval = 0;
+     n_reused    = 0;
++    ts_stage_prof = {};
+ 
+     // note: the reallocation counters are not reset - they track the lifetime totals for this context
+ }
+@@ -5462,6 +5509,206 @@ void llama_perf_context_print(const llama_context * ctx) {
+     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
+     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
++    if (ggml_ts_get_stage_profile() != 0 && ctx != nullptr) {
++        ctx->perf_print_ts_stage_profile();
++    }
++}
++
++bool llama_context::ts_stage_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
++    auto * ctx = static_cast<llama_context *>(user_data);
++    if (!ctx || !t || !ctx->ts_stage_prof.cur_bucket) {
++        return false;
++    }
++    if (t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
++        t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
++        return false;
++    }
++    const char * nm  = t->name;
++    const char * s0n = (t->src[0] != nullptr) ? t->src[0]->name : nullptr;
++    auto has_any = [&](const char * sub) -> bool {
++        return (nm  != nullptr && nm[0]  != '\0' && std::strstr(nm,  sub) != nullptr) ||
++               (s0n != nullptr && s0n[0] != '\0' && std::strstr(s0n, sub) != nullptr);
++    };
++
++    if (ask) {
++        if (ctx->ts_stage_prof.coarse_mode) {
++            // Coarse mode (TRITSPEED_STAGE_PROFILE_COARSE=1): only sync at major stage boundaries (~8-10x fewer syncs!)
++            const bool is_boundary =
++                t->op == GGML_OP_TS_MOE_3GEAR ||
++                t->op == GGML_OP_MUL_MAT_ID ||
++                t->op == GGML_OP_TS_SVD_LMHEAD ||
++                has_any("ffn_moe_topk") ||
++                has_any("ffn_moe_exp_map_dyn") ||
++                has_any("exp_map_dyn") ||
++                has_any("ple_direct_read") ||
++                has_any("ple_embd") ||
++                has_any("ple_conv_out") ||
++                has_any("hc_mixed") ||
++                has_any("attn_output") ||
++                has_any("linear_attn_out") ||
++                has_any("ffn_out") ||
++                has_any("result_output") ||
++                (s0n != nullptr && std::strcmp(s0n, "output.weight") == 0);
++            if (!is_boundary) {
++                return false;
++            }
++        }
++        const uint64_t now_ns = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++        ctx->ts_stage_prof.cur_op_start_ns = now_ns;
++        return true;
++    }
++
++    const uint64_t now_ns = static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++    const uint64_t dt = (now_ns >= ctx->ts_stage_prof.cur_op_start_ns)
++        ? (now_ns - ctx->ts_stage_prof.cur_op_start_ns) : 0ull;
++    auto & b = *ctx->ts_stage_prof.cur_bucket;
++    ctx->ts_stage_prof.cur_graph_op_sum_ns += dt;
++
++    if (has_any("ffn_moe_exp_map_dyn") || has_any("exp_map_dyn")) {
++        b.upload_ns += dt;
++        ++b.upload_ops;
++    } else if (has_any("ple_direct_read") || has_any("ple_embd") ||
++               has_any("per_layer_token_embd") || has_any("per_layer_tok_embd") || has_any("ngram")) {
++        b.ngram_reads_ns += dt;
++        ++b.ngram_ops;
++    } else if (t->op == GGML_OP_TS_SVD_LMHEAD || has_any("result_output") || has_any("lm_head") ||
++               has_any("logits") ||
++               (nm  != nullptr && std::strcmp(nm,  "output") == 0) ||
++               (s0n != nullptr && std::strcmp(s0n, "output.weight") == 0)) {
++        b.head_ns += dt;
++        ++b.head_ops;
++    } else if (t->op == GGML_OP_TS_MOE_3GEAR || t->op == GGML_OP_MUL_MAT_ID ||
++               has_any("ffn_moe") || has_any("ffn_gate") || has_any("ffn_up") || has_any("ffn_down") ||
++               has_any("ffn_shexp") || has_any("shared_expert") || has_any("ffn_exp") ||
++               has_any("ffn_out") || has_any("ffn_swiglu")) {
++        b.expert_math_ns += dt;
++        ++b.expert_ops;
++        if (t->op == GGML_OP_TS_MOE_3GEAR || t->op == GGML_OP_MUL_MAT_ID ||
++            has_any("ffn_moe_swiglu") || has_any("ffn_moe_gate_up") || has_any("ffn_moe_out")) {
++            b.exp_routed_ns += dt;
++        } else if (has_any("shexp") || has_any("shared_expert")) {
++            b.exp_shared_ns += dt;
++        } else if (has_any("ffn_moe_logits") || has_any("ffn_moe_probs") || has_any("ffn_moe_topk") ||
++                   has_any("ffn_moe_weights") || has_any("ffn_moe_rot") || has_any("ffn_gate_inp")) {
++            b.exp_router_ns += dt;
++        } else {
++            b.exp_other_ns += dt;
++        }
++    } else if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_GATED_DELTA_NET ||
++               t->op == GGML_OP_SSM_CONV || t->op == GGML_OP_SSM_SCAN || t->op == GGML_OP_ROPE ||
++               has_any("attn") || has_any("kqv") || has_any("Qcur") || has_any("Kcur") || has_any("Vcur") ||
++               has_any("qkv") || has_any("ssm") || has_any("gdn") || has_any("deltanet") ||
++               has_any("k_cache") || has_any("v_cache") || has_any("beta_alpha") ||
++               has_any("beta_sigmoid") || has_any("a_softplus") || has_any("conv_output")) {
++        b.attention_ns += dt;
++        ++b.attn_ops;
++    } else if (t->op == GGML_OP_CPY && t->buffer != nullptr && t->src[0] != nullptr && t->src[0]->buffer != nullptr &&
++               ggml_backend_buffer_is_host(t->buffer) != ggml_backend_buffer_is_host(t->src[0]->buffer)) {
++        b.upload_ns += dt;
++        ++b.upload_ops;
++    } else {
++        b.other_ns += dt;
++        ++b.other_ops;
++        if (has_any("hc_") || t->op == GGML_OP_DSV4_HC_POST) {
++            b.oth_hc_ns += dt;
++        } else if (has_any("ple_") || has_any("conv_state_at")) {
++            b.oth_ple_ns += dt;
++        } else if (has_any("indexer_") || t->op == GGML_OP_LIGHTNING_INDEXER || t->op == GGML_OP_TOP_K_MASK) {
++            b.oth_indexer_ns += dt;
++        } else if (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_ADD || t->op == GGML_OP_MUL ||
++                   t->op == GGML_OP_UNARY || t->op == GGML_OP_SCALE || t->op == GGML_OP_CLAMP ||
++                   t->op == GGML_OP_CONT || t->op == GGML_OP_CPY || t->op == GGML_OP_REPEAT ||
++                   t->op == GGML_OP_CONCAT || t->op == GGML_OP_GET_ROWS || t->op == GGML_OP_SET_ROWS ||
++                   t->op == GGML_OP_IM2COL || t->op == GGML_OP_SUM_ROWS || t->op == GGML_OP_SQRT) {
++            b.oth_norm_elem_ns += dt;
++        } else {
++            b.oth_misc_ns += dt;
++        }
++    }
++    return true;
++}
++
++void llama_context::perf_print_ts_stage_profile() const {
++    if (ts_stage_prof.prompt.calls == 0 && ts_stage_prof.gen.calls == 0) {
++        return;
++    }
++    ts_stage_prof.printed = true;
++
++    auto print_bucket = [](const char * label, const ts_stage_bucket & b) {
++        if (b.calls == 0) return;
++        const double total_ms  = (double) b.total_ns * 1e-6;
++        const double inv_tot   = total_ms > 0.0 ? (100.0 / total_ms) : 0.0;
++        const double inv_calls = 1.0 / (double) std::max<uint64_t>(1u, b.calls);
++        const double inv_toks  = 1.0 / (double) std::max<uint64_t>(1u, b.tokens);
++        const double up_ms   = (double) b.upload_ns      * 1e-6;
++        const double exp_ms  = (double) b.expert_math_ns * 1e-6;
++        const double att_ms  = (double) b.attention_ns   * 1e-6;
++        const double hd_ms   = (double) b.head_ns        * 1e-6;
++        const double ng_ms   = (double) b.ngram_reads_ns * 1e-6;
++        const double syn_ms  = (double) b.sync_ns        * 1e-6;
++        const double oth_ms  = (double) b.other_ns       * 1e-6;
++        LLAMA_LOG_WARN(
++            "ts_stage_profile [%s: calls=%" PRIu64 " tokens=%" PRIu64 " total=%.2f ms (%.2f ms/call, %.2f ms/tok)]:\n"
++            "  upload      = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "  expert_math = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "    (routed=%.3f, shared=%.3f, router/rot=%.3f, ffn_other=%.3f ms/tok)\n"
++            "  attention   = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "  head        = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "  ngram_reads = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "  sync        = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok\n"
++            "  other       = %8.2f ms (%5.1f%%) | %7.2f ms/call | %7.3f ms/tok | ops/call=%.0f\n"
++            "    (hc_mix=%.3f, ple_ops=%.3f, qsa_idx=%.3f, norm/elem=%.3f, misc=%.3f ms/tok)\n",
++            label, b.calls, b.tokens, total_ms, total_ms * inv_calls, total_ms * inv_toks,
++            up_ms,  up_ms  * inv_tot, up_ms  * inv_calls, up_ms  * inv_toks, (double) b.upload_ops * inv_calls,
++            exp_ms, exp_ms * inv_tot, exp_ms * inv_calls, exp_ms * inv_toks, (double) b.expert_ops * inv_calls,
++            (double) b.exp_routed_ns * 1e-6 * inv_toks,
++            (double) b.exp_shared_ns * 1e-6 * inv_toks,
++            (double) b.exp_router_ns * 1e-6 * inv_toks,
++            (double) b.exp_other_ns  * 1e-6 * inv_toks,
++            att_ms, att_ms * inv_tot, att_ms * inv_calls, att_ms * inv_toks, (double) b.attn_ops   * inv_calls,
++            hd_ms,  hd_ms  * inv_tot, hd_ms  * inv_calls, hd_ms  * inv_toks, (double) b.head_ops   * inv_calls,
++            ng_ms,  ng_ms  * inv_tot, ng_ms  * inv_calls, ng_ms  * inv_toks, (double) b.ngram_ops  * inv_calls,
++            syn_ms, syn_ms * inv_tot, syn_ms * inv_calls, syn_ms * inv_toks,
++            oth_ms, oth_ms * inv_tot, oth_ms * inv_calls, oth_ms * inv_toks, (double) b.other_ops  * inv_calls,
++            (double) b.oth_hc_ns        * 1e-6 * inv_toks,
++            (double) b.oth_ple_ns       * 1e-6 * inv_toks,
++            (double) b.oth_indexer_ns   * 1e-6 * inv_toks,
++            (double) b.oth_norm_elem_ns * 1e-6 * inv_toks,
++            (double) b.oth_misc_ns      * 1e-6 * inv_toks);
++    };
++
++    LLAMA_LOG_WARN("ts_stage_profile: per-stage breakdown (mode=%s; set TRITSPEED_STAGE_PROFILE_COARSE=1 for ~9x fewer syncs, or use nvprof/nsys + --ts-direct-io-telemetry without --ts-stage-profile for zero-sync timings)\n",
++        ts_stage_prof.coarse_mode ? "coarse-stage" : "per-op");
++    print_bucket("PROMPT", ts_stage_prof.prompt);
++    print_bucket("GEN",    ts_stage_prof.gen);
++
++    if (model.ts_residency) {
++        const auto rst = model.ts_residency->get_stats();
++        const double p_mb = (double) rst.h2d_bytes_prompt / (1024.0 * 1024.0);
++        const double g_mb = (double) rst.h2d_bytes_gen    / (1024.0 * 1024.0);
++        const double p_ms = (double) rst.h2d_ns_prompt * 1e-6;
++        const double g_ms = (double) rst.h2d_ns_gen    * 1e-6;
++        const double g_bw = g_ms > 0.0 ? ((g_mb / 1024.0) / (g_ms * 1e-3)) : 0.0;
++        const double p_bw = p_ms > 0.0 ? ((p_mb / 1024.0) / (p_ms * 1e-3)) : 0.0;
++        LLAMA_LOG_WARN(
++            "ts_stage_profile [RESIDENCY %s/%s]: prompt_h2d=%" PRIu64 " slices (%.1f MiB, %.2f ms, %.2f GB/s) | "
++            "gen_h2d=%" PRIu64 " slices (%.1f MiB, %.2f ms, %.2f GB/s) | disk_reads(prompt=%" PRIu64 ", gen=%" PRIu64 ")\n",
++            rst.arena_backend_name.c_str(), rst.io_backend_name.c_str(),
++            rst.h2d_uploads_prompt, p_mb, p_ms, p_bw,
++            rst.h2d_uploads_gen,    g_mb, g_ms, g_bw,
++            rst.disk_reads_prompt, rst.disk_reads_gen);
++    }
++    if (model.ts.direct_ple) {
++        const auto pst = model.ts.direct_ple->get_stats();
++        LLAMA_LOG_WARN(
++            "ts_stage_profile [DIRECT_PLE %s]: lookups=%" PRIu64 " hits=%" PRIu64 " disk_reads=%" PRIu64
++            " (%.2f MiB, %.2f ms)\n",
++            pst.backend_name.c_str(), pst.lookups, pst.cache_hits, pst.nvme_reads,
++            (double) pst.read_bytes_total / (1024.0 * 1024.0),
++            (double) pst.read_ns_total * 1e-6);
++    }
+ }
+ 
+ void llama_perf_context_reset(llama_context * ctx) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 7961289..8ff59fb 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -543,4 +543,51 @@ private:
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++
++    // Opt-in per-stage profiler (--ts-stage-profile / TRITSPEED_STAGE_PROFILE=1, default OFF)
++    struct ts_stage_bucket {
++        uint64_t calls          = 0;
++        uint64_t tokens         = 0;
++        uint64_t upload_ns      = 0;
++        uint64_t expert_math_ns = 0;
++        uint64_t attention_ns   = 0;
++        uint64_t head_ns        = 0;
++        uint64_t ngram_reads_ns = 0;
++        uint64_t sync_ns        = 0;
++        uint64_t other_ns       = 0;
++        uint64_t total_ns       = 0;
++        // Sub-bucket breakdown for expert_math & other + op counts
++        uint64_t exp_routed_ns    = 0;
++        uint64_t exp_shared_ns    = 0;
++        uint64_t exp_router_ns    = 0;
++        uint64_t exp_other_ns     = 0;
++        uint64_t oth_hc_ns        = 0;
++        uint64_t oth_ple_ns       = 0;
++        uint64_t oth_indexer_ns   = 0;
++        uint64_t oth_norm_elem_ns = 0;
++        uint64_t oth_misc_ns      = 0;
++        uint64_t upload_ops       = 0;
++        uint64_t expert_ops       = 0;
++        uint64_t attn_ops         = 0;
++        uint64_t head_ops         = 0;
++        uint64_t ngram_ops        = 0;
++        uint64_t other_ops        = 0;
++    };
++
++    struct ts_stage_profile_state {
++        ts_stage_bucket prompt;
++        ts_stage_bucket gen;
++        ts_stage_bucket * cur_bucket   = nullptr;
++        uint64_t cur_op_start_ns       = 0;
++        uint64_t cur_graph_op_sum_ns   = 0;
++        bool     had_first_eval        = false;
++        bool     coarse_mode           = false;
++        mutable bool printed           = false;
++    };
++
++    mutable ts_stage_profile_state ts_stage_prof;
++
++public:
++    void perf_print_ts_stage_profile() const;
++    static bool ts_stage_eval_cb(struct ggml_tensor * t, bool ask, void * user_data);
+ };
+diff --git a/src/llama-ts-runtime.cpp b/src/llama-ts-runtime.cpp
+index a80be30..4fa927c 100644
+--- a/src/llama-ts-runtime.cpp
++++ b/src/llama-ts-runtime.cpp
+@@ -10,6 +10,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
+@@ -223,6 +224,8 @@ struct llama_ts_direct_ple_engine::impl {
+     uint64_t tsv5_cache_hits   = 0;
+     uint64_t tsv5_nvme_reads   = 0;
+     uint64_t tsv5_dedup_saved  = 0;
++    uint64_t read_ns_total     = 0;
++    uint64_t read_bytes_total  = 0;
+     bool     is_direct_io      = false;
+     std::string backend_name;
+     std::vector<uint64_t> row_ids_scratch;
+@@ -323,6 +326,7 @@ int llama_ts_direct_ple_engine::fetch_rows_fp32(
+     if (!row_ids || !out_fp32) return TS_IO_ERR_INVALID_ARG;
+ 
+     std::lock_guard<std::mutex> lk(pimpl->mu);
++    const auto t_ple0 = std::chrono::steady_clock::now();
+     const uint32_t hd = pimpl->cfg.hdim;
+ 
+     if (pimpl->cfg.is_tsv5) {
+@@ -363,6 +367,7 @@ int llama_ts_direct_ple_engine::fetch_rows_fp32(
+                     miss_unique_ids.data(), miss_unique_ids.size(), tmp.data(), /*unrotate=*/true);
+             if (rc != TS_IO_OK) return rc;
+             pimpl->tsv5_nvme_reads += miss_unique_ids.size();
++            pimpl->read_bytes_total += miss_unique_ids.size() * static_cast<uint64_t>(pimpl->cfg.row_bytes ? pimpl->cfg.row_bytes : (hd / 2u));
+             for (size_t u = 0; u < miss_unique_ids.size(); ++u) {
+                 pimpl->tsv5_cache.insert(miss_unique_ids[u], tmp.data() + u * hd);
+             }
+@@ -370,6 +375,8 @@ int llama_ts_direct_ple_engine::fetch_rows_fp32(
+                 std::memcpy(out_fp32 + kv.first * hd, tmp.data() + kv.second * hd, static_cast<size_t>(hd) * sizeof(float));
+             }
+         }
++        pimpl->read_ns_total += static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_ple0).count());
+         return TS_IO_OK;
+     }
+ 
+@@ -383,8 +390,13 @@ int llama_ts_direct_ple_engine::fetch_rows_fp32(
+         ids64[i] = static_cast<uint64_t>(row_ids[i]);
+     }
+ 
++    const uint64_t reads_before = pimpl->gguf_ple.stats().nvme_reads;
+     const int rc = pimpl->gguf_ple.fetch_rows_fp32(ids64.data(), count, out_fp32, is_prefill);
+     if (rc != TS_IO_OK) return rc;
++    const uint64_t reads_after = pimpl->gguf_ple.stats().nvme_reads;
++    if (reads_after > reads_before) {
++        pimpl->read_bytes_total += (reads_after - reads_before) * static_cast<uint64_t>(pimpl->cfg.row_bytes);
++    }
+ 
+     if (pimpl->cfg.scale_factor != 1.0f) {
+         const float sc = pimpl->cfg.scale_factor;
+@@ -393,6 +405,8 @@ int llama_ts_direct_ple_engine::fetch_rows_fp32(
+             out_fp32[i] *= sc;
+         }
+     }
++    pimpl->read_ns_total += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_ple0).count());
+     return TS_IO_OK;
+ }
+ 
+@@ -407,8 +421,10 @@ uint64_t llama_ts_direct_ple_engine::n_rows() const {
+ llama_ts_direct_ple_stats llama_ts_direct_ple_engine::get_stats() const {
+     std::lock_guard<std::mutex> lk(pimpl->mu);
+     llama_ts_direct_ple_stats st{};
+-    st.is_direct_io = pimpl->is_direct_io;
+-    st.backend_name = pimpl->backend_name;
++    st.is_direct_io     = pimpl->is_direct_io;
++    st.backend_name     = pimpl->backend_name;
++    st.read_ns_total    = pimpl->read_ns_total;
++    st.read_bytes_total = pimpl->read_bytes_total;
+     if (pimpl->cfg.is_tsv5) {
+         st.lookups             = pimpl->tsv5_lookups;
+         st.cache_hits          = pimpl->tsv5_cache_hits;
+@@ -433,6 +449,8 @@ void llama_ts_direct_ple_engine::reset_stats() const {
+     pimpl->tsv5_cache_hits  = 0;
+     pimpl->tsv5_nvme_reads  = 0;
+     pimpl->tsv5_dedup_saved = 0;
++    pimpl->read_ns_total    = 0;
++    pimpl->read_bytes_total = 0;
+ }
+ 
+ std::string llama_ts_direct_ple_engine::format_telemetry() const {
+diff --git a/src/llama-ts-runtime.h b/src/llama-ts-runtime.h
+index facc71b..4fb924d 100644
+--- a/src/llama-ts-runtime.h
++++ b/src/llama-ts-runtime.h
+@@ -46,6 +46,8 @@ struct llama_ts_direct_ple_stats {
+     uint64_t    nvme_reads          = 0;
+     uint64_t    straddle_reads      = 0;
+     uint64_t    prefill_dedup_saved = 0;
++    uint64_t    read_ns_total       = 0;
++    uint64_t    read_bytes_total    = 0;
+     bool        is_direct_io        = false;
+     std::string backend_name;
+ };
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e9c4e88..a15a4d4 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2520,6 +2520,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+         ggml_tensor * ple_args[1] = { rows };
+         ggml_tensor * emb = ggml_custom_4d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens, 1, 1,
+                 ple_args, 1, llama_ts_direct_ple_custom_op, 1, op_ctx_raw);
++        ggml_set_name(emb, "ple_direct_read");
+         emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+         cb(emb, "ple_embd", -1);
+         return emb;
+diff --git a/tests/test-tritspeed-v2-runtime.cpp b/tests/test-tritspeed-v2-runtime.cpp
+index 639e9c9..8a12bf8 100644
+--- a/tests/test-tritspeed-v2-runtime.cpp
++++ b/tests/test-tritspeed-v2-runtime.cpp
+@@ -1129,6 +1129,42 @@ static int test_5_cli_flag_roundtrip() {
+         CHECK(pmp.ts_vram_expert_gb == 0.0f && pmp.ts_vram_expert_gb_set == true, "explicit 0.0 ts_vram_expert_gb mismatch");
+     }
+ 
++    // Pascal CUDA opt-in flags & --ts-stage-profile must default OFF (0) and round-trip ON (1)
++    {
++        CHECK(ggml_ts_get_cuda_pascal_lut() == 0, "default cuda_pascal_lut must be 0");
++        CHECK(ggml_ts_get_cuda_fused_moe() == 0, "default cuda_fused_moe must be 0");
++        CHECK(ggml_ts_get_cuda_pascal_grouped() == 0, "default cuda_pascal_grouped must be 0");
++        CHECK(ggml_ts_get_cuda_pascal_dp4a() == 0, "default cuda_pascal_dp4a must be 0");
++        CHECK(ggml_ts_get_stage_profile() == 0, "default stage_profile must be 0");
++
++        std::vector<std::string> opt_argv = {
++            "test-tritspeed-v2-runtime",
++            "-m", "dummy.gguf",
++            "--ts-cuda-pascal-lut",
++            "--ts-cuda-fused-moe",
++            "--ts-cuda-pascal-grouped",
++            "--ts-cuda-pascal-dp4a",
++            "--ts-stage-profile",
++        };
++        std::vector<char *> opt_p;
++        for (auto & s : opt_argv) opt_p.push_back(s.data());
++        common_params op;
++        CHECK(common_params_parse((int) opt_p.size(), opt_p.data(), op, LLAMA_EXAMPLE_COMMON),
++              "common_params_parse failed on Pascal CUDA + stage-profile flags");
++        CHECK(ggml_ts_get_cuda_pascal_lut() == 1, "cuda_pascal_lut did not enable");
++        CHECK(ggml_ts_get_cuda_fused_moe() == 1, "cuda_fused_moe did not enable");
++        CHECK(ggml_ts_get_cuda_pascal_grouped() == 1, "cuda_pascal_grouped did not enable");
++        CHECK(ggml_ts_get_cuda_pascal_dp4a() == 1, "cuda_pascal_dp4a did not enable");
++        CHECK(ggml_ts_get_stage_profile() == 1, "stage_profile did not enable");
++
++        // Reset back to default OFF (-1) so subsequent tests see clean defaults!
++        ggml_ts_set_cuda_pascal_lut(-1);
++        ggml_ts_set_cuda_fused_moe(-1);
++        ggml_ts_set_cuda_pascal_grouped(-1);
++        ggml_ts_set_cuda_pascal_dp4a(-1);
++        ggml_ts_set_stage_profile(-1);
++    }
++
+     printf("  [PASS] Test 5  All --ts-* CLI flags + UVA/RAM/RAM-cache/expert-placement round-trip verified\n");
+     return 0;
+ }
+-- 
+2.56.0
+
