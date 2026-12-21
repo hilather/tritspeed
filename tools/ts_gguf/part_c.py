@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import re
 from typing import Any, Callable, Sequence
 
@@ -93,6 +94,41 @@ def dequant_q1_0(raw: bytes, shape_c: tuple[int, ...]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Engine-Pending Requirement Gate (PR #61 review item 1)
+# ---------------------------------------------------------------------------
+
+def check_engine_pending_requirements(
+    pf: PlaneFile,
+    allow_engine_pending: bool,
+    *,
+    supported_features: set[str] | None = None,
+) -> list[str]:
+    """Return required runtime feature tags (`peel-pr54`, `corr-c2`) and refuse unsupported ones by default."""
+    supported = supported_features or set()
+    needed: list[str] = []
+    missing_msgs: list[str] = []
+    if pf.peel_tensors:
+        needed.append("peel-pr54")
+        if "peel-pr54" not in supported:
+            missing_msgs.append(
+                "peel tensors (blk.N.ffn_{gate,up,down}_exps_lr_{a,b}) require PR #54 ('peel-pr54') engine runtime"
+            )
+    if pf.extra_corr_tensors:
+        needed.append("corr-c2")
+        if "corr-c2" not in supported:
+            missing_msgs.append(
+                "non-peel corr_* tensors (*.corr_a/*.corr_b/ffn_exp_corr_map) require Part C-2 ('corr-c2') engine runtime"
+            )
+    if missing_msgs and not allow_engine_pending:
+        raise SystemExit(
+            "REFUSE: output requires engine runtime features not present on this stack: "
+            + "; ".join(missing_msgs)
+            + ". Pass --allow-engine-pending to pack anyway (writes tritspeed.requires metadata)."
+        )
+    return needed
+
+
+# ---------------------------------------------------------------------------
 # §5.2 Uniform-Count Pruned Experts (Keep Lists)
 # ---------------------------------------------------------------------------
 
@@ -112,6 +148,8 @@ class PrunePlan:
             "n_pruned_layers": len(self.keep_by_layer),
             "renormalizes": self.renormalizes,
             "reweighted": self.reweighted,
+            "topk_norm_k_max_safe": self.n_kept,
+            "invalidates_tsusage1": True,
         }
 
 
@@ -123,28 +161,60 @@ def _arch_renormalizes_topk(body: GgufInput, arch: str) -> bool:
     return bool(_ARCH_IMPLICIT_EXPERT_NORM.get(arch, False))
 
 
-def analyze_pruning(body: GgufInput, pf: PlaneFile, allow_reweight: bool) -> PrunePlan | None:
+def analyze_pruning(
+    body: GgufInput,
+    pf: PlaneFile,
+    allow_reweight: bool,
+    usage_profile_path: str | None = None,
+) -> PrunePlan | None:
     """Validate §5.2 `blk.N.keep` masks and return a PrunePlan if uniform-count pruning is requested."""
     if not pf.keep_masks:
         return None
 
+    # Pruning renumbers expert IDs, invalidating TSUSAGE1 usage/hot-set profiles keyed by original IDs
+    if usage_profile_path:
+        raise SystemExit(
+            f"REFUSE: pruning renumbers expert IDs, invalidating TSUSAGE1 usage/hot-set profile "
+            f"{usage_profile_path!r} keyed by original expert IDs; regenerate usage profile against the pruned GGUF"
+        )
+    usage_kvs = [kv.key for kv in body.kvs if kv.key.startswith(("tritspeed.usage", "tritspeed.hot_set"))]
+    if usage_kvs:
+        raise SystemExit(
+            f"REFUSE: pruning renumbers expert IDs, invalidating body TSUSAGE1/hot-set metadata {usage_kvs}"
+        )
+
     arch = str(body.kv_value("general.architecture") or "")
     n_expert_kv = body.kv_value(f"{arch}.expert_count")
     n_used_kv = body.kv_value(f"{arch}.expert_used_count")
+    block_count_kv = body.kv_value(f"{arch}.block_count")
     if n_expert_kv is None:
         raise SystemExit(f"REFUSE: body GGUF missing {arch}.expert_count for expert pruning")
     n_expert_orig = int(n_expert_kv)
     n_used = int(n_used_kv) if n_used_kv is not None else 1
+    n_main_layers = int(block_count_kv) if block_count_kv is not None else None
 
-    # Discover all MoE layers in body (those with ffn_gate_inp.weight)
+    # Discover all MoE layers in body (those with ffn_gate_inp.weight) and check for nextn/MTP layers
     moe_layers: list[int] = []
+    nextn_moe_layers: list[int] = []
     for t in body.tensors:
         m = ROUTER_TENSOR_RE.match(t.name)
         if m and m.group(2) == "ffn_gate_inp.weight":
-            moe_layers.append(int(m.group(1)))
+            li = int(m.group(1))
+            moe_layers.append(li)
+            is_nextn = (n_main_layers is not None and li >= n_main_layers) or any(
+                nm.startswith(f"blk.{li}.nextn.") for nm in body.tensor_map
+            )
+            if is_nextn:
+                nextn_moe_layers.append(li)
     moe_layers = sorted(set(moe_layers))
+    nextn_moe_layers = sorted(set(nextn_moe_layers))
     if not moe_layers:
         raise SystemExit("REFUSE: plane file provides blk.N.keep masks, but body GGUF has no MoE router tensors")
+    if nextn_moe_layers:
+        raise SystemExit(
+            f"REFUSE: body GGUF contains nextn/MTP MoE layer(s) {nextn_moe_layers}; pruning renumbers experts "
+            f"and nextn/MTP pruning is not supported yet (drop nextn layers or wait for nextn pruning test coverage)"
+        )
 
     extra_keep = sorted(set(pf.keep_masks.keys()) - set(moe_layers))
     if extra_keep:
@@ -180,6 +250,19 @@ def analyze_pruning(body: GgufInput, pf: PlaneFile, allow_reweight: bool) -> Pru
         )
     n_kept = unique_counts[0]
 
+    # PR #55 TRITSPEED_TOPK_NORM_K matches masking only when K <= kept experts
+    env_topk_norm = os.environ.get("TRITSPEED_TOPK_NORM_K")
+    if env_topk_norm is not None and env_topk_norm.strip():
+        try:
+            k_override = int(env_topk_norm.strip())
+        except ValueError as exc:
+            raise SystemExit(f"REFUSE: invalid TRITSPEED_TOPK_NORM_K={env_topk_norm!r}") from exc
+        if k_override > n_kept:
+            raise SystemExit(
+                f"REFUSE: TRITSPEED_TOPK_NORM_K={k_override} exceeds kept expert count {n_kept} "
+                f"(PR #55 top-k norm matches masking only when K <= kept experts)"
+            )
+
     renormalizes = _arch_renormalizes_topk(body, arch)
     if not renormalizes and not allow_reweight:
         raise SystemExit(
@@ -198,10 +281,19 @@ def analyze_pruning(body: GgufInput, pf: PlaneFile, allow_reweight: bool) -> Pru
     )
 
 
+def _dequant_q8_0(raw: bytes, shape_c: tuple[int, ...]) -> np.ndarray:
+    """Reference float32 dequantizer for stock ggml Q8_0 (34 B / 32 weights: fp16 d + 32 int8)."""
+    nb = int(math.prod(shape_c)) // 32
+    buf = np.frombuffer(raw, dtype=np.uint8).reshape(nb, 34)
+    d = np.ascontiguousarray(buf[:, 0:2]).view("<f2").astype(np.float32)  # [nb, 1]
+    qs = buf[:, 2:34].view(np.int8).astype(np.float32)                   # [nb, 32]
+    return (d * qs).reshape(shape_c)
+
+
 def slice_body_tensor_axis0(
     body: GgufInput, name: str, keep_idx: np.ndarray
 ) -> tuple[tuple[int, ...], int, bytes, np.ndarray]:
-    """Slice a float body tensor (F32/F16/BF16) along axis 0 by `keep_idx`, returning (new_shape, tid, raw_bytes, f32_arr)."""
+    """Slice a body tensor (F32/F16/BF16 or block-aligned Q8_0) along axis 0 by `keep_idx`."""
     t = body.tensor_map[name]
     raw = body.tensor_u8_view(name)
     new_shape = (int(keep_idx.size), *t.shape_c[1:])
@@ -215,8 +307,21 @@ def slice_body_tensor_axis0(
         arr_f32 = np.ascontiguousarray(bf16_to_f32(raw, t.shape_c)[keep_idx], dtype="<f4")
         raw_u8 = f32_to_bf16_u8(arr_f32)
         return new_shape, t.ggml_type, raw_u8.tobytes(), bf16_to_f32(raw_u8, new_shape)
+    if t.ggml_type == GGML_TYPE_Q8_0:
+        inner_elems = int(math.prod(t.shape_c[1:])) if len(t.shape_c) > 1 else 1
+        if len(t.shape_c) < 2 or t.shape_c[-1] % 32 != 0 or inner_elems % 32 != 0:
+            raise SystemExit(
+                f"REFUSE: cannot slice Q8_0 tensor {name!r} of shape {t.shape_c} along axis 0 "
+                f"(inner dim must be a multiple of Q8_0 block size 32)"
+            )
+        row_bytes = (inner_elems // 32) * 34
+        rows_u8 = raw.reshape(t.shape_c[0], row_bytes)
+        sliced_u8 = np.ascontiguousarray(rows_u8[keep_idx], dtype=np.uint8)
+        sl_bytes = sliced_u8.tobytes()
+        return new_shape, t.ggml_type, sl_bytes, _dequant_q8_0(sl_bytes, new_shape)
     raise SystemExit(
-        f"REFUSE: cannot prune non-float tensor {name!r} of type {type_name(t.ggml_type)} along expert axis 0"
+        f"REFUSE: cannot prune body tensor {name!r} of unsupported type {type_name(t.ggml_type)} "
+        f"(ggml_type={t.ggml_type}) along expert axis 0; supported types are F32, F16, BF16, and block-aligned Q8_0"
     )
 
 
@@ -284,6 +389,8 @@ def build_peel_specs_and_kvs(
     prune_plan: PrunePlan | None,
     planes_by_layer: dict[int, np.ndarray],
     sha_fn: Callable[[np.ndarray], str],
+    *,
+    orig_planes_by_layer: dict[int, np.ndarray] | None = None,
 ) -> tuple[list[tuple[OutputTensorSpec, TensorReportEntry, Callable[[], str]]], list[GgufKV]]:
     """Build PR #54 (`blk.N.ffn_{gate,up,down}_exps_lr_{a,b}` F16) tensors and `tritspeed.peel.*` KVs."""
     if not pf.peel_tensors:
@@ -325,7 +432,9 @@ def build_peel_specs_and_kvs(
 
         keep_idx = prune_plan.keep_by_layer.get(li) if prune_plan is not None else None
         pl_l = planes_by_layer.get(li)
+        pl_orig = orig_planes_by_layer.get(li) if orig_planes_by_layer is not None else None
         n_1p = int(np.sum(pl_l == 1)) if pl_l is not None else None
+        n_1p_orig = int(np.sum(pl_orig == 1)) if pl_orig is not None else None
 
         layer_rank: int | None = None
         for (proj, ab), key in sorted(pmap.items()):
@@ -339,22 +448,42 @@ def build_peel_specs_and_kvs(
             elif r_cur != layer_rank:
                 raise SystemExit(f"REFUSE: layer {li} peel rank mismatch on {key!r}: {r_cur} != {layer_rank}")
 
-            # Check expert dimension: full-E (pre- or post-prune) or 1p-only packed
-            slice_keep = False
+            # Check expert dimension: full-E (pre- or post-prune) or 1p-only packed (remapping pre-prune 1p local IDs!)
+            slice_idx: np.ndarray | None = None
             if keep_idx is not None and e_lr == n_expert_orig and e_lr != n_expert_eff:
-                slice_keep = True
+                slice_idx = keep_idx
                 out_e = n_expert_eff
                 is_1p = False
-            elif e_lr == n_expert_eff:
+            elif e_lr == n_expert_eff and peel_1p_only_opt is not True:
                 out_e = n_expert_eff
                 is_1p = False
+            elif (
+                keep_idx is not None
+                and pl_orig is not None
+                and n_1p_orig is not None
+                and n_1p is not None
+                and e_lr == n_1p_orig
+                and (e_lr != n_1p or peel_1p_only_opt is True)
+            ):
+                # Remap pre-prune 1p_only local IDs to the surviving kept 1p experts in compact order
+                orig_1p = np.flatnonzero(pl_orig == 1)
+                kept_set = set(int(x) for x in keep_idx.tolist())
+                sub_idx = np.array([j for j, orig_e in enumerate(orig_1p.tolist()) if orig_e in kept_set], dtype=np.int32)
+                if sub_idx.size != n_1p:
+                    raise SystemExit(
+                        f"REFUSE: cannot remap 1p_only peel tensor {key!r} across pruning "
+                        f"(remapped {sub_idx.size} != post-prune 1p count {n_1p})"
+                    )
+                slice_idx = sub_idx
+                out_e = n_1p
+                is_1p = True
             elif n_1p is not None and e_lr == n_1p:
                 out_e = n_1p
                 is_1p = True
             else:
                 raise SystemExit(
                     f"REFUSE: peel tensor {key!r} has E_lr={e_lr}, expected {n_expert_eff} "
-                    f"(or 1p count {n_1p})"
+                    f"(or 1p count {n_1p}, or pre-prune 1p count {n_1p_orig})"
                 )
             if inferred_1p_only is None:
                 inferred_1p_only = is_1p
@@ -366,13 +495,13 @@ def build_peel_specs_and_kvs(
             n_el = int(math.prod(out_shape))
             sha_box: list[str] = [""]
 
-            def _make_peel_fn(k: str, do_slice: bool, kidx: np.ndarray | None, sbox: list[str]) -> Callable[[], np.ndarray]:
+            def _make_peel_fn(k: str, sidx: np.ndarray | None, sbox: list[str]) -> Callable[[], np.ndarray]:
                 def _load() -> np.ndarray:
                     arr = np.array(pf.get_raw_tensor(k), copy=True)
                     if not np.all(np.isfinite(arr.astype(np.float32))):
                         raise SystemExit(f"REFUSE: peel tensor {k!r} contains NaN or Inf")
-                    if do_slice and kidx is not None:
-                        arr = arr[kidx]
+                    if sidx is not None:
+                        arr = arr[sidx]
                     a16 = np.ascontiguousarray(arr, dtype="<f2")
                     sbox[0] = sha_fn(a16.astype(np.float32))
                     return a16.view(np.uint8).ravel()
@@ -380,7 +509,7 @@ def build_peel_specs_and_kvs(
 
             spec = OutputTensorSpec(
                 name=key, shape_c=out_shape, ggml_type=GGML_TYPE_F16, nbytes=out_nbytes,
-                data_fn=_make_peel_fn(key, slice_keep, keep_idx, sha_box),
+                data_fn=_make_peel_fn(key, slice_idx, sha_box),
             )
             rep = TensorReportEntry(
                 name=key, shape=list(out_shape), type_in=f"planes({dt})", type_out="F16",
@@ -405,6 +534,8 @@ def build_extra_corr_specs_and_kvs(
     s_in: np.ndarray | None,
     s_mid: np.ndarray | None,
     sha_fn: Callable[[np.ndarray], str],
+    *,
+    prune_plan: PrunePlan | None = None,
 ) -> tuple[list[tuple[OutputTensorSpec, TensorReportEntry, Callable[[], str]]], list[GgufKV]]:
     """Build non-peel §5.3 correction tensors (`*.corr_a`, `*.corr_b`, `*.ffn_exp_corr_map`) with float64 basis fold."""
     if not pf.extra_corr_tensors:
@@ -418,34 +549,67 @@ def build_extra_corr_specs_and_kvs(
     corr_scale = float(corr_meta.get("scale", 1.0))
     rot = pf.header.rotation
 
+    # Validate / remap ffn_exp_corr_map when pruning renumbers experts
+    remapped_slots: dict[tuple[int, int], np.ndarray] = {}  # (layer, row 0=gu/1=dn) -> old slot indices kept
     specs_out: list[tuple[OutputTensorSpec, TensorReportEntry, Callable[[], str]]] = []
     for key in sorted(pf.extra_corr_tensors):
-        dt, shp = pf.get_tensor_info(key)
-        if CORR_MAP_RE.match(key):
-            if dt != "I16" or len(shp) != 2 or shp[0] != 2:
-                raise SystemExit(f"REFUSE: {key!r} must be I16 [2, n_expert], got {dt}{shp}")
-            arr_m = np.array(pf.get_raw_tensor(key), dtype="<i2", copy=True)
-            b = arr_m.tobytes()
-            sha_m = sha_fn(arr_m.astype(np.float32))
-            spec = OutputTensorSpec(
-                name=key, shape_c=shp, ggml_type=GGML_TYPE_I16, nbytes=len(b),
-                data_fn=lambda bb=b: np.frombuffer(bb, dtype=np.uint8),
-            )
-            rep = TensorReportEntry(
-                name=key, shape=list(shp), type_in="planes(I16)", type_out="I16",
-                status="added", n_elems=int(arr_m.size), bytes_out=len(b), bpw=16.0,
-            )
-            specs_out.append((spec, rep, lambda s=sha_m: s))
+        cm = CORR_MAP_RE.match(key)
+        if not cm:
             continue
+        li = int(cm.group(1))
+        dt, shp = pf.get_tensor_info(key)
+        if dt != "I16" or len(shp) != 2 or shp[0] != 2:
+            raise SystemExit(f"REFUSE: {key!r} must be I16 [2, n_expert], got {dt}{shp}")
+        arr_m = np.array(pf.get_raw_tensor(key), dtype="<i2", copy=True)
+        if prune_plan is not None and li in prune_plan.keep_by_layer:
+            kidx = prune_plan.keep_by_layer[li]
+            if shp[1] == prune_plan.n_expert_orig and shp[1] != kidx.size:
+                # Remap expert axis from E_orig -> E_kept and compact correction slot indices
+                arr_sliced = arr_m[:, kidx].copy()
+                for row in (0, 1):
+                    used = sorted({int(x) for x in arr_sliced[row].tolist() if int(x) >= 0})
+                    remap = {old_s: new_s for new_s, old_s in enumerate(used)}
+                    for j in range(arr_sliced.shape[1]):
+                        v = int(arr_sliced[row, j])
+                        arr_sliced[row, j] = remap[v] if v >= 0 else -1
+                    remapped_slots[(li, row)] = np.array(used, dtype=np.int32)
+                arr_m = arr_sliced
+                shp = tuple(arr_m.shape)
+            elif shp[1] != kidx.size:
+                raise SystemExit(
+                    f"REFUSE: {key!r} has width {shp[1]}, expected pruned {kidx.size} or original {prune_plan.n_expert_orig}"
+                )
+        b = np.ascontiguousarray(arr_m, dtype="<i2").tobytes()
+        sha_m = sha_fn(arr_m.astype(np.float32))
+        spec = OutputTensorSpec(
+            name=key, shape_c=shp, ggml_type=GGML_TYPE_I16, nbytes=len(b),
+            data_fn=lambda bb=b: np.frombuffer(bb, dtype=np.uint8),
+        )
+        rep = TensorReportEntry(
+            name=key, shape=list(shp), type_in="planes(I16)", type_out="I16",
+            status="added", n_elems=int(arr_m.size), bytes_out=len(b), bpw=16.0,
+        )
+        specs_out.append((spec, rep, lambda s=sha_m: s))
 
+    for key in sorted(pf.extra_corr_tensors):
+        if CORR_MAP_RE.match(key):
+            continue
         m = CORR_AB_RE.match(key)
         if not m:
             raise SystemExit(f"REFUSE: unrecognized extra correction tensor {key!r}")
-        proj, ab = m.group(2), m.group(3)
+        li, proj, ab = int(m.group(1)), m.group(2), m.group(3)
+        dt, shp = pf.get_tensor_info(key)
         if dt not in ("F16", "F32") or len(shp) != 3:
             raise SystemExit(f"REFUSE: {key!r} must be 3D F16/F32, got {dt}{shp}")
 
         arr_f64 = np.array(pf.get_raw_tensor(key), copy=True).astype(np.float64)
+        row_idx = 1 if proj == "down" else 0
+        if (li, row_idx) in remapped_slots:
+            keep_slots = remapped_slots[(li, row_idx)]
+            if keep_slots.size == 0:
+                continue
+            arr_f64 = arr_f64[keep_slots]
+            shp = tuple(arr_f64.shape)
         if not np.all(np.isfinite(arr_f64)):
             raise SystemExit(f"REFUSE: correction tensor {key!r} contains NaN or Inf")
 

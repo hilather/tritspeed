@@ -50,6 +50,7 @@ from ts_gguf.gguf_io import (  # noqa: E402
     GGUFValueType,
     GgufInput,
     GgufKV,
+    OutputTensorSpec,
     write_gguf_via_gguf_py,
 )
 from ts_gguf.lora import export_lora_adapter  # noqa: E402
@@ -61,7 +62,7 @@ from ts_gguf.pack import (  # noqa: E402
     run_check3_load_and_run,
     run_ts_gguf_check_hash,
 )
-from ts_gguf.part_c import GGML_TYPE_Q1_0, dequant_q1_0, encode_q1_0  # noqa: E402
+from ts_gguf.part_c import GGML_TYPE_Q1_0, GGML_TYPE_Q8_0, dequant_q1_0, encode_q1_0  # noqa: E402
 from ts_gguf.planes import (  # noqa: E402
     PlaneFileHeader,
     RotationSpec,
@@ -159,6 +160,102 @@ def test_52_pruned_experts(td: Path, check_bin: Path, eval_bin: Path) -> None:
             assert gi.tensor_map["blk.1.ffn_gate_inp.weight"].shape_c == (3, 256)
             assert gi.kv_value("tritspeed.expert_keep.0") == [0, 2, 3]
             assert gi.kv_value("tritspeed.expert_keep.1") == [0, 1, 3]
+            if layout == "split-gear":
+                # Verify split-gear ffn_exp_map is compacted & remapped to kept experts [0,2,3] (planes [1,1,2])
+                # and [0,1,3] (planes [1,2,2])!
+                gear_ids = json.loads(gi.kv_value("tritspeed.exp_map_gear_ids"))
+                g1p, g2p = int(gear_ids["ptq1_0"]), int(gear_ids["ptq2_0"])
+                emap0 = gi.tensor_u8_view("blk.0.ffn_exp_map").view("<i2").reshape(2, 3)
+                emap1 = gi.tensor_u8_view("blk.1.ffn_exp_map").view("<i2").reshape(2, 3)
+                assert [(int(c) >> 12, int(c) & 0xFFF) for c in emap0[0]] == [(g1p, 0), (g1p, 1), (g2p, 0)]
+                assert [(int(c) >> 12, int(c) & 0xFFF) for c in emap1[0]] == [(g1p, 0), (g2p, 0), (g2p, 1)]
+                assert np.array_equal(emap0[0], emap0[1]) and np.array_equal(emap1[0], emap1[1])
+
+    # PR #61 review checks:
+    # (a) TSUSAGE1 usage profile passed alongside pruning -> MUST REFUSE
+    try:
+        pack_model(
+            body, td / "c52_usage_refuse.gguf", planes_path=pf_pruned, layout="split-gear",
+            usage_profile="/tmp/fake.tsusage1", check_bin=check_bin, eval_bin=eval_bin,
+            run_check3=False, log=lambda *_: None,
+        )
+        raise AssertionError("expected refusal for TSUSAGE1 alongside pruning")
+    except SystemExit as exc:
+        assert "REFUSE" in str(exc) and "TSUSAGE1" in str(exc)
+
+    # (b) TRITSPEED_TOPK_NORM_K > n_kept -> MUST REFUSE
+    prev_k_env = os.environ.get("TRITSPEED_TOPK_NORM_K")
+    try:
+        os.environ["TRITSPEED_TOPK_NORM_K"] = "4"
+        try:
+            pack_model(
+                body, td / "c52_topknorm_refuse.gguf", planes_path=pf_pruned, layout="split-gear",
+                check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+            )
+            raise AssertionError("expected refusal for TRITSPEED_TOPK_NORM_K > n_kept")
+        except SystemExit as exc:
+            assert "REFUSE" in str(exc) and "TRITSPEED_TOPK_NORM_K" in str(exc)
+    finally:
+        if prev_k_env is None:
+            os.environ.pop("TRITSPEED_TOPK_NORM_K", None)
+        else:
+            os.environ["TRITSPEED_TOPK_NORM_K"] = prev_k_env
+
+    # (c) Body with nextn/MTP MoE layer during pruning -> MUST REFUSE
+    body_nextn = td / "c52_q4_nextn.gguf"
+    with GgufInput(body) as gi:
+        nx_specs = [
+            _spec_f32(t.name, np.array(gi.tensor_u8_view(t.name).view("<f4").reshape(t.shape_c), copy=True))
+            for t in gi.tensors
+        ]
+        nx_specs.append(_spec_f32("blk.2.ffn_gate_inp.weight", np.zeros((4, 256), dtype="<f4")))
+        nx_specs.append(_spec_f32("blk.2.nextn.eh_proj.weight", np.zeros((256, 512), dtype="<f4")))
+        write_gguf_via_gguf_py(body_nextn, arch="qwen4exp", kvs=gi.kvs, tensors=nx_specs, alignment=32)
+    try:
+        pack_model(
+            body_nextn, td / "c52_nextn_refuse.gguf", planes_path=pf_pruned, layout="split-gear",
+            check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+        )
+        raise AssertionError("expected refusal when pruning body with nextn/MTP layer")
+    except SystemExit as exc:
+        assert "REFUSE" in str(exc) and "nextn" in str(exc)
+
+    # (d) Block-aligned Q8_0 router row slicing on axis 0 -> PASS with Check 1 bit-exact readback!
+    def _encode_q8_0(arr_f32: np.ndarray) -> bytes:
+        g = arr_f32.reshape(-1, 32)
+        d = (np.max(np.abs(g), axis=-1) / 127.0).astype("<f2")
+        d32 = d.astype(np.float32)[:, None]
+        q = np.clip(np.round(np.where(d32 > 0, g / d32, 0.0)), -127, 127).astype(np.int8)
+        out_u8 = np.empty((g.shape[0], 34), dtype=np.uint8)
+        out_u8[:, 0:2] = d.view(np.uint8).reshape(-1, 2)
+        out_u8[:, 2:34] = q.view(np.uint8)
+        return out_u8.tobytes()
+
+    body_q8r = td / "c52_q4_q8router.gguf"
+    with GgufInput(body) as gi:
+        q8_specs = []
+        for t in gi.tensors:
+            arr = np.array(gi.tensor_u8_view(t.name).view("<f4").reshape(t.shape_c), copy=True)
+            if t.name == "blk.0.ffn_gate_inp.weight":
+                b_q8 = _encode_q8_0(arr)
+                q8_specs.append(
+                    OutputTensorSpec(
+                        name=t.name, shape_c=t.shape_c, ggml_type=GGML_TYPE_Q8_0, nbytes=len(b_q8),
+                        data_fn=lambda bb=b_q8: np.frombuffer(bb, dtype=np.uint8),
+                    )
+                )
+            else:
+                q8_specs.append(_spec_f32(t.name, arr))
+        write_gguf_via_gguf_py(body_q8r, arch="qwen4exp", kvs=gi.kvs, tensors=q8_specs, alignment=32)
+    out_q8r = td / "c52_q8router_pruned.gguf"
+    rep_q8r = pack_model(
+        body_q8r, out_q8r, planes_path=pf_pruned, layout="split-gear",
+        check_bin=check_bin, eval_bin=eval_bin, check3_tokens=8, log=lambda *_: None,
+    )
+    assert rep_q8r.checks["readback"]["ok"] is True
+    with GgufInput(out_q8r) as gi:
+        assert gi.tensor_map["blk.0.ffn_gate_inp.weight"].ggml_type == GGML_TYPE_Q8_0
+        assert gi.tensor_map["blk.0.ffn_gate_inp.weight"].shape_c == (3, 256)
 
     # Varying kept counts per layer -> MUST REFUSE cleanly (needs Part C-2 engine support)
     pf_vary = td / "c52_vary.tsplanes.safetensors"
@@ -282,19 +379,56 @@ def test_53_and_54_peel_corr_and_router(td: Path, check_bin: Path, eval_bin: Pat
         extra_tensors=extra_peel,
     )
     out_peel = td / "c53_peel_out.gguf"
-    # Note: PR #54 engine is a separate open PR; Check 1 verifies bit-identical read-back of every peel & router tensor.
+    # Default MUST REFUSE engine-pending peel tensors (requires PR #54) unless --allow-engine-pending is set
+    try:
+        pack_model(
+            body, out_peel, planes_path=pf_peel, layout="split-gear",
+            check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+        )
+        raise AssertionError("expected refusal for engine-pending peel tensors without --allow-engine-pending")
+    except SystemExit as exc:
+        assert "REFUSE" in str(exc) and "peel-pr54" in str(exc) and "--allow-engine-pending" in str(exc)
+
     rep_peel = pack_model(
-        body, out_peel, planes_path=pf_peel, layout="split-gear",
+        body, out_peel, planes_path=pf_peel, layout="split-gear", allow_engine_pending=True,
         check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
     )
     assert rep_peel.checks["readback"]["ok"] is True
+    assert rep_peel.summary["requires"] == ["peel-pr54"]
+    assert "peel-pr54" in rep_peel.to_text()
     with GgufInput(out_peel) as gi:
+        assert gi.kv_value("tritspeed.requires") == ["peel-pr54"]
         assert gi.kv_value("tritspeed.peel.rank") == [r, r]
         assert gi.kv_value("tritspeed.peel.rotated") is True
         assert gi.kv_value("tritspeed.peel.1p_only") is True
         assert gi.tensor_map["blk.0.ffn_gate_exps_lr_a"].shape_c == (2, r, D)
         assert gi.tensor_map["blk.0.ffn_gate_exps_lr_a"].ggml_type == GGML_TYPE_F16
         assert np.array_equal(gi.tensor_u8_view("blk.0.ffn_gate_inp.weight").view("<f4").reshape(E, D), new_router)
+
+    # 3a-prune: Verify remapping pre-prune 1p_only peel tensors across pruning (planes [1,2,1,2], keep [0,1,2,3]->[1,2,3] drops 1p expert 0!)
+    extra_peel_pruned = dict(extra_peel)
+    extra_peel_pruned["blk.0.keep"] = np.array([0, 1, 1, 1], dtype=np.uint8)  # keeps [1(2p), 2(1p), 3(2p)] -> only old 1p slot 1 survives!
+    extra_peel_pruned["blk.1.keep"] = np.array([1, 1, 0, 1], dtype=np.uint8)  # keeps [0(1p), 1(2p), 3(2p)] -> only old 1p slot 0 survives!
+    pf_peel_pr = td / "c53_peel_pruned.tsplanes.safetensors"
+    write_plane_file(
+        pf_peel_pr,
+        PlaneFileHeader(
+            rotation=RotationSpec(mode="hadamard", block_in=128, block_mid=128, signs="identity"),
+            peel={"rotated": True, "1p_only": True},
+        ),
+        weights,
+        extra_tensors=extra_peel_pruned,
+    )
+    out_peel_pr = td / "c53_peel_pruned_out.gguf"
+    pack_model(
+        body, out_peel_pr, planes_path=pf_peel_pr, layout="split-gear", allow_engine_pending=True,
+        check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+    )
+    with GgufInput(out_peel_pr) as gi:
+        g0 = gi.tensor_u8_view("blk.0.ffn_gate_exps_lr_a").view("<f2").reshape(1, r, D)
+        g1 = gi.tensor_u8_view("blk.1.ffn_gate_exps_lr_a").view("<f2").reshape(1, r, D)
+        assert np.array_equal(g0[0], extra_peel["blk.0.ffn_gate_exps_lr_a"][1])
+        assert np.array_equal(g1[0], extra_peel["blk.1.ffn_gate_exps_lr_a"][0])
 
     # 3b. Replacement router + Check 3 against --reference-out (verifies router replacement changes & matches ref!)
     pf_router = td / "c54_router.tsplanes.safetensors"
@@ -357,12 +491,25 @@ def test_53_and_54_peel_corr_and_router(td: Path, check_bin: Path, eval_bin: Pat
         },
     )
     out_corr = td / "c53_corr_out.gguf"
+    # Default MUST REFUSE engine-pending corr_* tensors (requires Part C-2) unless --allow-engine-pending is set
+    try:
+        pack_model(
+            body, out_corr, planes_path=pf_corr, layout="split-gear",
+            check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
+        )
+        raise AssertionError("expected refusal for engine-pending corr_* tensors without --allow-engine-pending")
+    except SystemExit as exc:
+        assert "REFUSE" in str(exc) and "corr-c2" in str(exc) and "--allow-engine-pending" in str(exc)
+
     rep_corr = pack_model(
-        body, out_corr, planes_path=pf_corr, layout="split-gear",
+        body, out_corr, planes_path=pf_corr, layout="split-gear", allow_engine_pending=True,
         check_bin=check_bin, eval_bin=eval_bin, run_check3=False, log=lambda *_: None,
     )
     assert rep_corr.checks["readback"]["ok"] is True
+    assert rep_corr.summary["requires"] == ["corr-c2"]
+    assert "corr-c2" in rep_corr.to_text()
     with GgufInput(out_corr) as gi:
+        assert gi.kv_value("tritspeed.requires") == ["corr-c2"]
         assert gi.kv_value("tritspeed.corr_basis") == "unrotated"
         assert abs(float(gi.kv_value("tritspeed.corr_scale")) - 0.5) < 1e-6
         assert gi.tensor_map["blk.0.ffn_gate_up_exps.corr_a"].ggml_type == GGML_TYPE_Q1_0
@@ -560,6 +707,20 @@ def test_55_router_lora_on_split_gear(td: Path, eval_bin: Path, check_bin: Path)
     print("    PASS: §5.4 router LoRA works on split-gear layout without engine changes")
 
 
+def _check_lora_deps() -> str | None:
+    """Return a skip reason if optional §5.5 LoRA dependencies (torch + llama.cpp/conversion) are missing."""
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        return "PyTorch (torch) not installed"
+    env_src = os.environ.get("TRITSPEED_LLAMA_SRC")
+    candidates = [Path(env_src)] if env_src else []
+    candidates.extend([REPO_ROOT / "llama.cpp-tritspeed", REPO_ROOT / "llama.cpp"])
+    if not any((c / "conversion").is_dir() for c in candidates):
+        return "pinned llama.cpp/conversion not found (set TRITSPEED_LLAMA_SRC)"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="")
@@ -572,13 +733,18 @@ def main() -> int:
         eval_bin = find_tool_binary(None, "ts-pack-eval")
     assert check_bin and check_bin.is_file() and eval_bin and eval_bin.is_file()
 
+    lora_skip = _check_lora_deps()
     with tempfile.TemporaryDirectory(prefix="ts-part-c-") as tmp:
         td = Path(tmp)
         test_51_sink_experts(td, check_bin, eval_bin)
         test_52_pruned_experts(td, check_bin, eval_bin)
         test_53_and_54_peel_corr_and_router(td, check_bin, eval_bin)
-        test_55_body_lora_and_merge(td, check_bin, eval_bin)
-        test_55_router_lora_on_split_gear(td, eval_bin, check_bin)
+        if lora_skip is not None:
+            print(f"[4/5] SKIP: §5.5 body LoRA & --merge-lora ({lora_skip})")
+            print(f"[5/5] SKIP: §5.4 router LoRA on split-gear ({lora_skip})")
+        else:
+            test_55_body_lora_and_merge(td, check_bin, eval_bin)
+            test_55_router_lora_on_split_gear(td, eval_bin, check_bin)
 
     print("\nALL PART C PACKER-ONLY TESTS PASSED!")
     return 0

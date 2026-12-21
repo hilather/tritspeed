@@ -73,6 +73,7 @@ from .part_c import (
     build_expert_keep_kvs,
     build_extra_corr_specs_and_kvs,
     build_peel_specs_and_kvs,
+    check_engine_pending_requirements,
     resolve_replacement_tensor,
     slice_body_tensor_axis0,
 )
@@ -212,6 +213,7 @@ class PackPlan:
     tensors: list[PlannedTensor] = field(default_factory=list)
     rotation_summary: dict[str, Any] = field(default_factory=dict)
     pruning_summary: dict[str, Any] | None = None
+    requires: list[str] = field(default_factory=list)
     # Reference-out overrides (used by split-gear / pruning / replacements to emit float reference)
     ref_kvs: list[GgufKV] | None = None
     ref_tensors: list[OutputTensorSpec] | None = None
@@ -576,12 +578,15 @@ def _plan_from_planes_uniform(
     alignment: int,
     *,
     allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile_path: str | None = None,
 ) -> PackPlan:
     arch = str(body.kv_value("general.architecture") or "")
     if not arch:
         raise SystemExit("REFUSE: body GGUF is missing general.architecture")
-    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="uniform", alignment=alignment)
-    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight)
+    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="uniform", alignment=alignment, requires=requires)
+    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
     if prune_plan is not None:
         plan.pruning_summary = prune_plan.to_report_dict()
 
@@ -611,6 +616,7 @@ def _plan_from_planes_uniform(
     folded_weights: list[tuple[str, int]] = []
     ref_tensors: list[OutputTensorSpec] = []
     planes_by_layer: dict[int, np.ndarray] = {}
+    orig_planes_by_layer: dict[int, np.ndarray] = {}
 
     for t in body.tensors:
         t_in_name = type_name(t.ggml_type)
@@ -721,6 +727,9 @@ def _plan_from_planes_uniform(
         out_shape = (int(keep_idx_exp.size), *t.shape_c[1:]) if keep_idx_exp is not None else t.shape_c
         eff_planes = planes_arr[keep_idx_exp] if (planes_arr is not None and keep_idx_exp is not None) else planes_arr
         if li_exp is not None:
+            orig_planes_by_layer[li_exp] = (
+                planes_arr if planes_arr is not None else np.full((t.shape_c[0],), 2 if has_p2 else 1, dtype=np.uint8)
+            )
             if eff_planes is not None:
                 planes_by_layer[li_exp] = eff_planes
             else:
@@ -831,7 +840,9 @@ def _plan_from_planes_uniform(
         ref_extra_kvs.append(ek_kv)
         extra_kvs.extend(build_expert_keep_kvs(prune_plan))
 
-    peel_items, peel_kvs = build_peel_specs_and_kvs(body, pf, prune_plan, planes_by_layer, sha256_array_f32)
+    peel_items, peel_kvs = build_peel_specs_and_kvs(
+        body, pf, prune_plan, planes_by_layer, sha256_array_f32, orig_planes_by_layer=orig_planes_by_layer
+    )
     for sp, rp, sh_fn in peel_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(peel_kvs)
@@ -839,7 +850,7 @@ def _plan_from_planes_uniform(
     rot = pf.header.rotation
     s_in_c = _resolve_plane_sign_vector(pf, "in", rot.block_in) if rot.mode == "hadamard" else None
     s_mid_c = _resolve_plane_sign_vector(pf, "mid", rot.block_mid) if rot.mode == "hadamard" else None
-    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in_c, s_mid_c, sha256_array_f32)
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in_c, s_mid_c, sha256_array_f32, prune_plan=prune_plan)
     for sp, rp, sh_fn in corr_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(corr_kvs)
@@ -859,6 +870,8 @@ def _plan_from_planes_split_gear(
     alignment: int,
     *,
     allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile_path: str | None = None,
 ) -> PackPlan:
     arch = str(body.kv_value("general.architecture") or "")
     if arch not in SPLIT_GEAR_ARCHS:
@@ -868,8 +881,9 @@ def _plan_from_planes_split_gear(
     if body.kv_value("tritspeed.layout") not in (None, "split_gear_fused"):
         raise SystemExit(f"REFUSE: body GGUF already has incompatible tritspeed.layout={body.kv_value('tritspeed.layout')!r}")
 
-    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="split_gear_fused", alignment=alignment)
-    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight)
+    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="split_gear_fused", alignment=alignment, requires=requires)
+    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
     if prune_plan is not None:
         plan.pruning_summary = prune_plan.to_report_dict()
 
@@ -1008,6 +1022,7 @@ def _plan_from_planes_split_gear(
 
     used_gears: set[str] = set()
     planes_by_layer: dict[int, np.ndarray] = {}
+    orig_planes_by_layer: dict[int, np.ndarray] = {}
 
     def _sg_planes_meta(nm: str) -> tuple[tuple[int, ...], bool, np.ndarray | None]:
         ent = pf.weights[nm]
@@ -1061,6 +1076,7 @@ def _plan_from_planes_split_gear(
             pl_raw = np.full((E_orig,), 2 if has2 else 1, dtype=np.uint8)
 
         keep_idx_l = prune_plan.keep_by_layer.get(li) if prune_plan is not None else None
+        orig_planes_by_layer[li] = pl_raw
         pl = pl_raw[keep_idx_l] if keep_idx_l is not None else pl_raw
         E = int(pl.size)
         planes_by_layer[li] = pl
@@ -1247,12 +1263,14 @@ def _plan_from_planes_split_gear(
         ref_extra_kvs.append(ek_kv)
         extra_kvs.extend(build_expert_keep_kvs(prune_plan))
 
-    peel_items, peel_kvs = build_peel_specs_and_kvs(body, pf, prune_plan, planes_by_layer, sha256_array_f32)
+    peel_items, peel_kvs = build_peel_specs_and_kvs(
+        body, pf, prune_plan, planes_by_layer, sha256_array_f32, orig_planes_by_layer=orig_planes_by_layer
+    )
     for sp, rp, sh_fn in peel_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(peel_kvs)
 
-    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in, s_mid, sha256_array_f32)
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in, s_mid, sha256_array_f32, prune_plan=prune_plan)
     for sp, rp, sh_fn in corr_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(corr_kvs)
@@ -1477,6 +1495,8 @@ def pack_model(
     alignment: int = 16384,
     allow_scale_rounding: bool = False,
     allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile: str | os.PathLike[str] | None = None,
     merge_lora: str | os.PathLike[str] | None = None,
     base_hf: str | os.PathLike[str] | None = None,
     strict: bool = False,
@@ -1536,10 +1556,20 @@ def pack_model(
                     )
                 elif layout == "uniform":
                     assert pf is not None
-                    plan = _plan_from_planes_uniform(gguf_in, pf, alignment, allow_reweight=allow_reweight)
+                    plan = _plan_from_planes_uniform(
+                        gguf_in, pf, alignment,
+                        allow_reweight=allow_reweight,
+                        allow_engine_pending=allow_engine_pending,
+                        usage_profile_path=str(usage_profile) if usage_profile else None,
+                    )
                 else:
                     assert pf is not None
-                    plan = _plan_from_planes_split_gear(gguf_in, pf, alignment, allow_reweight=allow_reweight)
+                    plan = _plan_from_planes_split_gear(
+                        gguf_in, pf, alignment,
+                        allow_reweight=allow_reweight,
+                        allow_engine_pending=allow_engine_pending,
+                        usage_profile_path=str(usage_profile) if usage_profile else None,
+                    )
 
                 if merge_lora:
                     _apply_merge_lora_to_plan(plan, gguf_in, merge_lora, base_hf)
@@ -1562,6 +1592,10 @@ def pack_model(
                     GgufKV("tritspeed.type_registry", reg_json, int(GGUFValueType.STRING)),
                     GgufKV("tritspeed.builder", json.dumps(builder_info, separators=(",", ":")), int(GGUFValueType.STRING)),
                 ]
+                if plan.requires:
+                    meta_kvs.append(
+                        GgufKV("tritspeed.requires", list(plan.requires), int(GGUFValueType.ARRAY), int(GGUFValueType.STRING))
+                    )
                 final_kvs = _upsert_kvs(plan.kvs, meta_kvs)
 
                 # Stream output GGUF to <out>.partial via stock gguf-py; rename to <out> only after Checks 1-3 pass
@@ -1736,6 +1770,8 @@ def pack_model(
     report.finalize_summary()
     if plan.pruning_summary is not None:
         report.summary["pruning"] = plan.pruning_summary
+    if plan.requires:
+        report.summary["requires"] = list(plan.requires)
 
     json_p = Path(report_json) if report_json else Path(str(out_p) + ".report.json")
     txt_p = Path(report_txt) if report_txt else None
@@ -1756,6 +1792,16 @@ def _add_pack_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--alignment", type=int, default=16384, help="GGUF tensor alignment in bytes (default: 16384)")
     ap.add_argument("--allow-scale-rounding", action="store_true", help="Permit fp16 rounding of non-fp16 float scales")
     ap.add_argument("--allow-reweight", action="store_true", help="Permit pruning on non-renormalizing MoE archs (§5.2)")
+    ap.add_argument(
+        "--allow-engine-pending",
+        action="store_true",
+        help="Permit emitting engine-pending tensors (peel-pr54 / corr-c2); writes tritspeed.requires metadata",
+    )
+    ap.add_argument(
+        "--usage-profile",
+        default="",
+        help="Optional TSUSAGE1 usage/hot-set file (refused when pruning renumbers expert IDs)",
+    )
     ap.add_argument("--merge-lora", default="", help="Optional PEFT body LoRA dir to merge into non-ternary body tensors (§5.5)")
     ap.add_argument("--base-hf", default="", help="Optional HF config dir for --merge-lora")
     ap.add_argument("--strict", action="store_true", help="Refuse if any candidate tensor is not exact ternary")
@@ -1792,6 +1838,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         alignment=ns.alignment,
         allow_scale_rounding=ns.allow_scale_rounding,
         allow_reweight=ns.allow_reweight,
+        allow_engine_pending=ns.allow_engine_pending,
+        usage_profile=ns.usage_profile or None,
         merge_lora=ns.merge_lora or None,
         base_hf=ns.base_hf or None,
         strict=ns.strict,
