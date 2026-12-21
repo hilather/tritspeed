@@ -1,5 +1,6 @@
 {
   "arch": "qwen3moe",
+  "ffn_act": "swiglu",
   "expert_tensors": {
     "gate_up_layout": "separate",
     "gate": "ffn_gate_exps.weight",

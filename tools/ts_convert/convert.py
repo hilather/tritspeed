@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ ARCHS_DIR = Path(__file__).resolve().parent / "archs"
 @dataclass
 class ArchConfig:
     arch: str
+    ffn_act: str                  # must be "swiglu" for twinplane recipe
     gate_up_layout: str           # "fused", "separate", or "fused_or_separate"
     gate_up_tensor: str | None
     gate_tensor: str | None
@@ -77,14 +79,31 @@ class ArchConfig:
                     f"REFUSE: unsupported architecture {arch!r} (no {p.name}; supported: {avail})"
                 )
         data = json.loads(p.read_text(encoding="utf-8"))
+        ffn_act = str(data.get("ffn_act", "")).lower()
+        if ffn_act != "swiglu":
+            raise SystemExit(
+                f"REFUSE: twinplane recipe requires SwiGLU MoE experts (ffn_act='swiglu'), "
+                f"got ffn_act={ffn_act!r} in {p.name}"
+            )
         et = data["expert_tensors"]
+        gate_up_layout = str(et["gate_up_layout"])
+        if gate_up_layout not in ("fused", "separate", "fused_or_separate"):
+            raise SystemExit(
+                f"REFUSE: unsupported/gate-less expert gate_up_layout={gate_up_layout!r} in {p.name}; "
+                f"SwiGLU requires gate+up projections"
+            )
+        if gate_up_layout == "fused" and not et.get("gate_up"):
+            raise SystemExit(f"REFUSE: gate-less arch config {p.name} missing expert_tensors.gate_up")
+        if gate_up_layout == "separate" and (not et.get("gate") or not et.get("up")):
+            raise SystemExit(f"REFUSE: gate-less arch config {p.name} missing expert_tensors.gate/up")
         primary_w = str(data["routing_weights_node"])
         fallbacks = [str(x) for x in data.get("routing_weights_fallbacks", [primary_w])]
         if primary_w not in fallbacks:
             fallbacks = [primary_w] + fallbacks
         return cls(
             arch=str(data["arch"]),
-            gate_up_layout=str(et["gate_up_layout"]),
+            ffn_act=ffn_act,
+            gate_up_layout=gate_up_layout,
             gate_up_tensor=et.get("gate_up"),
             gate_tensor=et.get("gate"),
             up_tensor=et.get("up"),
@@ -141,20 +160,35 @@ def discover_moe_layers(gguf: GgufInput, cfg: ArchConfig) -> dict[int, dict[str,
 
         if cfg.gate_up_layout == "fused":
             if not has_fused:
-                raise SystemExit(f"REFUSE: layer {li} missing fused expert tensor {gu_name}")
+                raise SystemExit(f"REFUSE: layer {li} missing fused SwiGLU gate+up expert tensor {gu_name} (gate-less MoE not supported)")
+            gu_t = tmap[gu_name]
+            dn_t = tmap[name]
+            if len(gu_t.shape_c) != 3 or len(dn_t.shape_c) != 3 or gu_t.shape_c[1] != 2 * dn_t.shape_c[2]:
+                raise SystemExit(
+                    f"REFUSE: layer {li} fused tensor {gu_name} shape {gu_t.shape_c} does not match "
+                    f"2 * I from {name} shape {dn_t.shape_c} (gate-less or non-SwiGLU layout)"
+                )
             layers[li] = {"fused": True, "gate_up": gu_name, "gate": None, "up": None, "down": name}
         elif cfg.gate_up_layout == "separate":
             if not has_sep:
-                raise SystemExit(f"REFUSE: layer {li} missing separate expert tensors {g_name}/{u_name}")
+                raise SystemExit(f"REFUSE: layer {li} missing separate SwiGLU gate/up expert tensors {g_name}/{u_name} (gate-less MoE not supported)")
             layers[li] = {"fused": False, "gate_up": None, "gate": g_name, "up": u_name, "down": name}
         else:  # fused_or_separate
             if has_fused:
+                gu_t = tmap[gu_name]
+                dn_t = tmap[name]
+                if len(gu_t.shape_c) != 3 or len(dn_t.shape_c) != 3 or gu_t.shape_c[1] != 2 * dn_t.shape_c[2]:
+                    raise SystemExit(
+                        f"REFUSE: layer {li} fused tensor {gu_name} shape {gu_t.shape_c} does not match "
+                        f"2 * I from {name} shape {dn_t.shape_c} (gate-less or non-SwiGLU layout)"
+                    )
                 layers[li] = {"fused": True, "gate_up": gu_name, "gate": None, "up": None, "down": name}
             elif has_sep:
                 layers[li] = {"fused": False, "gate_up": None, "gate": g_name, "up": u_name, "down": name}
             else:
                 raise SystemExit(
-                    f"REFUSE: layer {li} has {name} but neither {gu_name} nor ({g_name}, {u_name})"
+                    f"REFUSE: layer {li} has {name} but neither SwiGLU {gu_name} nor ({g_name}, {u_name}) "
+                    f"(gate-less MoE not supported)"
                 )
 
     if not layers:
@@ -162,6 +196,65 @@ def discover_moe_layers(gguf: GgufInput, cfg: ArchConfig) -> dict[int, dict[str,
             f"REFUSE: no MoE expert layers matching *.*.{cfg.down_tensor} found in {gguf.path}"
         )
     return layers
+
+
+def detect_nextn_moe_layers(gguf: GgufInput, arch: str, all_layers: dict[int, dict[str, Any]]) -> list[int]:
+    """Identify nextn/MTP MoE blocks (`il >= block_count` or carrying `blk.<il>.nextn.*` tensors)."""
+    block_count = gguf.kv_value(f"{arch}.block_count")
+    n_main = int(block_count) if block_count is not None else None
+    nextn: list[int] = []
+    for li in sorted(all_layers.keys()):
+        is_beyond_main = n_main is not None and li >= n_main
+        has_nextn_tensor = any(nm.startswith(f"blk.{li}.nextn.") for nm in gguf.tensor_map)
+        if is_beyond_main or has_nextn_tensor:
+            nextn.append(li)
+    return nextn
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _find_layer_capture_path(capture_dir: Path, li: int) -> Path | None:
+    for p in (
+        capture_dir / f"L{li:02d}.safetensors",
+        capture_dir / f"L{li}.safetensors",
+        capture_dir / f"L{li:02d}.pt",
+        capture_dir / f"L{li}.pt",
+    ):
+        if p.is_file():
+            return p
+    return None
+
+
+def _final_layer_to_torch(final_layer: dict[str, Any]) -> dict[str, Any]:
+    """Convert numpy arrays in `final_layer` into pure torch tensors/primitives for weights_only=True caching."""
+    return {
+        "packed_p1": {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in final_layer["packed_p1"].items()},
+        "scales_p1": {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in final_layer["scales_p1"].items()},
+        "packed_p2": {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in final_layer["packed_p2"].items()},
+        "scales_p2": {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in final_layer["scales_p2"].items()},
+        "planes": torch.from_numpy(np.ascontiguousarray(final_layer["planes"])),
+        "selected_1p": [int(x) for x in final_layer["selected_1p"]],
+    }
+
+
+def _final_layer_from_torch(obj: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "packed_p1": {k: v.numpy() for k, v in obj["packed_p1"].items()},
+        "scales_p1": {k: v.numpy() for k, v in obj["scales_p1"].items()},
+        "packed_p2": {k: v.numpy() for k, v in obj["packed_p2"].items()},
+        "scales_p2": {k: v.numpy() for k, v in obj["scales_p2"].items()},
+        "planes": obj["planes"].numpy(),
+        "selected_1p": [int(x) for x in obj["selected_1p"]],
+    }
 
 
 def load_gguf_float_tensor(gguf: GgufInput, name: str, dev: torch.device) -> torch.Tensor:
@@ -318,6 +411,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rec.add_argument("--bussgang-prior", type=float, default=32.0, help="Bussgang EB prior tokens (default: 32)")
     rec.add_argument("--chunk-experts", type=int, default=64, help="Experts per batched GPTQ chunk (default: 64)")
     rec.add_argument("--layers", help="Optional MoE layer filter, e.g. '0-3,5' (default: all MoE layers)")
+    rec.add_argument(
+        "--skip-nextn",
+        action="store_true",
+        help="Skip nextn/MTP MoE blocks (leave them unconverted as source); default refuses when nextn MoE blocks are present without pre-captured activations",
+    )
 
     cap = p.add_argument_group("capture options (llama-ts-capture)")
     cap.add_argument("--n-tokens", type=int, default=32768, help="Calibration tokens to capture (default: 32768)")
@@ -390,6 +488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise SystemExit(f"REFUSE: architecture {cfg.arch!r} does not support --layout split-gear (use uniform)")
 
             all_layers = discover_moe_layers(gguf, cfg)
+            nextn_moe_layers = detect_nextn_moe_layers(gguf, arch_gguf or cfg.arch, all_layers)
+            skipped_nextn_layers: list[int] = []
             if args.layers:
                 want = parse_layer_spec(args.layers)
                 missing = sorted(want - set(all_layers.keys()))
@@ -398,6 +498,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 todo_layers = sorted(want)
             else:
                 todo_layers = sorted(all_layers.keys())
+
+            todo_nextn = [li for li in todo_layers if li in nextn_moe_layers]
+            if todo_nextn:
+                if args.skip_nextn:
+                    skipped_nextn_layers = todo_nextn
+                    todo_layers = [li for li in todo_layers if li not in nextn_moe_layers]
+                    if not todo_layers:
+                        raise SystemExit("REFUSE: no non-nextn MoE layers remain after --skip-nextn")
+                    print(
+                        f"[tritspeed-convert] skipping nextn/MTP MoE block(s) {skipped_nextn_layers} (--skip-nextn)",
+                        file=sys.stderr,
+                    )
+                elif args.capture_dir:
+                    cap_dir_check = Path(args.capture_dir)
+                    missing_nextn_caps = [li for li in todo_nextn if _find_layer_capture_path(cap_dir_check, li) is None]
+                    if missing_nextn_caps:
+                        raise SystemExit(
+                            f"REFUSE: source GGUF contains nextn/MTP MoE block(s) {missing_nextn_caps} with no "
+                            f"capture file in --capture-dir; pass --skip-nextn to leave nextn/MTP blocks unconverted "
+                            f"or supply L<nn>.safetensors/.pt captures for them"
+                        )
+                else:
+                    raise SystemExit(
+                        f"REFUSE: source GGUF contains nextn/MTP MoE block(s) {todo_nextn} which are not "
+                        f"executed during trunk llama-ts-capture; pass --skip-nextn to leave nextn/MTP blocks "
+                        f"unconverted (kept as source) or supply pre-captured --capture-dir files for them"
+                    )
 
             # Step 1: Capture activations/routing (or reuse --capture-dir)
             if args.capture_dir:
@@ -441,24 +568,57 @@ def main(argv: Sequence[str] | None = None) -> int:
             d_mid_seen: int | None = None
             n_cal_tokens_seen: int | None = None
 
+            source_gguf_sha256 = _sha256_file(in_path) if args.work_dir else ""
             cache_dir = work_dir / "layers"
             cache_dir.mkdir(parents=True, exist_ok=True)
 
             for idx_i, li in enumerate(todo_layers):
                 linfo = all_layers[li]
-                cache_file = cache_dir / f"L{li:02d}_p{args.polish}_r{args.rot}_s{one_plane_share:.4f}.pt"
-                if cache_file.is_file():
-                    cached = torch.load(cache_file, map_location="cpu", weights_only=False)
-                    final_layer = cached["final"]
-                    per_layer_stats[str(li)] = cached["stats"]
-                    d_in_seen = cached["d_in"]
-                    d_mid_seen = cached["d_mid"]
-                    n_cal_tokens_seen = cached["n_tokens"]
-                    print(
-                        f"[tritspeed-convert] [{idx_i + 1}/{len(todo_layers)}] L{li:02d}: resumed from cache",
-                        file=sys.stderr,
+                cache_file: Path | None = None
+                cap_sha256 = ""
+                if args.work_dir:
+                    cap_path = _find_layer_capture_path(capture_dir, li)
+                    if cap_path is None:
+                        raise SystemExit(
+                            f"REFUSE: capture file for layer {li} not found in {capture_dir} "
+                            f"(looked for L{li:02d}.safetensors and L{li:02d}.pt)"
+                        )
+                    cap_sha256 = _sha256_file(cap_path)
+                    cache_meta_key = json.dumps(
+                        {
+                            "src_sha256": source_gguf_sha256,
+                            "cap_sha256": cap_sha256,
+                            "layer": li,
+                            "polish": args.polish,
+                            "rot": args.rot,
+                            "one_plane_share": round(one_plane_share, 8),
+                            "shrink_n0": float(args.shrink_n0),
+                            "damp": float(args.damp),
+                            "bussgang_prior": float(args.bussgang_prior),
+                        },
+                        sort_keys=True,
                     )
-                else:
+                    cache_hash = hashlib.sha256(cache_meta_key.encode("utf-8")).hexdigest()[:16]
+                    cache_file = cache_dir / f"L{li:02d}_{cache_hash}.pt"
+
+                cache_hit = False
+                if cache_file is not None and cache_file.is_file():
+                    cached = torch.load(cache_file, map_location="cpu", weights_only=True)
+                    if (
+                        cached.get("src_sha256") == source_gguf_sha256
+                        and cached.get("cap_sha256") == cap_sha256
+                    ):
+                        final_layer = _final_layer_from_torch(cached["final"])
+                        per_layer_stats[str(li)] = cached["stats"]
+                        d_in_seen = int(cached["d_in"])
+                        d_mid_seen = int(cached["d_mid"])
+                        n_cal_tokens_seen = int(cached["n_tokens"])
+                        cache_hit = True
+                        print(
+                            f"[tritspeed-convert] [{idx_i + 1}/{len(todo_layers)}] L{li:02d}: resumed from cache ({cache_file.name})",
+                            file=sys.stderr,
+                        )
+                if not cache_hit:
                     X, topk_idx, topk_w = load_layer_capture(capture_dir, li, dev)
                     if linfo["fused"]:
                         W_gu = load_gguf_float_tensor(gguf, linfo["gate_up"], dev)
@@ -519,17 +679,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     }
                     per_layer_stats[str(li)] = layer_stat
 
-                    if args.work_dir:
+                    if cache_file is not None:
+                        tmp_cache = cache_file.with_suffix(".pt.partial")
                         torch.save(
                             {
-                                "final": final_layer,
+                                "src_sha256": source_gguf_sha256,
+                                "cap_sha256": cap_sha256,
+                                "final": _final_layer_to_torch(final_layer),
                                 "stats": layer_stat,
-                                "d_in": D,
-                                "d_mid": I,
-                                "n_tokens": n_cal_tokens_seen,
+                                "d_in": int(D),
+                                "d_mid": int(I),
+                                "n_tokens": int(n_cal_tokens_seen),
                             },
-                            cache_file,
+                            tmp_cache,
                         )
+                        os.replace(tmp_cache, cache_file)
                     print(
                         f"[tritspeed-convert] [{idx_i + 1}/{len(todo_layers)}] L{li:02d}: "
                         f"2p_rmse={ld_r1['stats']['post_buss_rel_rmse']:.4f} "
@@ -601,6 +765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "bussgang_prior": args.bussgang_prior,
                     "n_cal_tokens": n_cal_tokens_seen,
                     "layers": todo_layers,
+                    "skipped_nextn_layers": skipped_nextn_layers,
                     "capture": capture_info,
                 },
             )

@@ -326,7 +326,28 @@ def test_qwen4exp_end_to_end(capture_bin: Path, check_bin: Path, eval_bin: Path,
         _, _, _, _, pl = pf.load_weight("blk.0.ffn_down_exps.weight")
         assert pl is not None and int((pl == 1).sum()) == 2 and int((pl == 2).sum()) == 2
 
-    # 2c. Verify PyTorch .pt capture interoperability (X_cal, topk_idx, topk_weights) + work-dir cache resume
+    # 2c. Verify safe weights_only=True resume cache keyed on (src_sha256, cap_sha256)
+    cache_files_before = sorted((work / "layers").glob("*.pt"))
+    assert len(cache_files_before) == 2, f"expected 2 layer cache files, got {cache_files_before}"
+    for cf in cache_files_before:
+        obj = torch.load(cf, map_location="cpu", weights_only=True)
+        assert "src_sha256" in obj and "cap_sha256" in obj
+
+    # Re-run with SAME source + SAME capture -> must hit existing cache files (no new files created)
+    planes_resume = tmp / "q4_resumed.tsplanes.safetensors"
+    rc_res = convert_main([
+        "--in", str(src),
+        "--capture-dir", str(work / "capture"),
+        "--work-dir", str(work),
+        "--planes-out", str(planes_resume),
+        "--planes-only",
+        "--one-plane-share", "0.25",
+        "--device", "cpu",
+    ])
+    assert rc_res == 0 and planes_resume.is_file()
+    assert sorted((work / "layers").glob("*.pt")) == cache_files_before, "expected cache HIT for identical source+capture"
+
+    # 2d. Verify PyTorch .pt capture interoperability (distinct file hash -> fresh cache entries, NOT stale reuse)
     pt_cap_dir = tmp / "pt_capture"
     pt_cap_dir.mkdir()
     for li in (0, 1):
@@ -339,14 +360,15 @@ def test_qwen4exp_end_to_end(capture_bin: Path, check_bin: Path, eval_bin: Path,
     rc3 = convert_main([
         "--in", str(src),
         "--capture-dir", str(pt_cap_dir),
-        "--work-dir", str(work),  # resumes L00/L01 from cache!
+        "--work-dir", str(work),
         "--planes-out", str(planes_pt),
         "--planes-only",
         "--one-plane-share", "0.25",
         "--device", "cpu",
     ])
     assert rc3 == 0 and planes_pt.is_file()
-    print("    PASS: qwen4exp end-to-end (split-gear, uniform, diag_h_legacy, full_h, .pt capture, resume)")
+    assert len(list((work / "layers").glob("*.pt"))) == 4, "expected new cache keys when capture file hash changed"
+    print("    PASS: qwen4exp end-to-end (split-gear, uniform, diag_h_legacy, full_h, .pt capture, hashed weights_only cache)")
 
 
 def test_minicpm5_and_qwen3moe_end_to_end(capture_bin: Path, check_bin: Path, eval_bin: Path, tmp: Path) -> None:
@@ -490,7 +512,79 @@ def test_refusals(tmp: Path) -> None:
         ["--in", str(q3_src), "--out", str(tmp / "x.gguf"), "--cal-text", str(cal_txt), "--one-plane-share", "1.5"],
         "--one-plane-share",
     )
-    print("    PASS: all refusal paths")
+
+    # Non-SwiGLU ffn_act in arch JSON -> refuse
+    bad_act_json = tmp / "gelu_moe.json"
+    bad_act = json.loads((REPO_ROOT / "tools" / "ts_convert" / "archs" / "qwen3moe.json").read_text())
+    bad_act["ffn_act"] = "gelu"
+    bad_act_json.write_text(json.dumps(bad_act))
+    expect_refuse(
+        ["--in", str(q3_src), "--out", str(tmp / "x.gguf"), "--cal-text", str(cal_txt), "--arch-config", str(bad_act_json)],
+        "SwiGLU",
+    )
+
+    # Gate-less MoE model (missing ffn_gate_exps.weight) -> refuse
+    gateless_src = tmp / "q3_gateless.gguf"
+    with GgufInput(q3_src) as gi:
+        specs = [
+            _spec_f32(t.name, np.array(gi.tensor_u8_view(t.name).view("<f4").reshape(t.shape_c), copy=True))
+            for t in gi.tensors if t.name != "blk.0.ffn_gate_exps.weight"
+        ]
+        write_gguf_via_gguf_py(gateless_src, arch="qwen3moe", kvs=gi.kvs, tensors=specs, alignment=32)
+    expect_refuse(
+        ["--in", str(gateless_src), "--out", str(tmp / "x.gguf"), "--cal-text", str(cal_txt)],
+        "gate-less",
+    )
+
+    # nextn/MTP MoE block present -> refuse by default; succeed with --skip-nextn
+    nextn_src = tmp / "q3_with_nextn.gguf"
+    with GgufInput(q3_src) as gi:
+        specs = [
+            _spec_f32(t.name, np.array(gi.tensor_u8_view(t.name).view("<f4").reshape(t.shape_c), copy=True))
+            for t in gi.tensors
+        ]
+        # Add an MTP block at blk.1 (>= block_count=1) with MoE experts + nextn.eh_proj
+        for suf, shp in (
+            ("ffn_gate_exps.weight", (4, 256, 256)),
+            ("ffn_up_exps.weight", (4, 256, 256)),
+            ("ffn_down_exps.weight", (4, 256, 256)),
+            ("nextn.eh_proj.weight", (256, 512)),
+        ):
+            specs.append(_spec_f32(f"blk.1.{suf}", np.zeros(shp, dtype="<f4")))
+        write_gguf_via_gguf_py(nextn_src, arch="qwen3moe", kvs=gi.kvs, tensors=specs, alignment=32)
+
+    expect_refuse(
+        ["--in", str(nextn_src), "--out", str(tmp / "x.gguf"), "--cal-text", str(cal_txt)],
+        "--skip-nextn",
+    )
+    # With --skip-nextn + pre-captured L00, conversion succeeds and records skipped_nextn_layers=[1]
+    cap_nextn = tmp / "cap_nextn"
+    cap_nextn.mkdir()
+    torch.save(
+        {
+            "X_cal": torch.randn(32, 256).to(torch.bfloat16),
+            "topk_idx": torch.randint(0, 4, (32, 2), dtype=torch.int32),
+            "topk_weights": torch.full((32, 2), 0.5, dtype=torch.float32),
+        },
+        cap_nextn / "L00.pt",
+    )
+    planes_nextn = tmp / "q3_nextn_skipped.tsplanes.safetensors"
+    rc_nx = convert_main([
+        "--in", str(nextn_src),
+        "--capture-dir", str(cap_nextn),
+        "--planes-out", str(planes_nextn),
+        "--planes-only",
+        "--skip-nextn",
+        "--one-plane-share", "0.25",
+        "--device", "cpu",
+    ])
+    assert rc_nx == 0 and planes_nextn.is_file()
+    with PlaneFile(planes_nextn) as pf:
+        assert pf.header.recipe["skipped_nextn_layers"] == [1]
+        assert pf.header.recipe["layers"] == [0]
+        assert "blk.0.ffn_down_exps.weight" in pf.weights
+        assert "blk.1.ffn_down_exps.weight" not in pf.weights
+    print("    PASS: all refusal paths (incl. ffn_act, gate-less, nextn default refusal + --skip-nextn)")
 
 
 def main() -> int:
