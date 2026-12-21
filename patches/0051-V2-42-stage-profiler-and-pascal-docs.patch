@@ -1,8 +1,8 @@
-From efe2b3b490bfaad06218be7beef927cbbb8db77e Mon Sep 17 00:00:00 2001
+From 3cfa89ce292bedfac161a4338b6d71fe3f018c3c Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:49:31 -0500
-Subject: [PATCH 51/51] V2-42: Per-stage time breakdown profiler
- (--ts-stage-profile) and Direct-PLE read timing
+Subject: [PATCH] V2-42: Per-stage time breakdown profiler (--ts-stage-profile)
+ and Direct-PLE read timing
 
 ---
  common/arg.cpp                      |   7 +
