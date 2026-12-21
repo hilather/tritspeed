@@ -1,0 +1,163 @@
+From 172e45e8010af6dcf37b56ad8b18f05dccbda60f Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:50:42 -0500
+Subject: [PATCH 48/48] llama: enable prism.hadamard for qwen4exp, minicpm5_moe
+ and bitnet
+
+---
+ src/llama-model.cpp         | 12 +++++++++++-
+ src/models/minicpm5-moe.cpp | 35 ++++++++++++++++++++---------------
+ src/models/qwen4exp.cpp     | 16 +++++++++++++---
+ 3 files changed, 44 insertions(+), 19 deletions(-)
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index d74b4c1..4c0e7e2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2829,13 +2829,16 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+ 
+         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
+         switch (arch) {
++            case LLM_ARCH_BITNET:
+             case LLM_ARCH_LFM3:
+             case LLM_ARCH_LLAMA:
++            case LLM_ARCH_MINICPM5_MOE:
+             case LLM_ARCH_QWEN3:
+             case LLM_ARCH_QWEN3MOE:
+             case LLM_ARCH_QWEN35:
+             case LLM_ARCH_QWEN35MOE:
+             case LLM_ARCH_QWEN3NEXT:
++            case LLM_ARCH_QWEN4EXP:
+                 break;
+             default:
+                 throw std::runtime_error(format(
+@@ -2945,12 +2948,19 @@ void llama_model_base::load_tensors_hadamard(bool no_alloc) {
+             const uint32_t block_size = entry.second;
+             const ggml_tensor * weight = get_tensor(weight_name.c_str());
+             if (hdmd.tied_output && weight_name == "token_embd.weight") {
+-                weight = target == &hdmd.rot ? output : tok_embd;
++                weight = (target == &hdmd.rot && output != nullptr) ? output : tok_embd;
+                 if (!weight || strcmp(weight->name, "token_embd.weight") != 0) {
+                     throw std::runtime_error("prism.hadamard.tied_output is not bound to the token embedding");
+                 }
+             }
+             if (weight == nullptr) {
++                // Allow skipped MTP/nextn layers (il >= n_layer) when MTP was not loaded
++                int blk_il = -1;
++                if (sscanf(weight_name.c_str(), "blk.%d.", &blk_il) == 1 &&
++                    blk_il >= (int) hparams.n_layer() && blk_il < (int) layers.size() &&
++                    layers[blk_il].nextn.eh_proj == nullptr) {
++                    continue;
++                }
+                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
+             }
+             if (weight->ne[0] % block_size != 0) {
+diff --git a/src/models/minicpm5-moe.cpp b/src/models/minicpm5-moe.cpp
+index c086ca4..77fc099 100644
+--- a/src/models/minicpm5-moe.cpp
++++ b/src/models/minicpm5-moe.cpp
+@@ -82,31 +82,36 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
+                 const int64_t gu_slice_rows = (2 * n_ff_exp) / n_gu_slices;
+                 layer.ffn_exp_map = create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, i), { n_expert, n_map_rows }, 0);
+ 
+-                static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][2] = {
+-                    { "tq1_0", nullptr },
+-                    { "tq2_0", "lm9"   },
+-                    { "lm16",  nullptr },
++                static const char * const k_slot_sufs[LLAMA_TS_GEAR_COUNT][3] = {
++                    { "tq1_0", "ptq1_0", nullptr  },
++                    { "tq2_0", "lm9",    "ptq2_0" },
++                    { "lm16",  nullptr,  nullptr  },
+                 };
+                 int64_t total_gu = 0;
+                 int64_t total_dn = 0;
+                 for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
+-                    for (int alt = 0; alt < 2 && k_slot_sufs[g][alt] != nullptr; ++alt) {
++                    int n_gu = 0, n_dn = 0;
++                    for (int alt = 0; alt < 3 && k_slot_sufs[g][alt] != nullptr; ++alt) {
+                         const char * suf = k_slot_sufs[g][alt];
+                         const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, suf, i);
+                         const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    suf, i);
+-                        if (!layer.ffn_gate_up_exps_ts[g]) {
+-                            if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
+-                                const int64_t ne_g = w_gu->tensor->ne[2];
+-                                layer.ffn_gate_up_exps_ts[g] = create_tensor(tn_gu, { n_embd, gu_slice_rows, ne_g }, 0);
+-                                total_gu += ne_g;
++                        if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
++                            if (++n_gu > 1) {
++                                throw std::runtime_error(format(
++                                    "blk.%d split_gear_fused: gate_up tensor of gear slot %d is present under multiple names", i, g));
+                             }
++                            const int64_t ne_g = w_gu->tensor->ne[2];
++                            layer.ffn_gate_up_exps_ts[g] = create_tensor(tn_gu, { n_embd, gu_slice_rows, ne_g }, 0);
++                            total_gu += ne_g;
+                         }
+-                        if (!layer.ffn_down_exps_ts[g]) {
+-                            if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
+-                                const int64_t ne_g = w_dn->tensor->ne[2];
+-                                layer.ffn_down_exps_ts[g] = create_tensor(tn_dn, { n_ff_exp, n_embd, ne_g }, 0);
+-                                total_dn += ne_g;
++                        if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
++                            if (++n_dn > 1) {
++                                throw std::runtime_error(format(
++                                    "blk.%d split_gear_fused: down tensor of gear slot %d is present under multiple names", i, g));
+                             }
++                            const int64_t ne_g = w_dn->tensor->ne[2];
++                            layer.ffn_down_exps_ts[g] = create_tensor(tn_dn, { n_ff_exp, n_embd, ne_g }, 0);
++                            total_dn += ne_g;
+                         }
+                     }
+                 }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e9c4e88..5769303 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1379,8 +1379,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+             }
+         }
+     }
++    const bool main_head_has_hdmd = hdmd && hdmd->rot.count(model.output) > 0;
+     const bool svd_shape_ok =
+-        model.ts.svd_lm_head != nullptr && !main_head_has_lora &&
++        model.ts.svd_lm_head != nullptr && !main_head_has_lora && !main_head_has_hdmd &&
+         cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+         cur->ne[2] == 1 && cur->ne[3] == 1 &&
+         (cur->ne[1] == 1 || (cur->ne[1] <= 4 && model.ts.svd_lm_head_params.temp <= 0.0f)) &&
+@@ -1469,6 +1470,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     ggml_tensor * tok_embd;
+     if (ubatch.token) {
+         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
++        if (hdmd) {
++            if (const auto it = hdmd->inv.find(model.tok_embd); it != hdmd->inv.end()) {
++                tok_embd = llama_mul_mat_hadamard(ctx0, tok_embd, it->second.rot);
++                if (it->second.signs) {
++                    tok_embd = ggml_mul(ctx0, tok_embd, it->second.signs);
++                }
++            }
++        }
+     } else {
+         tok_embd = inp->embd;
+     }
+@@ -1551,8 +1560,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     } else if (model.ts.svd_lm_head != nullptr) {
+         mtp_svd = model.ts.svd_lm_head.get();
+     }
++    const bool head_has_hdmd = hdmd && hdmd->rot.count(head_w) > 0;
+     const bool svd_draft_shape_ok =
+-        mtp_svd != nullptr && !model.d2t && !params.x1_draft_full && !head_has_lora &&
++        mtp_svd != nullptr && !model.d2t && !params.x1_draft_full && !head_has_lora && !head_has_hdmd &&
+         cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+         cur->ne[1] == 1 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+         head_w != nullptr && head_w->buffer != nullptr &&
+@@ -1624,7 +1634,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+                     svd_args, 2, llama_ts_svd_lm_head_custom_op, GGML_N_TASKS_MAX, op_ctx_raw);
+         }
+     } else if (model.x1_dh.ready() && !model.d2t && !params.x1_draft_full &&
+-            head_w == model.x1_dh.src && !head_has_lora) {
++            head_w == model.x1_dh.src && !head_has_lora && !head_has_hdmd) {
+         const int64_t n_k   = model.x1_dh.weight->ne[1];
+         const int64_t n_out = cur->ne[1];
+         const int64_t n_voc = head_w->ne[1];
+-- 
+2.56.0
+
