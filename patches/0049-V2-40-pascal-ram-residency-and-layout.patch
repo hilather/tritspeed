@@ -1,20 +1,20 @@
-From 00f23266705bf8b10d6ec5d13dc4a9ca699583c8 Mon Sep 17 00:00:00 2001
+From db62c1e27c5f468e02ef67153ae7cc0faa29d750 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 10:34:57 -0500
-Subject: [PATCH] V2-40: Pascal 4 GB VRAM layout, pinned RAM-cache residency,
- and CPU/layer-split experts
+Subject: [PATCH 49/51] V2-40: Pascal 4 GB VRAM layout, pinned RAM-cache
+ residency, and CPU/layer-split experts
 
 ---
- common/arg.cpp                      |  37 +++-
+ common/arg.cpp                      |  37 ++-
  common/common.cpp                   |   3 +
  common/common.h                     |   3 +
  include/llama.h                     |  14 +-
- src/llama-model.cpp                 | 156 ++++++++++++---
+ src/llama-model.cpp                 | 175 ++++++++--
  src/llama-model.h                   |   5 +-
- src/llama-ts-residency.cpp          | 286 ++++++++++++++++++++++++++--
+ src/llama-ts-residency.cpp          | 494 +++++++++++++++++++++++++++-
  src/llama-ts-residency.h            |  10 +
- tests/test-tritspeed-v2-runtime.cpp | 185 +++++++++++++++++-
- 9 files changed, 644 insertions(+), 55 deletions(-)
+ tests/test-tritspeed-v2-runtime.cpp | 185 ++++++++++-
+ 9 files changed, 870 insertions(+), 56 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 7e60950..8ce8ea3 100644
@@ -140,7 +140,7 @@ index 18b142a..7b6a2f7 100644
  
      struct llama_sampler_seq_config {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index d74b4c1..4505fad 100644
+index d74b4c1..15b9076 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1653,7 +1653,10 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
@@ -163,23 +163,28 @@ index d74b4c1..4505fad 100644
              ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF ||
              ts.cold_tier == LLAMA_TS_COLD_TIER_TSES;
  
-@@ -3711,6 +3715,23 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
+@@ -3711,6 +3715,28 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
          expert_budget_bytes = (uint64_t)((double) ts.expert_budget_gb * k_gib);
      } else if (ts.vram_expert_gb > 0.0f || ts.metal_expert_gb > 0.0f) {
          expert_budget_bytes = (uint64_t)((double) std::max(ts.vram_expert_gb, ts.metal_expert_gb) * k_gib);
 +    } else if (ts.cold_tier == LLAMA_TS_COLD_TIER_RAM_CACHE) {
-+        // Auto-size VRAM expert cache budget safely for discrete GPUs (e.g. 4 GB GTX 1050 Ti)
++        // Auto-size VRAM expert cache budget safely for discrete GPUs (e.g. ~1.0 GiB on 4 GB GTX 1050 Ti Max-Q)
 +        uint64_t auto_budget = std::min<uint64_t>(total_routed_bytes, std::max<uint64_t>(max_layer_bytes + max_layer_bytes / 2u, 1024ull * 1024ull * 1024ull));
 +        if (!pimpl->dev_layer.empty() && pimpl->dev_layer[0].dev != nullptr) {
 +            ggml_backend_dev_t d0 = pimpl->dev_layer[0].dev;
 +            if (ggml_backend_dev_type(d0) == GGML_BACKEND_DEVICE_TYPE_GPU) {
 +                size_t dev_free = 0, dev_total = 0;
 +                ggml_backend_dev_memory(d0, &dev_free, &dev_total);
-+                // Reserve ~2.5 GiB for non-expert body, KV/DeltaNet state, output head, and CUDA scratch
-+                constexpr uint64_t k_body_reserve = 2560ull * 1024ull * 1024ull;
-+                if (dev_total > k_body_reserve) {
-+                    const uint64_t vram_avail = static_cast<uint64_t>(dev_total) - k_body_reserve;
++                const uint64_t avail_base = (dev_free > 0 && dev_free < dev_total)
++                    ? static_cast<uint64_t>(dev_free) : static_cast<uint64_t>(dev_total);
++                // Reserve ~2.88 GiB (2950 MiB) for non-expert body (~1.85 GiB), driver/ctx (~0.08 GiB),
++                // and KV/DeltaNet + -ub 512 compute scratch (~0.95 GiB); residency::create() also clamps against live free VRAM.
++                constexpr uint64_t k_body_reserve = 2950ull * 1024ull * 1024ull;
++                if (avail_base > k_body_reserve) {
++                    const uint64_t vram_avail = avail_base - k_body_reserve;
 +                    auto_budget = std::min<uint64_t>(total_routed_bytes, std::max<uint64_t>(max_layer_bytes, vram_avail));
++                } else {
++                    auto_budget = std::min<uint64_t>(total_routed_bytes, max_layer_bytes);
 +                }
 +            }
 +        }
@@ -187,7 +192,7 @@ index d74b4c1..4505fad 100644
      } else {
          // Auto-size budget when --ts-cold-tier gguf|tses is used without --ts-expert-budget-gb
          expert_budget_bytes = std::min<uint64_t>(
-@@ -3727,7 +3748,9 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
+@@ -3727,7 +3753,9 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
                avg_exp_bytes * std::max<uint64_t>(1u, hparams.n_expert_used()),
                (uint64_t)((double) max_layer_bytes * std::min(1.0, cold_frac + 0.12)))
          : 0u;
@@ -198,7 +203,7 @@ index d74b4c1..4505fad 100644
  
      uint64_t arena_budget_bytes  = 0;
      uint64_t pinned_budget_bytes = 0;
-@@ -3755,7 +3778,11 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
+@@ -3755,7 +3783,11 @@ void llama_model_base::plan_ts_offload_residency(llama_model_loader & ml) {
              ? std::min(1.0, (double) expert_budget_bytes / (double) total_routed_bytes)
              : 1.0;
          double arena_frac = 0.15;
@@ -211,7 +216,7 @@ index d74b4c1..4505fad 100644
              arena_frac = 0.75;
          } else if (budget_frac < 0.80) {
              const double t = (0.80 - budget_frac) / 0.15; // 0 at 0.80 -> 1 at 0.65
-@@ -3951,6 +3978,7 @@ bool llama_model_base::load_ts_split_gear_layer(
+@@ -3951,6 +3983,7 @@ bool llama_model_base::load_ts_split_gear_layer(
      const bool want_residency_offload =
              !(flags & TENSOR_SKIP) &&
              (ts.expert_budget_gb > 0.0f ||
@@ -219,7 +224,7 @@ index d74b4c1..4505fad 100644
               ((ts.cold_tier == LLAMA_TS_COLD_TIER_GGUF || ts.cold_tier == LLAMA_TS_COLD_TIER_TSES) && !ts.legacy_cpu_cold_op));
  
      const bool use_legacy_cold_moe =
-@@ -4757,7 +4785,11 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+@@ -4757,7 +4790,11 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
              }
  
              llama_ts_residency_config rcfg{};
@@ -232,7 +237,7 @@ index d74b4c1..4505fad 100644
              rcfg.n_layers                   = (uint32_t) layers.size();
              rcfg.n_experts                  = hparams.n_expert;
              rcfg.n_embd                     = hparams.n_embd;
-@@ -4783,7 +4815,10 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+@@ -4783,7 +4820,10 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
              rcfg.expert_budget_bytes        = ts.offload_expert_budget_bytes;
              rcfg.arena_budget_bytes         = ts.offload_arena_budget_bytes;
              rcfg.pin_ratio                  = ts.pin_ratio;
@@ -244,7 +249,7 @@ index d74b4c1..4505fad 100644
              rcfg.queue_depth                = (uint32_t) std::max(1, ts.direct_io_qd);
              rcfg.expert_crc                 = ts.expert_crc;
              rcfg.direct_io_telemetry        = ts.direct_io_telemetry;
-@@ -5281,16 +5316,72 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+@@ -5281,16 +5321,72 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
              ts.cold_moe->flash_router_loaded() ? 1 : 0);
      }
  
@@ -301,7 +306,7 @@ index d74b4c1..4505fad 100644
 +                vram_total_mb += (uint64_t)(dt / (1024ull * 1024ull));
 +            }
 +        }
-+        LLAMA_LOG_INFO(
++        LLAMA_LOG_WARN(
 +            "%s: TritSpeed memory layout: GPU_VRAM_weights=%.1f MiB (residency_pinned=%.1f MiB, residency_arena=%.1f MiB) | "
 +            "Host_RAM_weights=%.1f MiB | Host_RAM_expert_cache=%.1f MiB (pinned=%d) | Disk_PLE=%s (cache=%d MiB, VRAM=0 MiB) | "
 +            "GPU_VRAM_device_free=%" PRIu64 "/%" PRIu64 " MiB\n",
@@ -320,7 +325,7 @@ index d74b4c1..4505fad 100644
      LLAMA_LOG_INFO("%s: initialized TritSpeed v2 runtime across %zu active buffer type(s)\n",
          __func__, active_bufts.size());
  }
-@@ -5360,28 +5451,42 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -5360,28 +5456,56 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
          }
      }
  
@@ -333,6 +338,7 @@ index d74b4c1..4505fad 100644
 +    //   2. --ts-expert-gpu-layers N: layers [0, N) routed experts stay in GPU VRAM; layers [N, n_layer) execute on CPU.
 +    //   3. --ts-cold-tier ram: offloads cold MoE expert gears (tq1_0/ptq1_0 + any gear overflowing --ts-vram-expert-gb, including 0.0 GiB)
 +    //      to host/CPU RAM so -ngl 999 never OOMs discrete GPUs.
++    buft_list_t filtered_expert_cpu_bufts;
 +    if (!(flags & llama_model_loader::TENSOR_SKIP) &&
          (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS ||
           tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
@@ -355,7 +361,20 @@ index d74b4c1..4505fad 100644
 +        if (ts.experts_cpu || ts.expert_gpu_layers >= 0) {
 +            const bool offload_to_cpu = ts.experts_cpu || (tn.bid >= ts.expert_gpu_layers);
 +            if (offload_to_cpu) {
-+                buft_list_layer = &pimpl->cpu_buft_list;
++                // Skip GPU-owned host buffers (e.g. CUDA_Host) so CPU-offloaded experts stay on CPU_REPACK/CPU
++                // and engage fused CPU GGML_OP_TS_MOE_3GEAR instead of falling back to slow unfused MUL_MAT_ID.
++                for (const auto & item : pimpl->cpu_buft_list) {
++                    ggml_backend_dev_t d = item.second ? ggml_backend_buft_get_device(item.second) : item.first;
++                    if (d != nullptr) {
++                        const auto dtype = ggml_backend_dev_type(d);
++                        if (dtype != GGML_BACKEND_DEVICE_TYPE_CPU && dtype != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
++                            continue;
++                        }
++                    }
++                    filtered_expert_cpu_bufts.push_back(item);
++                }
++                buft_list_layer = !filtered_expert_cpu_bufts.empty()
++                    ? &filtered_expert_cpu_bufts : &pimpl->cpu_buft_list;
 +                ts.ram_tier_offload_bytes += t_bytes;
 +                ++ts.ram_tier_offload_tensors;
 +            } else {
@@ -379,7 +398,7 @@ index d74b4c1..4505fad 100644
          }
      }
  
-@@ -6602,6 +6707,9 @@ llama_model_params llama_model_default_params() {
+@@ -6602,6 +6726,9 @@ llama_model_params llama_model_default_params() {
          /*.ts_offload_telemetry_json_path     =*/ nullptr,
          /*.ts_heretic_edit_path               =*/ nullptr,
          /*.ts_heretic_scale                   =*/ 1.0f,
@@ -406,24 +425,34 @@ index 3a13c4d..b36c974 100644
      uint64_t                                    ram_tier_hot_gpu_bytes     = 0;
      uint64_t                                    ram_tier_offload_bytes     = 0;
 diff --git a/src/llama-ts-residency.cpp b/src/llama-ts-residency.cpp
-index f2be8ce..c3ff98c 100644
+index f2be8ce..54d272e 100644
 --- a/src/llama-ts-residency.cpp
 +++ b/src/llama-ts-residency.cpp
-@@ -814,6 +814,13 @@ struct llama_ts_expert_residency::impl {
+@@ -814,6 +814,23 @@ struct llama_ts_expert_residency::impl {
      uint32_t              stage_prefetch_slots = 0;
      std::vector<uint8_t>  stage_prefetch_in_use;
  
 +    // Pinned host-RAM cold-expert backing store (LLAMA_TS_COLD_TIER_RAM_CACHE)
 +    std::vector<ggml_backend_buffer_t> ram_pinned_bufs;
 +    std::vector<void *>                ram_raw_allocs;
-+    std::vector<uint8_t *>             ram_slice_ptrs[LLAMA_TS_RES_HALF_COUNT]; // [n_layers * n_experts]
++    std::vector<uint8_t *>             ram_slab_bases;                           // base ptr of each backing slab
++    std::vector<uint8_t *>             ram_slice_ptrs[LLAMA_TS_RES_HALF_COUNT];  // [n_layers * n_experts]
++    std::vector<uint32_t>              ram_slice_slab[LLAMA_TS_RES_HALF_COUNT];  // [n_layers * n_experts] -> slab idx
 +    uint64_t                           ram_backing_bytes  = 0;
 +    bool                               ram_backing_pinned = false;
++
++    // Reusable scratch vectors for batched GPU H2D DMA (`ggml_backend_tensor_set_n`)
++    std::vector<struct ggml_tensor *>  scratch_h2d_tensors;
++    std::vector<size_t>                scratch_h2d_offsets;
++    std::vector<size_t>                scratch_h2d_sizes;
++    std::vector<size_t>                scratch_h2d_data_offs;
++    std::vector<uint32_t>              scratch_h2d_slab_ids;
++    std::vector<size_t>                scratch_h2d_order;
 +
      // Registered io_uring 512 MiB slab regions
      std::vector<RegisteredSlabRegion> reg_regions;
  
-@@ -969,6 +976,14 @@ struct llama_ts_expert_residency::impl {
+@@ -969,6 +986,14 @@ struct llama_ts_expert_residency::impl {
              ts_io_free_aligned(stage_raw_alloc);
              stage_raw_alloc = nullptr;
          }
@@ -438,7 +467,7 @@ index f2be8ce..c3ff98c 100644
          if (arena_ggml_ctx) {
              ggml_free(arena_ggml_ctx);
              arena_ggml_ctx = nullptr;
-@@ -1088,7 +1103,10 @@ struct llama_ts_expert_residency::impl {
+@@ -1088,7 +1113,10 @@ struct llama_ts_expert_residency::impl {
      }
  
      // Verify CRC32C (if enabled) and materialize raw slice into the destination arena slot.
@@ -450,7 +479,7 @@ index f2be8ce..c3ff98c 100644
          const void * raw_slice = nullptr;
  
          if (t.is_tses) {
-@@ -1153,7 +1171,20 @@ struct llama_ts_expert_residency::impl {
+@@ -1153,7 +1181,20 @@ struct llama_ts_expert_residency::impl {
  
          if (backend_mode == llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED) {
              // H2D copy from pinned host staging into device VRAM arena
@@ -471,13 +500,15 @@ index f2be8ce..c3ff98c 100644
          } else if (arena_gear_repacked[t.half][t.gear]) {
              GGML_ASSERT(cfg.cpu_repack_slice_fn != nullptr && arena_t->data != nullptr);
              void * dst_repacked = static_cast<uint8_t *>(arena_t->data) + slot_off;
-@@ -1183,6 +1214,68 @@ struct llama_ts_expert_residency::impl {
+@@ -1183,6 +1224,154 @@ struct llama_ts_expert_residency::impl {
              bool                         is_warm_start = false) {
          if (tasks.empty()) return;
  
 +        // Fast path for LLAMA_TS_COLD_TIER_RAM_CACHE: direct pinned-host-RAM -> VRAM DMA (0 disk I/O, 0 staging copy!)
 +        if (cfg.cold_tier == LLAMA_TS_COLD_TIER_RAM_CACHE) {
 +            const uint64_t t_io0 = now_ns();
++
++            // Validate slices & optional CRC32C up front
 +            for (const auto & t : tasks) {
 +                const uint32_t fid = flat_id_of(t.layer, t.expert);
 +                const uint8_t * src = (fid < ram_slice_ptrs[t.half].size()) ? ram_slice_ptrs[t.half][fid] : nullptr;
@@ -497,7 +528,91 @@ index f2be8ce..c3ff98c 100644
 +                    }
 +                    ++stats.crc_checks_passed;
 +                }
++            }
 +
++            if (backend_mode == llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED && tasks.size() > 1u && !ram_slab_bases.empty()) {
++                // Batched H2D DMA via ggml_backend_tensor_set_n grouped by pinned host slab:
++                // queues all cudaMemcpyAsync calls back-to-back with ONE stream sync per slab (typically 1-2 per layer)
++                // instead of syncing CPU<->GPU on every individual GU/DN expert slice!
++                const size_t n_tasks = tasks.size();
++                scratch_h2d_order.resize(n_tasks);
++                scratch_h2d_slab_ids.resize(n_tasks);
++                for (size_t i = 0; i < n_tasks; ++i) {
++                    scratch_h2d_order[i]    = i;
++                    const uint32_t fid      = flat_id_of(tasks[i].layer, tasks[i].expert);
++                    scratch_h2d_slab_ids[i] = ram_slice_slab[tasks[i].half][fid];
++                }
++                std::sort(scratch_h2d_order.begin(), scratch_h2d_order.end(), [&](size_t a, size_t b) {
++                    if (scratch_h2d_slab_ids[a] != scratch_h2d_slab_ids[b]) {
++                        return scratch_h2d_slab_ids[a] < scratch_h2d_slab_ids[b];
++                    }
++                    const uint32_t fida = flat_id_of(tasks[a].layer, tasks[a].expert);
++                    const uint32_t fidb = flat_id_of(tasks[b].layer, tasks[b].expert);
++                    return ram_slice_ptrs[tasks[a].half][fida] < ram_slice_ptrs[tasks[b].half][fidb];
++                });
++
++                uint64_t batch_bytes = 0;
++                const uint64_t t_copy0 = now_ns();
++                size_t pos = 0;
++                while (pos < n_tasks) {
++                    const uint32_t slab_id = scratch_h2d_slab_ids[scratch_h2d_order[pos]];
++                    const uint8_t * slab_base = ram_slab_bases[slab_id];
++                    scratch_h2d_tensors.clear();
++                    scratch_h2d_offsets.clear();
++                    scratch_h2d_sizes.clear();
++                    scratch_h2d_data_offs.clear();
++
++                    while (pos < n_tasks && scratch_h2d_slab_ids[scratch_h2d_order[pos]] == slab_id) {
++                        const auto & t = tasks[scratch_h2d_order[pos]];
++                        const uint32_t fid = flat_id_of(t.layer, t.expert);
++                        const uint8_t * src = ram_slice_ptrs[t.half][fid];
++                        struct ggml_tensor * arena_t = arena_tensors[t.half][t.gear];
++                        GGML_ASSERT(arena_t != nullptr && src >= slab_base);
++                        scratch_h2d_tensors.push_back(arena_t);
++                        scratch_h2d_offsets.push_back(static_cast<size_t>(t.arena_slot) * static_cast<size_t>(t.slice_bytes));
++                        scratch_h2d_sizes.push_back(static_cast<size_t>(t.slice_bytes));
++                        scratch_h2d_data_offs.push_back(static_cast<size_t>(src - slab_base));
++                        batch_bytes += t.slice_bytes;
++                        ++pos;
++                    }
++
++                    if (scratch_h2d_tensors.size() == 1u) {
++                        ggml_backend_tensor_set(
++                            scratch_h2d_tensors[0],
++                            slab_base + scratch_h2d_data_offs[0],
++                            scratch_h2d_offsets[0],
++                            scratch_h2d_sizes[0]);
++                    } else {
++                        ggml_backend_tensor_set_n(
++                            scratch_h2d_tensors.data(),
++                            slab_base,
++                            scratch_h2d_offsets.data(),
++                            scratch_h2d_sizes.data(),
++                            scratch_h2d_data_offs.data(),
++                            scratch_h2d_tensors.size());
++                    }
++                }
++                const uint64_t copy_ns = now_ns() - t_copy0;
++                if (!is_warm_start) {
++                    if (is_prompt) {
++                        stats.h2d_uploads_prompt += n_tasks;
++                        stats.h2d_bytes_prompt   += batch_bytes;
++                        stats.h2d_ns_prompt      += copy_ns;
++                    } else {
++                        stats.h2d_uploads_gen += n_tasks;
++                        stats.h2d_bytes_gen   += batch_bytes;
++                        stats.h2d_ns_gen      += copy_ns;
++                    }
++                    stats.io_wait_ns_total += (now_ns() - t_io0);
++                } else {
++                    stats.warm_start_bytes += batch_bytes;
++                }
++                return;
++            }
++
++            for (const auto & t : tasks) {
++                const uint32_t fid = flat_id_of(t.layer, t.expert);
++                const uint8_t * src = ram_slice_ptrs[t.half][fid];
 +                struct ggml_tensor * arena_t = arena_tensors[t.half][t.gear];
 +                GGML_ASSERT(arena_t != nullptr);
 +                const size_t slot_off = static_cast<size_t>(t.arena_slot) * static_cast<size_t>(t.slice_bytes);
@@ -540,7 +655,7 @@ index f2be8ce..c3ff98c 100644
          // Sort by ascending (file_idx, aligned_off) for maximum sequential NVMe throughput!
          std::sort(tasks.begin(), tasks.end(), [](const SliceReadTask & a, const SliceReadTask & b) {
              if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
-@@ -1350,7 +1443,7 @@ struct llama_ts_expert_residency::impl {
+@@ -1350,7 +1539,7 @@ struct llama_ts_expert_residency::impl {
                      GGML_ABORT("tritspeed offload short slice read: layer=%u expert=%u half=%s shard=%u off=%" PRIu64 " got=%" PRIu64 " need=%" PRIu64,
                                 t.layer, t.expert, half_name(t.half), t.file_idx, t.file_offset, t.bytes_received, need);
                  }
@@ -549,7 +664,7 @@ index f2be8ce..c3ff98c 100644
  
                  if (!is_warm_start) {
                      if (is_prompt) {
-@@ -2434,12 +2527,14 @@ struct llama_ts_expert_residency::impl {
+@@ -2434,12 +2623,14 @@ struct llama_ts_expert_residency::impl {
          st.s3_evictions      = ev;
          st.s3_bypass_touches = byp;
          st.s3_aging_passes   = age;
@@ -569,7 +684,7 @@ index f2be8ce..c3ff98c 100644
          return st;
      }
  
-@@ -2518,6 +2613,14 @@ struct llama_ts_expert_residency::impl {
+@@ -2518,6 +2709,14 @@ struct llama_ts_expert_residency::impl {
             << "\"warm_start_experts\":" << st.warm_start_experts << ","
             << "\"pinned_mb\":" << (static_cast<double>(st.pinned_bytes) / (1024.0 * 1024.0)) << ","
             << "\"arena_mb\":" << (static_cast<double>(st.arena_bytes) / (1024.0 * 1024.0)) << ","
@@ -584,7 +699,7 @@ index f2be8ce..c3ff98c 100644
             << "\"window_buffers\":" << st.window_buffers << ","
             << "\"peak_rss_mb\":" << (static_cast<double>(peak_rss_b) / (1024.0 * 1024.0)) << ","
             << "\"page_cache_delta_mb\":" << pc_delta_mb
-@@ -2549,18 +2652,23 @@ struct llama_ts_expert_residency::impl {
+@@ -2549,18 +2748,23 @@ struct llama_ts_expert_residency::impl {
              ? (100.0 * static_cast<double>(st.pinned_hits + st.arena_hits + st.window_hits) / static_cast<double>(st.picks_total))
              : 0.0;
          return format(
@@ -609,7 +724,7 @@ index f2be8ce..c3ff98c 100644
              static_cast<double>(st.io_wait_ns_total) * 1e-6, st.s3_evictions);
      }
  
-@@ -2660,7 +2768,8 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2660,7 +2864,8 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
      };
      refresh_slice_bytes();
  
@@ -619,7 +734,7 @@ index f2be8ce..c3ff98c 100644
      ts_io_open_opts_t demand_opts{};
      demand_opts.flags       = TS_IO_OPEN_DIRECT;
      demand_opts.queue_depth = std::max<uint32_t>(32u, im.max_qd);
-@@ -2671,7 +2780,15 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2671,7 +2876,15 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
      ts_io_open_opts_t prefetch_opts = demand_opts;
      prefetch_opts.queue_depth = im.prefetch_qd;
  
@@ -636,7 +751,7 @@ index f2be8ce..c3ff98c 100644
          if (im.cfg.tses_path.empty()) {
              throw std::runtime_error("llama_ts_expert_residency: --ts-cold-tier tses requires --ts-tses-path");
          }
-@@ -2842,6 +2959,10 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2842,6 +3055,10 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
  
      if (single_win_bytes == 0u) {
          im.window_buffers = 0u;
@@ -647,7 +762,7 @@ index f2be8ce..c3ff98c 100644
      } else if (target_arena_bytes >= double_win_bytes) {
          im.window_buffers = 2u;
      } else {
-@@ -2897,20 +3018,27 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2897,20 +3114,27 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
          }
      }
  
@@ -679,7 +794,128 @@ index f2be8ce..c3ff98c 100644
                  static_cast<double>(safe_cap) / (1024.0 * 1024.0 * 1024.0),
                  static_cast<double>(init_mem.mem_available_bytes) / (1024.0 * 1024.0 * 1024.0)));
          }
-@@ -3128,7 +3256,7 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2970,8 +3194,88 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+         im.arena_host_writable = false;
+     }
+ 
++    // 5b. Live free-VRAM clamp for discrete GPUs (shrinks S3-FIFO instead of OOMing KV/-ub compute buffers!)
++    // At this point all non-expert body weights, output head, and pinned experts are ALREADY allocated on `dev`,
++    // so `ggml_backend_dev_memory` reports the exact remaining VRAM before arena + KV + compute graph.
++    if (im.backend_mode == llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED && dev != nullptr) {
++        const char * env_no_clamp = std::getenv("TRITSPEED_DISABLE_VRAM_CLAMP");
++        const bool clamp_enabled  = !(env_no_clamp && std::atoi(env_no_clamp) != 0);
++        size_t dev_free = 0, dev_total = 0;
++        ggml_backend_dev_memory(dev, &dev_free, &dev_total);
++        if (clamp_enabled && dev_free > 0u && dev_total > 0u) {
++            // Default reserve: 25% of total VRAM, clamped to [1024 MiB, 1536 MiB] (1024 MiB on 4031 MiB GTX 1050 Ti -> ~1.0 GiB arena, fits -c 2048 -ub 512).
++            uint64_t reserve_bytes = std::max<uint64_t>(
++                1024ull * 1024ull * 1024ull,
++                std::min<uint64_t>(1536ull * 1024ull * 1024ull, static_cast<uint64_t>(dev_total) / 4ull));
++            if (const char * env_res = std::getenv("TRITSPEED_VRAM_RESERVE_MB")) {
++                const long mb = std::atol(env_res);
++                if (mb > 0) {
++                    reserve_bytes = static_cast<uint64_t>(mb) * 1024ull * 1024ull;
++                }
++            }
++            const uint64_t max_safe_arena = (static_cast<uint64_t>(dev_free) > reserve_bytes)
++                ? (static_cast<uint64_t>(dev_free) - reserve_bytes)
++                : (static_cast<uint64_t>(dev_free) / 2ull);
++            if (planned_arena_bytes > max_safe_arena && max_safe_arena > 0u) {
++                const uint64_t orig_planned = planned_arena_bytes;
++                if (im.window_buffers > 1u && max_safe_arena < double_win_bytes) {
++                    im.window_buffers  = 1u;
++                    reserved_win_bytes = single_win_bytes;
++                }
++                const uint64_t clamped_s3_bud = (max_safe_arena > reserved_win_bytes)
++                    ? (max_safe_arena - reserved_win_bytes) : 0ull;
++                for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                        im.s3_slots[h][g] = 0u;
++                    }
++                }
++                if (clamped_s3_bud > 0u && total_cold_bytes > 0u) {
++                    for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                        const uint32_t c_gu = total_cold[0][g];
++                        const uint32_t c_dn = total_cold[1][g];
++                        if (c_gu == 0u && c_dn == 0u) continue;
++                        if (c_gu == c_dn && im.slice_bytes[0][g] > 0u && im.slice_bytes[1][g] > 0u) {
++                            const uint64_t pair_bytes = static_cast<uint64_t>(im.slice_bytes[0][g]) + im.slice_bytes[1][g];
++                            const uint64_t gear_mass  = static_cast<uint64_t>(c_gu) * pair_bytes;
++                            const uint64_t gear_bud   = static_cast<uint64_t>(
++                                static_cast<double>(clamped_s3_bud) * (static_cast<double>(gear_mass) / static_cast<double>(total_cold_bytes)));
++                            const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(c_gu, gear_bud / pair_bytes));
++                            im.s3_slots[0][g] = slots;
++                            im.s3_slots[1][g] = slots;
++                        } else {
++                            for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                                const uint32_t c  = total_cold[h][g];
++                                const uint64_t sb = im.slice_bytes[h][g];
++                                if (c == 0u || sb == 0u) continue;
++                                const uint64_t mass = static_cast<uint64_t>(c) * sb;
++                                const uint64_t bud  = static_cast<uint64_t>(
++                                    static_cast<double>(clamped_s3_bud) * (static_cast<double>(mass) / static_cast<double>(total_cold_bytes)));
++                                im.s3_slots[h][g] = static_cast<uint32_t>(std::min<uint64_t>(c, bud / sb));
++                            }
++                        }
++                    }
++                }
++                planned_arena_bytes = 0;
++                for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                    for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                        im.total_slots[h][g] = im.s3_slots[h][g] + im.window_buffers * im.win_half[h][g];
++                        planned_arena_bytes += static_cast<uint64_t>(im.total_slots[h][g]) * im.slice_bytes[h][g];
++                    }
++                }
++                LLAMA_LOG_WARN(
++                    "tritspeed residency: clamping VRAM arena from %.1f MiB to %.1f MiB to keep %.1f MiB free for KV/ubatch "
++                    "(live free VRAM=%.1f/%.1f MiB; override via TRITSPEED_VRAM_RESERVE_MB or TRITSPEED_DISABLE_VRAM_CLAMP=1)\n",
++                    static_cast<double>(orig_planned)        / (1024.0 * 1024.0),
++                    static_cast<double>(planned_arena_bytes) / (1024.0 * 1024.0),
++                    static_cast<double>(reserve_bytes)       / (1024.0 * 1024.0),
++                    static_cast<double>(dev_free)            / (1024.0 * 1024.0),
++                    static_cast<double>(dev_total)           / (1024.0 * 1024.0));
++            }
++        }
++    }
++
+     // 6. Create arena 3D tensors [D, 2*I, S_gu] & [I, D, S_dn] and allocate per-backend buffers
+-    const size_t ctx_mem = 16u * ggml_tensor_overhead() + 4096u;
++    const size_t ctx_mem = 64u * ggml_tensor_overhead() + 4096u;
+     ggml_init_params gip = { ctx_mem, nullptr, /*no_alloc=*/true };
+     im.arena_ggml_ctx = ggml_init(gip);
+     if (!im.arena_ggml_ctx) {
+@@ -3092,6 +3396,30 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+                     case llama_ts_arena_backend_mode::GPU_DISCRETE_STAGED: {
+                         const size_t dev_sz = ggml_backend_buft_get_alloc_size(dev_buft, t);
+                         buf = ggml_backend_buft_alloc_buffer(dev_buft, dev_sz);
++                        if (!buf && im.s3_slots[h][g] > 0u) {
++                            // Shrink S3-FIFO slots on allocation failure instead of failing with OOM
++                            uint32_t shrunk_s3 = im.s3_slots[h][g] / 2u;
++                            while (!buf) {
++                                const uint32_t new_S = shrunk_s3 + im.window_buffers * im.win_half[h][g];
++                                if (new_S == 0u || new_S == im.total_slots[h][g]) break;
++                                struct ggml_tensor * t2 = ggml_new_tensor_3d(im.arena_ggml_ctx, g_type, ne0, ne1, new_S);
++                                ggml_format_name(t2, "ts_arena_%s.%s", (h == 0 ? "gu" : "dn"), k_gear_names[g]);
++                                const size_t dev_sz2 = ggml_backend_buft_get_alloc_size(dev_buft, t2);
++                                buf = ggml_backend_buft_alloc_buffer(dev_buft, dev_sz2);
++                                if (buf) {
++                                    LLAMA_LOG_WARN("tritspeed residency: shrunk %s.%s S3-FIFO slots %u -> %u after VRAM alloc failure (%.1f MiB)\n",
++                                                   (h == 0 ? "gu" : "dn"), k_gear_names[g], im.s3_slots[h][g], shrunk_s3,
++                                                   static_cast<double>(dev_sz2) / (1024.0 * 1024.0));
++                                    im.s3_slots[h][g]      = shrunk_s3;
++                                    im.total_slots[h][g]   = new_S;
++                                    im.arena_tensors[h][g] = t2;
++                                    t                      = t2;
++                                    break;
++                                }
++                                if (shrunk_s3 == 0u) break;
++                                shrunk_s3 /= 2u;
++                            }
++                        }
+                         if (!buf) throw std::runtime_error("llama_ts_expert_residency: GPU discrete VRAM arena alloc failed");
+                         break;
+                     }
+@@ -3128,7 +3456,7 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
              }
          }
      }
@@ -688,7 +924,7 @@ index f2be8ce..c3ff98c 100644
          im.stage_slot_bytes = align_up_sz(max_slice + 2u * im.io_align, TS_SSD_ALIGN);
          const bool heavily_staged = (!im.arena_host_writable || any_gear_repacked ||
                                       im.cfg.cold_tier == LLAMA_TS_COLD_TIER_TSES);
-@@ -3167,8 +3295,134 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -3167,8 +3495,140 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
          register_region_chunked(im.stage_base, stage_total, im.stage_slot_bytes);
      }
  
@@ -696,6 +932,8 @@ index f2be8ce..c3ff98c 100644
 +    if (is_ram_cache) {
 +        im.ram_slice_ptrs[0].assign(total_le, nullptr);
 +        im.ram_slice_ptrs[1].assign(total_le, nullptr);
++        im.ram_slice_slab[0].assign(total_le, 0u);
++        im.ram_slice_slab[1].assign(total_le, 0u);
 +
 +        struct RamPreloadItem {
 +            uint32_t file_idx;
@@ -769,11 +1007,15 @@ index f2be8ce..c3ff98c 100644
 +                slab_base = static_cast<uint8_t *>(raw);
 +            }
 +
++            const uint32_t slab_idx = static_cast<uint32_t>(im.ram_slab_bases.size());
++            im.ram_slab_bases.push_back(slab_base);
++
 +            size_t cur_off = 0;
 +            for (size_t k = idx; k < end_idx; ++k) {
 +                const auto & it = items[k];
 +                const size_t fid = static_cast<size_t>(it.layer) * im.cfg.n_experts + it.expert;
 +                im.ram_slice_ptrs[it.half][fid] = slab_base + cur_off;
++                im.ram_slice_slab[it.half][fid] = slab_idx;
 +                cur_off += align_up_sz(it.bytes, 64u);
 +                im.ram_backing_bytes += it.bytes;
 +            }
@@ -810,7 +1052,7 @@ index f2be8ce..c3ff98c 100644
 +
 +        im.ram_backing_pinned = all_pinned;
 +        im.io_backend_name    = im.ram_backing_pinned ? "pinned_ram" : "host_ram";
-+        LLAMA_LOG_INFO("tritspeed ram-cache: preloaded %zu cold expert slices (%.1f MiB, pinned=%d, slabs=%zu/%zu) -> 0 disk I/O during inference\n",
++        LLAMA_LOG_WARN("tritspeed ram-cache: preloaded %zu cold expert slices (%.1f MiB, pinned=%d, slabs=%zu/%zu) -> 0 disk I/O during inference\n",
 +                       items.size(),
 +                       static_cast<double>(im.ram_backing_bytes) / (1024.0 * 1024.0),
 +                       im.ram_backing_pinned ? 1 : 0,
