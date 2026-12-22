@@ -1,6 +1,8 @@
-# Pinned commits (2026-11-26). Re-pin only between milestones, by merge, with a remeasure.
+# Pinned commits (2026-12-11, tritspeed v2 rebase onto llama.cpp b13085).
+# Re-pin only between milestones, by merge, with a remeasure.
 STOCK_REPO=https://github.com/ggml-org/llama.cpp
-STOCK_SHA=e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1
+STOCK_TAG=b13085
+STOCK_SHA=aa16847d7c49c1094d076dc8e1cdd2413b485a98
 FORK_REPO=https://github.com/PrismML-Eng/llama.cpp
 FORK_SHA=af30f919719e24a23334be39792e17d6cc9ac2b4
 MODEL_REPO=prism-ml/Ternary-Bonsai-2.5-27B-GGUF

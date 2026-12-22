@@ -1,0 +1,1003 @@
+From d1b11c6beea0a04b6a147868ada86014c6024d50 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:10:32 -0500
+Subject: [PATCH] llama: add Q8_K KV cache validation, memory plumbing, and CPU
+ workspace sizing
+
+---
+ src/llama-context.cpp            | 288 +++++++++++++++++++++++++++++--
+ src/llama-context.h              |  25 ++-
+ src/llama-kv-cache-dsa-iswa.cpp  |   8 +
+ src/llama-kv-cache-dsa-iswa.h    |   1 +
+ src/llama-kv-cache-dsa.cpp       |   8 +
+ src/llama-kv-cache-dsa.h         |   1 +
+ src/llama-kv-cache-iswa.cpp      |  19 +-
+ src/llama-kv-cache-iswa.h        |   5 +-
+ src/llama-kv-cache-msa.cpp       |   8 +
+ src/llama-kv-cache-msa.h         |   1 +
+ src/llama-kv-cache.cpp           |  63 ++++++-
+ src/llama-kv-cache.h             |   5 +-
+ src/llama-memory-hybrid-idx.cpp  |  17 ++
+ src/llama-memory-hybrid-idx.h    |   2 +
+ src/llama-memory-hybrid-iswa.cpp |  15 +-
+ src/llama-memory-hybrid-iswa.h   |   4 +-
+ src/llama-memory-hybrid.cpp      |  15 +-
+ src/llama-memory-hybrid.h        |   4 +-
+ src/llama-memory-recurrent.cpp   |   4 +
+ src/llama-memory-recurrent.h     |   1 +
+ src/llama-memory.h               |   9 +
+ 21 files changed, 469 insertions(+), 34 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e44..05c580e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -517,6 +517,22 @@ llama_context::llama_context(
+ 
+     // init the memory module
+     if (!hparams.vocab_only) {
++        const bool shares_other_kv = model.arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.ctx_other != nullptr;
++        has_q8_k_kv = params.type_k == GGML_TYPE_Q8_K || params.type_v == GGML_TYPE_Q8_K ||
++                      (shares_other_kv && cparams.ctx_other->uses_q8_k_kv());
++        if (has_q8_k_kv) {
++            for (const auto & backend : backends) {
++                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                const bool is_rpc = reg && strcmp(ggml_backend_reg_name(reg), "RPC") == 0;
++                if (dev && (is_rpc || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++                                       ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL))) {
++                    throw std::runtime_error(format("Q8_K KV cache is only supported for CPU-only execution (active non-CPU backend: %s)",
++                        ggml_backend_dev_name(dev)));
++                }
++            }
++        }
++
+         llama_memory_params params_mem = {
+             /*.type_k    =*/ params.type_k,
+             /*.type_v    =*/ params.type_v,
+@@ -830,6 +846,40 @@ void llama_context::sched_reserve() {
+ 
+     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+ 
++    auto measure_shift_graphs = [&]() {
++        backend_buft_shift_size.clear();
++        if (!memory || !memory->get_can_shift()) {
++            return;
++        }
++        // K-shift builds a separate graph executed with generation threads (graph_compute(gf, false))
++        // that can require larger scheduler buffers (F32 K intermediates) and/or CPU scratch (ggml_cpy).
++        // Use a dedicated temporary scheduler so repeat sched_reserve() calls never disturb live buffers on sched.
++        ggml_backend_sched_ptr shift_sched {
++            ggml_backend_sched_new(
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                max_nodes, cparams.pipeline_parallel, cparams.op_offload)
++        };
++        if (!shift_sched) {
++            return;
++        }
++        memory->visit_shift_graphs(this, [&](ggml_cgraph * gf_shift) {
++            if (gf_shift != nullptr && ggml_graph_n_nodes(gf_shift) > 0) {
++                std::vector<size_t> shift_sizes(backends.size(), 0);
++                ggml_backend_sched_reserve_size(shift_sched.get(), gf_shift, shift_sizes.data());
++                for (size_t i = 0; i < backends.size(); ++i) {
++                    ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(shift_sched.get(), backends[i].get());
++                    backend_buft_shift_size[buft] = std::max(backend_buft_shift_size[buft], shift_sizes[i]);
++                }
++                record_cpu_work_size_graph(shift_sched.get(), gf_shift, /*is_batched =*/ false, /*replace_ext_probes =*/ false, /*allow_gen_threads =*/ false);
++                ggml_backend_sched_reset(shift_sched.get());
++            }
++        });
++    };
++
++    cpu_ws_probe_nodes.clear();
++    cpu_ws_probe_nodes_ext.clear();
++    measure_shift_graphs();
++
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+@@ -843,6 +893,9 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
++                cpu_ws_probe_nodes.clear();
++                cpu_ws_probe_nodes_ext.clear();
++                measure_shift_graphs();
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+@@ -864,7 +917,16 @@ void llama_context::sched_reserve() {
+         n_splits_tg = n_splits_pp;
+         n_nodes_tg  = n_nodes_pp;
+     } else {
+-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
++        llama_memory_context_ptr mctx_single;
++        if (n_seqs > 1 && backend_cpu != nullptr && memory) {
++            mctx_single = memory->init_full_single();
++        }
++        // When a specialized multi-stream memory type (e.g. DSA/MSA/DSV4) has no single-stream
++        // sizing context, conservatively allow generation-thread evaluation on tg descriptors too.
++        const bool tg_allow_gen_fallback = n_seqs > 1 && backend_cpu != nullptr && memory && !mctx_single;
++
++        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc(),
++                /*sizes =*/ nullptr, /*replace_ext_probes =*/ false, tg_allow_gen_fallback);
+         if (!gf) {
+             throw std::runtime_error("failed to allocate compute tg buffers");
+         }
+@@ -873,6 +935,13 @@ void llama_context::sched_reserve() {
+         n_nodes_tg         = ggml_graph_n_nodes(gf);
+         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
+         n_input_tensors_tg = this->n_input_tensors;
++
++        if (n_seqs > 1 && backend_cpu != nullptr && (!memory || mctx_single)) {
++            // Record real single-token, single-sequence (batched = false) CPU workspace descriptors
++            // using a single-stream full-KV sizing context so --no-kv-unified multi-slot contexts work too.
++            graph_reserve(1, 1, 1, mctx_single.get(), /*split_only =*/ true);
++            ggml_backend_sched_reset(sched.get());
++        }
+     }
+ 
+     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+@@ -3030,8 +3099,116 @@ static void ubatch_prepare_reserve(
+     }
+ }
+ 
++void llama_context::record_cpu_work_size_graph(
++        ggml_backend_sched_t s, ggml_cgraph * gf, bool is_batched, bool replace_ext_probes, bool allow_gen_threads) {
++    if (backend_cpu == nullptr || s == nullptr || gf == nullptr) {
++        return;
++    }
++    auto & target_probes = replace_ext_probes ? cpu_ws_probe_nodes_ext : cpu_ws_probe_nodes;
++    if (replace_ext_probes) {
++        target_probes.clear();
++    }
++    auto same_probe = [](const cpu_ws_probe_node & a, const cpu_ws_probe_node & b) -> bool {
++        if (a.batched != b.batched || a.node.op != b.node.op || a.node.type != b.node.type ||
++                memcmp(a.node.ne, b.node.ne, sizeof(a.node.ne)) != 0 ||
++                memcmp(a.node.nb, b.node.nb, sizeof(a.node.nb)) != 0 ||
++                memcmp(a.node.op_params, b.node.op_params, sizeof(a.node.op_params)) != 0) {
++            return false;
++        }
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            if (a.has_src[j] != b.has_src[j]) {
++                return false;
++            }
++            if (!a.has_src[j]) {
++                continue;
++            }
++            if (a.src[j].type != b.src[j].type ||
++                    memcmp(a.src[j].ne, b.src[j].ne, sizeof(a.src[j].ne)) != 0 ||
++                    memcmp(a.src[j].nb, b.src[j].nb, sizeof(a.src[j].nb)) != 0) {
++                return false;
++            }
++            if (j == 0) {
++                auto buft_a = a.src[0].buffer ? ggml_backend_buffer_get_type(a.src[0].buffer) : nullptr;
++                auto buft_b = b.src[0].buffer ? ggml_backend_buffer_get_type(b.src[0].buffer) : nullptr;
++                const bool dummy_a = a.src[0].data == nullptr && a.src[0].buffer != nullptr &&
++                                     ggml_backend_buffer_get_size(a.src[0].buffer) == 0;
++                const bool dummy_b = b.src[0].data == nullptr && b.src[0].buffer != nullptr &&
++                                     ggml_backend_buffer_get_size(b.src[0].buffer) == 0;
++                if (buft_a != buft_b || a.src[0].extra != b.src[0].extra || dummy_a != dummy_b) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    };
++
++    const int n_nodes = ggml_graph_n_nodes(gf);
++    for (int i = 0; i < n_nodes; ++i) {
++        ggml_tensor * node = ggml_graph_node(gf, i);
++        ggml_backend_t node_backend = ggml_backend_sched_get_tensor_backend(s, node);
++        ggml_backend_dev_t node_dev = node_backend ? ggml_backend_get_device(node_backend) : nullptr;
++        // Include host-side accelerator backends (BLAS, ZenDNN, zDNN, etc.) conservatively because
++        // they can decline smaller batches or shapes at runtime and fall back to backend_cpu.
++        const bool is_cpu_or_accel = node_backend == backend_cpu ||
++            (node_dev != nullptr && ggml_backend_dev_type(node_dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL);
++        if (!is_cpu_or_accel) {
++            continue;
++        }
++        cpu_ws_probe_node probe;
++        probe.batched           = is_batched;
++        probe.allow_gen_threads = allow_gen_threads;
++        probe.node              = *node;
++        probe.node.view_src = nullptr;
++        probe.node.buffer   = nullptr;
++        probe.node.data     = nullptr;
++        probe.node.extra    = nullptr;
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            probe.node.src[j] = nullptr;
++            if (node->src[j] == nullptr) {
++                continue;
++            }
++            probe.has_src[j]      = true;
++            probe.src[j]          = *node->src[j];
++            probe.src[j].view_src = nullptr;
++            for (int k = 0; k < GGML_MAX_SRC; ++k) {
++                probe.src[j].src[k] = nullptr;
++            }
++            // Retain only extra-CPU model weight/dummy buffer metadata on src[0] for ggml_cpu_extra_work_size();
++            // never retain pointers to transient scheduler, KV, or adapter buffers.
++            bool keep_weight_buf = false;
++            if (j == 0 && probe.src[0].buffer != nullptr) {
++                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(probe.src[0].buffer);
++                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++                const bool is_extra_cpu = dev != nullptr &&
++                    ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++                    buft != ggml_backend_dev_buffer_type(dev);
++                keep_weight_buf = is_extra_cpu &&
++                    (ggml_backend_buffer_get_usage(probe.src[0].buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++                     ggml_backend_buffer_get_size(probe.src[0].buffer) == 0);
++            }
++            if (!keep_weight_buf) {
++                probe.src[j].buffer = nullptr;
++                probe.src[j].data   = nullptr;
++                probe.src[j].extra  = nullptr;
++            }
++        }
++        bool exists = false;
++        for (auto & cur : target_probes) {
++            if (same_probe(cur, probe)) {
++                cur.allow_gen_threads = cur.allow_gen_threads || probe.allow_gen_threads;
++                exists = true;
++                break;
++            }
++        }
++        if (!exists) {
++            target_probes.push_back(probe);
++        }
++    }
++}
++
+ ggml_cgraph * llama_context::graph_reserve(
+-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
++        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
++        bool split_only, size_t * sizes, bool replace_ext_probes, bool allow_gen_threads) {
+     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+     GGML_ASSERT(n_outputs >= 1);
+ 
+@@ -3074,7 +3251,10 @@ ggml_cgraph * llama_context::graph_reserve(
+     }
+ 
+     this->n_input_tensors = llama_graph_n_input_tensors(gf);
+-    this->n_outputs = save_n_outputs;
++
++    auto record_cpu_work_size = [&]() {
++        record_cpu_work_size_graph(sched.get(), gf, n_tokens > 1, replace_ext_probes, allow_gen_threads);
++    };
+ 
+     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
+     for (auto & backend : backends) {
+@@ -3093,12 +3273,27 @@ ggml_cgraph * llama_context::graph_reserve(
+         } else {
+             ggml_backend_sched_split_graph(sched.get(), gf);
+         }
+-    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+-        GGML_ASSERT(!sizes);
+-        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+-        return nullptr;
++        record_cpu_work_size();
++    } else {
++        if (backend_cpu != nullptr) {
++            // Measure CPU workspace on a single split of this graph, then rebuild a fresh graph for
++            // ggml_backend_sched_reserve() because split_graph() rewrites node->src[] for copies.
++            ggml_backend_sched_split_graph(sched.get(), gf);
++            record_cpu_work_size();
++            ggml_backend_sched_reset(sched.get());
++            res->reset();
++            gf = model.build_graph(gparams);
++            this->n_input_tensors = llama_graph_n_input_tensors(gf);
++        }
++        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
++            GGML_ASSERT(!sizes);
++            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
++            this->n_outputs = save_n_outputs;
++            return nullptr;
++        }
+     }
+ 
++    this->n_outputs = save_n_outputs;
+     return gf;
+ }
+ 
+@@ -4212,6 +4407,60 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+         }
+     }
++    for (const auto & [buft, shift_s] : backend_buft_shift_size) {
++        ret[buft].compute = std::max(ret[buft].compute, shift_s);
++    }
++    if (backend_cpu != nullptr) {
++        size_t cpu_ws = 0;
++        using cpu_node_work_size_t = size_t (*)(
++            struct ggml_tensor *, bool, int, struct ggml_threadpool *, int, struct ggml_threadpool *, int64_t);
++        using cpu_get_work_size_t  = size_t (*)(ggml_backend_t);
++        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
++        auto * node_ws_fn = reg
++            ? (cpu_node_work_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_node_work_size")
++            : nullptr;
++        auto * get_ws_fn = reg
++            ? (cpu_get_work_size_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_get_work_size")
++            : nullptr;
++        if (node_ws_fn != nullptr) {
++            const int64_t max_ubatch = (int64_t) std::max<uint32_t>(1u, cparams.n_ubatch);
++            auto eval_probes = [&](const std::vector<cpu_ws_probe_node> & probes) {
++                for (const auto & probe : probes) {
++                    ggml_tensor node_eval = probe.node;
++                    ggml_tensor srcs_eval[GGML_MAX_SRC];
++                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
++                        if (probe.has_src[j]) {
++                            srcs_eval[j]     = probe.src[j];
++                            node_eval.src[j] = &srcs_eval[j];
++                        } else {
++                            node_eval.src[j] = nullptr;
++                        }
++                    }
++                    cpu_ws = std::max(cpu_ws, node_ws_fn(
++                        &node_eval, probe.batched,
++                        cparams.n_threads,       threadpool,
++                        cparams.n_threads_batch, threadpool_batch,
++                        max_ubatch));
++                    if (probe.batched && probe.allow_gen_threads) {
++                        cpu_ws = std::max(cpu_ws, node_ws_fn(
++                            &node_eval, /*batched =*/ false,
++                            cparams.n_threads,       threadpool,
++                            cparams.n_threads_batch, threadpool_batch,
++                            max_ubatch));
++                    }
++                }
++            };
++            eval_probes(cpu_ws_probe_nodes);
++            eval_probes(cpu_ws_probe_nodes_ext);
++        }
++        if (get_ws_fn != nullptr) {
++            cpu_ws = std::max(cpu_ws, get_ws_fn(backend_cpu));
++        }
++        if (cpu_ws > 0) {
++            ggml_backend_buffer_type_t buft_cpu = ggml_backend_get_default_buffer_type(backend_cpu);
++            ret[buft_cpu].compute += cpu_ws;
++        }
++    }
+     return ret;
+ }
+ 
+@@ -4594,23 +4843,29 @@ llama_context * llama_init_from_model(
+         }
+     }
+ 
+-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
++    if (ggml_is_quantized(params.type_k)) {
+         const uint32_t blck_size = ggml_blck_size(params.type_k);
+-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
++        for (uint32_t il = 0; il < model->hparams.n_layer_all; ++il) {
++            if (!model->hparams.has_kv(il)) {
++                continue;
++            }
+             if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
+-                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
+-                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
++                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u (layer %u)\n",
++                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il), il);
+                 return nullptr;
+             }
+         }
+     }
+ 
+-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
++    if (ggml_is_quantized(params.type_v)) {
+         const uint32_t blck_size = ggml_blck_size(params.type_v);
+-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
++        for (uint32_t il = 0; il < model->hparams.n_layer_all; ++il) {
++            if (!model->hparams.has_kv(il)) {
++                continue;
++            }
+             if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
+-                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
+-                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
++                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u (layer %u)\n",
++                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il), il);
+                 return nullptr;
+             }
+         }
+@@ -4889,7 +5144,8 @@ struct ggml_cgraph * llama_graph_reserve(
+     if (memory) {
+         mctx = memory->init_full();
+     }
+-    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
++    return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get(),
++        /*split_only =*/ false, /*sizes =*/ nullptr, /*replace_ext_probes =*/ true);
+ }
+ 
+ // llama adapter API
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..d0d7e2d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -13,6 +13,7 @@
+ #include "ggml-opt.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <map>
+ #include <vector>
+ 
+@@ -205,6 +206,8 @@ struct llama_context {
+      const llama_token * tokens,
+                 size_t   n_token_count);
+ 
++    bool uses_q8_k_kv() const         { return has_q8_k_kv; }
++
+     //
+     // perf
+     //
+@@ -284,8 +287,13 @@ public:
+     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+ 
+     // reserve a graph with a dummy ubatch of the specified size
++    void record_cpu_work_size_graph(
++        ggml_backend_sched_t s, ggml_cgraph * gf, bool is_batched, bool replace_ext_probes, bool allow_gen_threads);
++
+     ggml_cgraph * graph_reserve(
+-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
++        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
++        bool split_only = false, size_t * sizes = nullptr, bool replace_ext_probes = false,
++        bool allow_gen_threads = false);
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+@@ -455,7 +463,17 @@ private:
+     // pointers and buffer types used for the compute buffer of each backend
+     std::vector<ggml_backend_t>             backend_ptrs;
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+-    std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
++    struct cpu_ws_probe_node {
++        ggml_tensor node;
++        ggml_tensor src[GGML_MAX_SRC];
++        bool        has_src[GGML_MAX_SRC] = {};
++        bool        batched               = false;
++        bool        allow_gen_threads     = false;
++    };
++    std::vector<size_t>                             backend_buf_exp_size;    // expected buffer sizes
++    std::map<ggml_backend_buffer_type_t, size_t>    backend_buft_shift_size; // peak K-shift scheduler buffer sizes per distinct buft
++    std::vector<cpu_ws_probe_node>                  cpu_ws_probe_nodes;      // standard sizing-graph CPU op descriptors
++    std::vector<cpu_ws_probe_node>          cpu_ws_probe_nodes_ext;  // latest caller llama_graph_reserve() CPU op descriptors
+ 
+     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+@@ -504,6 +522,9 @@ private:
+     // true after the prism.hadamard coverage check passes on a reserved graph
+     bool hadamard_verified = false;
+ 
++    // true when this context owns or inherits (via ctx_other) Q8_K KV cache tensors
++    bool has_q8_k_kv = false;
++
+     // perf
+     mutable int64_t t_start_us  = 0;
+     mutable int64_t t_load_us   = 0;
+diff --git a/src/llama-kv-cache-dsa-iswa.cpp b/src/llama-kv-cache-dsa-iswa.cpp
+index 3d91228..f2b8113 100644
+--- a/src/llama-kv-cache-dsa-iswa.cpp
++++ b/src/llama-kv-cache-dsa-iswa.cpp
+@@ -233,6 +233,14 @@ bool llama_kv_cache_dsa_iswa::get_can_shift() const {
+            kv_dsa->get_mla()->get_size() == kv_swa->get_size();
+ }
+ 
++void llama_kv_cache_dsa_iswa::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    kv_dsa->visit_shift_graphs(lctx, cb);
++    kv_swa->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_kv_cache_dsa_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     kv_dsa->state_write(io, seq_id, flags);
+     kv_swa->state_write(io, seq_id, flags);
+diff --git a/src/llama-kv-cache-dsa-iswa.h b/src/llama-kv-cache-dsa-iswa.h
+index 73fbaa7..c8fdfe6 100644
+--- a/src/llama-kv-cache-dsa-iswa.h
++++ b/src/llama-kv-cache-dsa-iswa.h
+@@ -44,6 +44,7 @@ public:
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+diff --git a/src/llama-kv-cache-dsa.cpp b/src/llama-kv-cache-dsa.cpp
+index 42d2ae2..6cb547b 100644
+--- a/src/llama-kv-cache-dsa.cpp
++++ b/src/llama-kv-cache-dsa.cpp
+@@ -171,6 +171,14 @@ bool llama_kv_cache_dsa::get_can_shift() const {
+            kv_mla->get_size() == kv_lid->get_size();
+ }
+ 
++void llama_kv_cache_dsa::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    kv_mla->visit_shift_graphs(lctx, cb);
++    kv_lid->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     kv_mla->state_write(io, seq_id, flags);
+     kv_lid->state_write(io, seq_id, flags);
+diff --git a/src/llama-kv-cache-dsa.h b/src/llama-kv-cache-dsa.h
+index 13a5904..e879dec 100644
+--- a/src/llama-kv-cache-dsa.h
++++ b/src/llama-kv-cache-dsa.h
+@@ -46,6 +46,7 @@ public:
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..e10f46c 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -244,6 +244,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_full() {
+     return std::make_unique<llama_kv_cache_iswa_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_kv_cache_iswa::init_full_single() {
++    return std::make_unique<llama_kv_cache_iswa_context>(this, /*single_stream =*/ true);
++}
++
+ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, bool optimize) {
+     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
+ }
+@@ -254,6 +258,14 @@ bool llama_kv_cache_iswa::get_can_shift() const {
+            kv_base->get_size() == kv_swa->get_size();
+ }
+ 
++void llama_kv_cache_iswa::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    kv_base->visit_shift_graphs(lctx, cb);
++    kv_swa->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     kv_base->state_write(io, seq_id, flags);
+     kv_swa ->state_write(io, seq_id, flags);
+@@ -279,9 +291,10 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
+ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_memory_status status) : status(status) {}
+ 
+ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+-        llama_kv_cache_iswa * kv) :
+-    ctx_base(kv->get_base()->init_full()),
+-    ctx_swa (kv->get_swa ()->init_full()),
++        llama_kv_cache_iswa * kv,
++        bool single_stream) :
++    ctx_base(single_stream ? kv->get_base()->init_full_single() : kv->get_base()->init_full()),
++    ctx_swa (single_stream ? kv->get_swa ()->init_full_single() : kv->get_swa ()->init_full()),
+     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+ }
+ 
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2a..a31fe2e 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -60,10 +60,12 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+@@ -106,7 +108,8 @@ public:
+ 
+     // used to create a full-cache context
+     llama_kv_cache_iswa_context(
+-            llama_kv_cache_iswa * kv);
++            llama_kv_cache_iswa * kv,
++            bool single_stream = false);
+ 
+     // used to create an update context
+     llama_kv_cache_iswa_context(
+diff --git a/src/llama-kv-cache-msa.cpp b/src/llama-kv-cache-msa.cpp
+index 2d6bac0..b62a47b 100644
+--- a/src/llama-kv-cache-msa.cpp
++++ b/src/llama-kv-cache-msa.cpp
+@@ -157,6 +157,14 @@ bool llama_kv_cache_msa::get_can_shift() const {
+            kv_base->get_size() == kv_idx->get_size();
+ }
+ 
++void llama_kv_cache_msa::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    kv_base->visit_shift_graphs(lctx, cb);
++    kv_idx ->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     kv_base->state_write(io, seq_id, flags);
+     kv_idx ->state_write(io, seq_id, flags);
+diff --git a/src/llama-kv-cache-msa.h b/src/llama-kv-cache-msa.h
+index 81c6827..2618a51 100644
+--- a/src/llama-kv-cache-msa.h
++++ b/src/llama-kv-cache-msa.h
+@@ -43,6 +43,7 @@ public:
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..904510d 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -209,15 +209,51 @@ llama_kv_cache::llama_kv_cache(
+         const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
+         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+ 
++        // Validate quantized KV block size against the effective head width of this cache (covers auxiliary caches like DSV4/DSA/MSA)
++        if (ggml_is_quantized(type_k) && hparams.n_embd_head_k(il) % ggml_blck_size(type_k) != 0) {
++            throw std::runtime_error(format("K cache type %s (block size %lld) does not divide head width %u on layer %u",
++                ggml_type_name(type_k), (long long) ggml_blck_size(type_k), hparams.n_embd_head_k(il), il));
++        }
++        if (!is_mla && ggml_is_quantized(type_v) && hparams.n_embd_head_v(il) % ggml_blck_size(type_v) != 0) {
++            throw std::runtime_error(format("V cache type %s (block size %lld) does not divide head width %u on layer %u",
++                ggml_type_name(type_v), (long long) ggml_blck_size(type_v), hparams.n_embd_head_v(il), il));
++        }
++
+         const char * dev_name = "CPU";
+ 
+         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+ 
+         if (offload) {
+             auto * dev = model.dev_layer(il);
+-            buft = ggml_backend_dev_buffer_type(dev);
+-
+-            dev_name = ggml_backend_dev_name(dev);
++            auto dev_supports_kv_write = [](ggml_backend_dev_t d, ggml_type t, int64_t ne0) -> bool {
++                if (!d || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                    return true;
++                }
++                // Q8_K KV cache is CPU-only (device backends and RPC backends do not guarantee Q8_K SET_ROWS/attention support)
++                if (t == GGML_TYPE_Q8_K) {
++                    return false;
++                }
++                std::vector<uint8_t> mem(8 * ggml_tensor_overhead());
++                ggml_init_params ip = { mem.size(), mem.data(), true };
++                ggml_context_ptr probe_ctx { ggml_init(ip) };
++                if (!probe_ctx) {
++                    return false;
++                }
++                ggml_tensor * dst  = ggml_new_tensor_2d(probe_ctx.get(), t, ne0, 2);
++                ggml_tensor * src  = ggml_new_tensor_2d(probe_ctx.get(), GGML_TYPE_F32, ne0, 1);
++                ggml_tensor * idxs = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I64, 1);
++                ggml_tensor * op   = ggml_set_rows(probe_ctx.get(), dst, src, idxs);
++                return ggml_backend_dev_supports_op(d, op);
++            };
++            const bool k_ok = dev_supports_kv_write(dev, type_k, n_embd_k_gqa);
++            const bool v_ok = is_mla || dev_supports_kv_write(dev, type_v, n_embd_v_gqa);
++            if (k_ok && v_ok) {
++                buft     = ggml_backend_dev_buffer_type(dev);
++                dev_name = ggml_backend_dev_name(dev);
++            } else {
++                LLAMA_LOG_WARN("%s: layer %3d: dev %s does not support KV cache write for (%s, %s); placing KV cache on CPU\n",
++                        __func__, il, ggml_backend_dev_name(dev), ggml_type_name(type_k), ggml_type_name(type_v));
++            }
+         }
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+@@ -774,6 +810,10 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
+     return std::make_unique<llama_kv_cache_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_kv_cache::init_full_single() {
++    return std::make_unique<llama_kv_cache_context>(this, /*single_stream =*/ true);
++}
++
+ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
+     GGML_UNUSED(optimize);
+ 
+@@ -1252,6 +1292,18 @@ bool llama_kv_cache::get_can_shift() const {
+     return true;
+ }
+ 
++void llama_kv_cache::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift() || other || hparams.rope_type == LLAMA_ROPE_TYPE_NONE ||
++            !std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
++                return hparams.has_rope(layer.il);
++            })) {
++        return;
++    }
++    auto * res = lctx->get_gf_res_reserve();
++    res->reset();
++    cb(build_graph_shift(res, lctx));
++}
++
+ uint32_t llama_kv_cache::get_size() const {
+     const auto & cells = v_cells[seq_to_stream[0]];
+ 
+@@ -3109,13 +3161,14 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
+ 
+ llama_kv_cache_context::llama_kv_cache_context(
+-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
++        llama_kv_cache * kv,
++        bool single_stream) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+     n_kv = kv->get_size();
+ 
+     // worst case for graph reservation, only a unified cache splits into per-sequence lists
+     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+ 
+-    const uint32_t n_stream = kv->get_n_stream();
++    const uint32_t n_stream = single_stream ? 1 : kv->get_n_stream();
+ 
+     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
+     sinfos.resize(1);
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..2766d1e 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -130,10 +130,12 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+@@ -395,7 +397,8 @@ public:
+ 
+     // used to create a full-cache context
+     llama_kv_cache_context(
+-            llama_kv_cache * kv);
++            llama_kv_cache * kv,
++            bool single_stream = false);
+ 
+     // used to create an update context
+     llama_kv_cache_context(
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..ec4b6b8 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -140,6 +140,23 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
+     return std::make_unique<llama_memory_hybrid_idx_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_memory_hybrid_idx::init_full_single() {
++    if (get_mem_attn()->get_n_stream() == 1 && (get_mem_idx() == nullptr || get_mem_idx()->get_n_stream() == 1)) {
++        return init_full();
++    }
++    return nullptr;
++}
++
++void llama_memory_hybrid_idx::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    get_mem_attn()->visit_shift_graphs(lctx, cb);
++    if (get_mem_idx() != nullptr) {
++        get_mem_idx()->visit_shift_graphs(lctx, cb);
++    }
++}
++
+ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
+     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
+ }
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082a..b814034 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -55,6 +55,8 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 569a09e..f2d4dc4 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -133,6 +133,10 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
+     return std::make_unique<llama_memory_hybrid_iswa_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_memory_hybrid_iswa::init_full_single() {
++    return std::make_unique<llama_memory_hybrid_iswa_context>(this, /*single_stream =*/ true);
++}
++
+ llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * lctx, bool optimize) {
+     return std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
+ }
+@@ -142,6 +146,13 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
+     return mem_attn->get_can_shift();
+ }
+ 
++void llama_memory_hybrid_iswa::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    mem_attn->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_memory_hybrid_iswa::clear(bool data) {
+     mem_attn->clear(data);
+     mem_recr->clear(data);
+@@ -218,8 +229,8 @@ llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
+ 
+ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_status status) : status(status) {}
+ 
+-llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem) :
+-    ctx_attn(mem->get_mem_attn()->init_full()),
++llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem, bool single_stream) :
++    ctx_attn(single_stream ? mem->get_mem_attn()->init_full_single() : mem->get_mem_attn()->init_full()),
+     ctx_recr(mem->get_mem_recr()->init_full()),
+     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+ }
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 52c885a..5b3302e 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -53,10 +53,12 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+@@ -98,7 +100,7 @@ public:
+     explicit llama_memory_hybrid_iswa_context(llama_memory_status status);
+ 
+     // init full
+-    explicit llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem);
++    explicit llama_memory_hybrid_iswa_context(llama_memory_hybrid_iswa * mem, bool single_stream = false);
+ 
+     // init update
+     explicit llama_memory_hybrid_iswa_context(
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..143d924 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -129,6 +129,10 @@ llama_memory_context_ptr llama_memory_hybrid::init_full() {
+     return std::make_unique<llama_memory_hybrid_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_memory_hybrid::init_full_single() {
++    return std::make_unique<llama_memory_hybrid_context>(this, /*single_stream =*/ true);
++}
++
+ llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
+     return std::make_unique<llama_memory_hybrid_context>(this, lctx, optimize);
+ }
+@@ -138,6 +142,13 @@ bool llama_memory_hybrid::get_can_shift() const {
+     return mem_attn->get_can_shift();
+ }
+ 
++void llama_memory_hybrid::visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++    if (!get_can_shift()) {
++        return;
++    }
++    mem_attn->visit_shift_graphs(lctx, cb);
++}
++
+ void llama_memory_hybrid::clear(bool data) {
+     mem_attn->clear(data);
+     mem_recr->clear(data);
+@@ -218,8 +229,8 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
+ 
+ llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
+ 
+-llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :
+-    ctx_attn(mem->get_mem_attn()->init_full()),
++llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream) :
++    ctx_attn(single_stream ? mem->get_mem_attn()->init_full_single() : mem->get_mem_attn()->init_full()),
+     ctx_recr(mem->get_mem_recr()->init_full()),
+     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+ }
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..63b59e3 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -54,10 +54,12 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+     bool get_can_shift() const override;
++    void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const override;
+ 
+     void clear(bool data) override;
+ 
+@@ -99,7 +101,7 @@ public:
+     explicit llama_memory_hybrid_context(llama_memory_status status);
+ 
+     // init full
+-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
++    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream = false);
+ 
+     // init update
+     explicit llama_memory_hybrid_context(
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af0557..d30fb6b 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -523,6 +523,10 @@ llama_memory_context_ptr llama_memory_recurrent::init_full() {
+     return std::make_unique<llama_memory_recurrent_context>(this);
+ }
+ 
++llama_memory_context_ptr llama_memory_recurrent::init_full_single() {
++    return init_full();
++}
++
+ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lctx, bool optimize) {
+     GGML_UNUSED(lctx);
+     GGML_UNUSED(optimize);
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b..97cd003 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -40,6 +40,7 @@ public:
+             bool embd_all) override;
+ 
+     llama_memory_context_ptr init_full() override;
++    llama_memory_context_ptr init_full_single() override;
+ 
+     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+ 
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..7ae2dc4 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -125,6 +125,9 @@ struct llama_memory_i {
+     // simulate full cache, used for allocating worst-case compute buffers
+     virtual llama_memory_context_ptr init_full() = 0;
+ 
++    // simulate a single active stream with full KV length, used for single-token CPU workspace sizing
++    virtual llama_memory_context_ptr init_full_single() { return nullptr; }
++
+     // prepare for any pending memory updates, such as shifts, copies, etc.
+     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
+     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
+@@ -132,6 +135,12 @@ struct llama_memory_i {
+     // getters
+     virtual bool get_can_shift() const = 0;
+ 
++    // build any K-shift graphs for CPU workspace sizing without mutating memory state
++    virtual void visit_shift_graphs(llama_context * lctx, const std::function<void(ggml_cgraph *)> & cb) const {
++        GGML_UNUSED(lctx);
++        GGML_UNUSED(cb);
++    }
++
+     //
+     // ops
+     //
+-- 
+2.56.0
+
