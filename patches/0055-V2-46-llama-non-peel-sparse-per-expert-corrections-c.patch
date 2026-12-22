@@ -1,0 +1,664 @@
+From 8909c5be54db47ded6565a82f5460bf8113535a7 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:12:08 -0500
+Subject: [PATCH] V2-46: llama: non-peel sparse per-expert corrections
+ (corr_a/corr_b/corr_map), rotated-basis guard, MoE cache refusal & Q1_0 skip
+ test
+
+---
+ src/llama-arch.cpp         |  18 ++++
+ src/llama-arch.h           |   9 ++
+ src/llama-graph.cpp        | 144 +++++++++++++++++++++++++++++++-
+ src/llama-graph.h          |   9 ++
+ src/llama-model.cpp        | 164 ++++++++++++++++++++++++++++++++++++-
+ src/llama-model.h          |  31 +++++++
+ src/llama-moe-cache.cpp    |   6 ++
+ tests/test-backend-ops.cpp |   6 +-
+ 8 files changed, 380 insertions(+), 7 deletions(-)
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 84ab94b..3b86ff3 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -983,6 +983,15 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_TS_PLE_ROT_BASIS,                       "tritspeed.ple_rot_basis" },
+     { LLM_TENSOR_TS_PLE_ROT_SIGNS,                       "tritspeed.ple_rot_signs" },
+     { LLM_TENSOR_FFN_EXP_KEEP,                           "blk.%d.ffn_exp_keep" },
++    { LLM_TENSOR_FFN_EXP_CORR_MAP,                       "blk.%d.ffn_exp_corr_map" },
++    { LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_A,                "blk.%d.ffn_gate_up_exps.corr_a" },
++    { LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_B,                "blk.%d.ffn_gate_up_exps.corr_b" },
++    { LLM_TENSOR_FFN_GATE_EXPS_CORR_A,                   "blk.%d.ffn_gate_exps.corr_a" },
++    { LLM_TENSOR_FFN_GATE_EXPS_CORR_B,                   "blk.%d.ffn_gate_exps.corr_b" },
++    { LLM_TENSOR_FFN_UP_EXPS_CORR_A,                     "blk.%d.ffn_up_exps.corr_a" },
++    { LLM_TENSOR_FFN_UP_EXPS_CORR_B,                     "blk.%d.ffn_up_exps.corr_b" },
++    { LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,                   "blk.%d.ffn_down_exps.corr_a" },
++    { LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,                   "blk.%d.ffn_down_exps.corr_b" },
+ };
+ 
+ // declare information about the model weight tensors:
+@@ -1439,6 +1448,15 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_TS_PLE_ROT_BASIS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_TS_PLE_ROT_SIGNS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_EXP_KEEP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_EXP_CORR_MAP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_A,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_B,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GATE_EXPS_CORR_A,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GATE_EXPS_CORR_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_UP_EXPS_CORR_A,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_UP_EXPS_CORR_B,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+ };
+ 
+ LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 0872d14..80cf877 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -987,6 +987,15 @@ enum llm_tensor {
+     LLM_TENSOR_TS_PLE_ROT_BASIS,
+     LLM_TENSOR_TS_PLE_ROT_SIGNS,
+     LLM_TENSOR_FFN_EXP_KEEP,
++    LLM_TENSOR_FFN_EXP_CORR_MAP,
++    LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_A,
++    LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_B,
++    LLM_TENSOR_FFN_GATE_EXPS_CORR_A,
++    LLM_TENSOR_FFN_GATE_EXPS_CORR_B,
++    LLM_TENSOR_FFN_UP_EXPS_CORR_A,
++    LLM_TENSOR_FFN_UP_EXPS_CORR_B,
++    LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,
++    LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,
+ };
+ 
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8f1acd8..9deb5e7 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2651,9 +2651,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+     ggml_build_forward_expand(gf, cur);
+ 
++    const bool has_corr_layer = (il >= 0 && (size_t) il < model.layers.size() && model.layers[il].ffn_exp_corr_map != nullptr);
++    GGML_ASSERT(!has_corr_layer || !model.ts.corr_basis_rotated);
++
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
++    const llama_moe_cache_lookup cache = (moe_cache == nullptr || has_corr_layer) ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
++    GGML_ASSERT(!has_corr_layer || cache.slots == nullptr);
+ 
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+@@ -2667,6 +2671,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
+     // ids are the selected experts, for the biases and scales
+     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
++        const llama_layer * corr_layer = (il >= 0 && (size_t) il < model.layers.size() && model.layers[il].ffn_exp_corr_map != nullptr)
++            ? &model.layers[il] : nullptr;
++        ggml_tensor * cur_in_unrot = cur;
+         ggml_tensor * up = nullptr;
+ 
+         if (gate_up_exps) {
+@@ -2674,6 +2681,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+             cb(gate_up, "ffn_moe_gate_up", il);
+ 
++            if (corr_layer && corr_layer->ffn_gate_up_exps_corr_a && corr_layer->ffn_gate_up_exps_corr_b && corr_layer->ffn_exp_corr_gu_i32) {
++                ggml_tensor * d_gu = build_ts_sparse_corr(
++                    cur_in_unrot, ids,
++                    corr_layer->ffn_gate_up_exps_corr_a, corr_layer->ffn_gate_up_exps_corr_b,
++                    corr_layer->ffn_exp_corr_gu_i32, model.ts.corr_scale_for(il, "gate_up"));
++                gate_up = ggml_add(ctx0, gate_up, d_gu);
++                cb(gate_up, "ffn_moe_gate_up_corr", il);
++            }
++
+             if (gate_up_exps_b) {
+                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
+                 cb(gate_up, "ffn_moe_gate_up_biased", il);
+@@ -2689,6 +2705,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+             cb(up, "ffn_moe_up", il);
+ 
++            if (corr_layer && corr_layer->ffn_up_exps_corr_a && corr_layer->ffn_up_exps_corr_b && corr_layer->ffn_exp_corr_gu_i32) {
++                ggml_tensor * d_up = build_ts_sparse_corr(
++                    cur_in_unrot, ids,
++                    corr_layer->ffn_up_exps_corr_a, corr_layer->ffn_up_exps_corr_b,
++                    corr_layer->ffn_exp_corr_gu_i32, model.ts.corr_scale_for(il, "up"));
++                up = ggml_add(ctx0, up, d_up);
++                cb(up, "ffn_moe_up_corr", il);
++            }
++
+             if (up_exps_b) {
+                 up = ggml_add_id(ctx0, up, up_exps_b, ids);
+                 cb(up, "ffn_moe_up_biased", il);
+@@ -2697,6 +2722,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             if (gate_exps) {
+                 cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                 cb(cur, "ffn_moe_gate", il);
++
++                if (corr_layer && corr_layer->ffn_gate_exps_corr_a && corr_layer->ffn_gate_exps_corr_b && corr_layer->ffn_exp_corr_gu_i32) {
++                    ggml_tensor * d_gate = build_ts_sparse_corr(
++                        cur_in_unrot, ids,
++                        corr_layer->ffn_gate_exps_corr_a, corr_layer->ffn_gate_exps_corr_b,
++                        corr_layer->ffn_exp_corr_gu_i32, model.ts.corr_scale_for(il, "gate"));
++                    cur = ggml_add(ctx0, cur, d_gate);
++                    cb(cur, "ffn_moe_gate_corr", il);
++                }
+             } else {
+                 cur = up;
+             }
+@@ -2804,6 +2838,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+ 
++        ggml_tensor * cur_mid_unrot = cur;
++
+         if (use_amax) {
+             amax_src1 = build_amax_src1_f16(cur);
+             cur = amax_src1.res;
+@@ -2816,6 +2852,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
+         }
+ 
++        if (corr_layer && corr_layer->ffn_down_exps_corr_a && corr_layer->ffn_down_exps_corr_b && corr_layer->ffn_exp_corr_dn_i32) {
++            ggml_tensor * d_dn = build_ts_sparse_corr(
++                cur_mid_unrot, ids,
++                corr_layer->ffn_down_exps_corr_a, corr_layer->ffn_down_exps_corr_b,
++                corr_layer->ffn_exp_corr_dn_i32, model.ts.corr_scale_for(il, "down"));
++            experts = ggml_add(ctx0, experts, d_dn);
++            cb(experts, "ffn_moe_down_corr", il);
++        }
++
+         return experts;
+     };
+ 
+@@ -2978,7 +3023,17 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             (size_t) il < model.ts.cold_moe_layer_flags.size() &&
+             model.ts.cold_moe_layer_flags[il] != 0;
+ 
+-    if (use_legacy_cold_op) {
++    const bool has_corr_gu = (layer.ffn_exp_corr_map != nullptr &&
++                              layer.ffn_gate_up_exps_corr_a != nullptr &&
++                              layer.ffn_gate_up_exps_corr_b != nullptr &&
++                              layer.ffn_exp_corr_gu_i32 != nullptr);
++    const bool has_corr_dn = (layer.ffn_exp_corr_map != nullptr &&
++                              layer.ffn_down_exps_corr_a != nullptr &&
++                              layer.ffn_down_exps_corr_b != nullptr &&
++                              layer.ffn_exp_corr_dn_i32 != nullptr);
++    const bool has_corr    = has_corr_gu || has_corr_dn;
++
++    if (use_legacy_cold_op && !has_corr) {
+         if (!res->ts_rt_ws) {
+             res->ts_rt_ws = llama_ts_cold_moe_engine::create_workspace();
+         }
+@@ -3380,6 +3435,23 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 args, 2, ts_unfused_split_ids_op, 1, uctx_raw);
+     };
+ 
++    ggml_tensor * cur_unrot_3d = has_corr_gu
++        ? ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_cur, 1, n_tokens_cur)
++        : nullptr;
++    auto reduce_weighted_slots = [&](ggml_tensor * slots, ggml_tensor * w) -> ggml_tensor * {
++        ggml_tensor * sw = ggml_mul(ctx0, slots, w);
++        ggml_build_forward_expand(gf, sw);
++        ggml_tensor * out = ggml_view_2d(ctx0, sw, n_embd_cur, n_tokens_cur, sw->nb[2], 0);
++        for (int64_t k = 1; k < n_exp_used; ++k) {
++            ggml_tensor * ek = ggml_view_2d(ctx0, sw, n_embd_cur, n_tokens_cur, sw->nb[2], k * sw->nb[1]);
++            out = ggml_add(ctx0, out, ek);
++        }
++        if (n_exp_used == 1) {
++            out = ggml_cont(ctx0, out);
++        }
++        return out;
++    };
++
+     if (use_moe_3gear) {
+         ggml_tensor * cur_rot_c = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
+         ggml_tensor * wgt_c     = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+@@ -3390,6 +3462,7 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             n_tokens_cur == 1 &&
+             heretic_hl == nullptr &&
+             !has_peel &&
++            !has_corr &&
+             exp_map_dev->ne[1] == 2 &&
+             w_gu_any->buffer != nullptr &&
+             layer.ffn_gate_up_exps_ts[2] == nullptr &&
+@@ -3491,12 +3564,21 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 : ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_cur, 1, n_tokens_cur);
+             gate_up = apply_peel_gu(gate_up, x_peel_gu);
+         }
++        if (has_corr_gu) {
++            ggml_tensor * gu_corr_in = model.ts.corr_basis_rotated ? cur_rot_c : cur_unrot_3d;
++            ggml_tensor * d_gu = build_ts_sparse_corr(
++                gu_corr_in, sel_cont,
++                layer.ffn_gate_up_exps_corr_a, layer.ffn_gate_up_exps_corr_b,
++                layer.ffn_exp_corr_gu_i32, model.ts.corr_scale_for(il, "gate_up"));
++            gate_up = ggml_add(ctx0, gate_up, d_gu);
++            cb(gate_up, "ffn_moe_gate_up_corr", il);
++        }
+ 
+         const int64_t n_ff_e = gate_up->ne[0] / 2;
+         ggml_tensor * mid_unrot = nullptr;
+         ggml_tensor * mid_rot = nullptr;
+         const bool need_pre_rot_col_scale = (heretic_hl != nullptr && heretic_hl->moe_col_scale != nullptr);
+-        const bool need_unrot_mid = has_peel_dn && !model.ts.peel_rotated;
++        const bool need_unrot_mid = (has_peel_dn && !model.ts.peel_rotated) || (has_corr_dn && !model.ts.corr_basis_rotated);
+         if (!model.ts.rot_mid_signs_f32.empty()) {
+             auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
+             ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
+@@ -3557,6 +3639,14 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+ 
+         ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+         ggml_tensor * x_peel_dn = (has_peel_dn && !model.ts.peel_rotated && mid_unrot != nullptr) ? mid_unrot : mid_rot_c;
++        ggml_tensor * d_dn_slots = nullptr;
++        if (has_corr_dn) {
++            ggml_tensor * dn_corr_in = (model.ts.corr_basis_rotated || mid_unrot == nullptr) ? mid_rot_c : mid_unrot;
++            d_dn_slots = build_ts_sparse_corr(
++                dn_corr_in, sel_cont,
++                layer.ffn_down_exps_corr_a, layer.ffn_down_exps_corr_b,
++                layer.ffn_exp_corr_dn_i32, model.ts.corr_scale_for(il, "down"));
++        }
+         if (heretic_hl == nullptr) {
+             ggml_tensor * moe_out = ggml_ts_moe_3gear_down_reduce_ex(
+                 ctx0,
+@@ -3573,6 +3663,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             if (has_peel_dn) {
+                 moe_out = apply_peel_down(moe_out, x_peel_dn, wgt_c);
+             }
++            if (d_dn_slots != nullptr) {
++                moe_out = ggml_add(ctx0, moe_out, reduce_weighted_slots(d_dn_slots, wgt_c));
++            }
+             cb(moe_out, "ffn_moe_out", il);
+             return moe_out;
+         }
+@@ -3607,6 +3700,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             if (has_peel_dn) {
+                 experts = apply_peel_down(experts, x_peel_dn, nullptr);
+             }
++            if (d_dn_slots != nullptr) {
++                experts = ggml_add(ctx0, experts, d_dn_slots);
++            }
+             cb(experts, "ffn_moe_down", il);
+             ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, wgt_c, il);
+             cb(moe_out, "ffn_moe_out", il);
+@@ -3627,6 +3723,10 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 s0 = apply_peel_down(s0, x_peel_dn, wgt_c);
+                 s1 = apply_peel_down(s1, x_peel_dn, wgt_alpha);
+             }
++            if (d_dn_slots != nullptr) {
++                s0 = ggml_add(ctx0, s0, reduce_weighted_slots(d_dn_slots, wgt_c));
++                s1 = ggml_add(ctx0, s1, reduce_weighted_slots(d_dn_slots, wgt_alpha));
++            }
+             ggml_tensor * coeff = ggml_mul_mat(ctx0, heretic_hl->u_d_r, s1);
+             ggml_tensor * proj  = ggml_mul_mat(ctx0, heretic_hl->u_r_d, coeff);
+             if (model.ts.heretic->scale != 1.0f) {
+@@ -3673,6 +3773,15 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             : ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_cur, 1, n_tokens_cur);
+         gate_up = apply_peel_gu(gate_up, x_peel_gu);
+     }
++    if (has_corr_gu) {
++        ggml_tensor * gu_corr_in = model.ts.corr_basis_rotated ? cur_rot : cur_unrot_3d;
++        ggml_tensor * d_gu = build_ts_sparse_corr(
++            gu_corr_in, sel_cont,
++            layer.ffn_gate_up_exps_corr_a, layer.ffn_gate_up_exps_corr_b,
++            layer.ffn_exp_corr_gu_i32, model.ts.corr_scale_for(il, "gate_up"));
++        gate_up = ggml_add(ctx0, gate_up, d_gu);
++        cb(gate_up, "ffn_moe_gate_up_corr", il);
++    }
+ 
+     const int64_t n_ff_e = gate_up->ne[0] / 2;
+     ggml_tensor * mid = apply_swiglu_unfused(gate_up);
+@@ -3724,6 +3833,14 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         ggml_tensor * x_peel_dn = model.ts.peel_rotated ? mid_rot : mid;
+         experts = apply_peel_down(experts, x_peel_dn, nullptr);
+     }
++    if (has_corr_dn) {
++        ggml_tensor * dn_corr_in = model.ts.corr_basis_rotated ? mid_rot : mid;
++        ggml_tensor * d_dn = build_ts_sparse_corr(
++            dn_corr_in, sel_cont,
++            layer.ffn_down_exps_corr_a, layer.ffn_down_exps_corr_b,
++            layer.ffn_exp_corr_dn_i32, model.ts.corr_scale_for(il, "down"));
++        experts = ggml_add(ctx0, experts, d_dn);
++    }
+     cb(experts, "ffn_moe_down", il);
+     if (heretic_hl != nullptr) {
+         ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, weights, il);
+@@ -3889,6 +4006,27 @@ ggml_tensor * llm_graph_context::build_moe_keep_mask(ggml_tensor * scores, ggml_
+         : ggml_cont(ctx0, ggml_transpose(ctx0, masked_tr)); // [n_orig, n_tok]
+ }
+ 
++ggml_tensor * llm_graph_context::build_ts_sparse_corr(
++        ggml_tensor * x,
++        ggml_tensor * sel_ids,
++        ggml_tensor * corr_a,
++        ggml_tensor * corr_b,
++        ggml_tensor * corr_map_i32,
++              float   scale) const {
++    const int64_t n_exp_used = sel_ids->ne[0];
++    const int64_t n_tok      = sel_ids->ne[1];
++    ggml_tensor * ids_c    = ggml_is_contiguous(sel_ids) ? sel_ids : ggml_cont(ctx0, sel_ids);
++    ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, ids_c, n_exp_used * n_tok);
++    ggml_tensor * slot_ids = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, corr_map_i32, flat_ids), n_exp_used, n_tok);
++    ggml_tensor * x_c      = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
++    ggml_tensor * mid_lr   = ggml_mul_mat_id(ctx0, corr_a, x_c, slot_ids);    // [r, n_exp_used, n_tok]
++    ggml_tensor * delta    = ggml_mul_mat_id(ctx0, corr_b, mid_lr, slot_ids); // [d_out, n_exp_used, n_tok]
++    if (scale != 1.0f) {
++        delta = ggml_scale(ctx0, delta, scale);
++    }
++    return delta;
++}
++
+ // input embeddings with optional lora
+ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
+     const int64_t n_embd_inp = hparams.n_embd_inp();
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 58e08a0..35173fa 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1397,6 +1397,15 @@ struct llm_graph_context {
+     ggml_tensor * build_moe_keep_gather(ggml_tensor * t, ggml_tensor * exp_keep) const;
+     ggml_tensor * build_moe_keep_mask(ggml_tensor * scores, ggml_tensor * exp_keep) const;
+ 
++    // TritSpeed v2 non-peel sparse per-expert low-rank/binary correction: scale * B(A x) over mapped slots (-1 skipped)
++    ggml_tensor * build_ts_sparse_corr(
++            ggml_tensor * x,
++            ggml_tensor * sel_ids,
++            ggml_tensor * corr_a,
++            ggml_tensor * corr_b,
++            ggml_tensor * corr_map_i32,
++                  float   scale) const;
++
+     //
+     // inputs
+     //
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7b3d48c..d28327b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2183,6 +2183,51 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     throw std::runtime_error(format("KV cache scales for layer %d must be F32", i));
+                 }
+             }
++
++            // TritSpeed v2 optional non-peel sparse per-expert corrections (blk.<i>.ffn_exp_corr_map + *.corr_{a,b})
++            if (n_expert > 0) {
++                const auto tn_cmap = tn(LLM_TENSOR_FFN_EXP_CORR_MAP, i);
++                if (const auto * w_cm = ml.get_weight(tn_cmap.str().c_str())) {
++                    const int64_t n_exp_layer = layer.ffn_exp_keep ? layer.ffn_exp_keep->ne[0] : n_expert;
++                    if (w_cm->tensor->type != GGML_TYPE_I16 ||
++                        w_cm->tensor->ne[0] != n_exp_layer ||
++                        w_cm->tensor->ne[1] != 2) {
++                        throw std::runtime_error(format(
++                            "blk.%d.ffn_exp_corr_map must be I16 [%" PRId64 ", 2], got %s [%" PRId64 ", %" PRId64 "]",
++                            i, n_exp_layer, ggml_type_name(w_cm->tensor->type), w_cm->tensor->ne[0], w_cm->tensor->ne[1]));
++                    }
++                    layer.ffn_exp_corr_map = create_tensor(tn_cmap, { n_exp_layer, 2 }, TENSOR_NOT_REQUIRED);
++
++                    auto load_corr_pair = [&](llm_tensor ta, llm_tensor tb, ggml_tensor *& out_a, ggml_tensor *& out_b, const char * label) {
++                        const auto tna = tn(ta, i);
++                        const auto tnb = tn(tb, i);
++                        const auto * wa = ml.get_weight(tna.str().c_str());
++                        const auto * wb = ml.get_weight(tnb.str().c_str());
++                        if (!wa && !wb) return;
++                        if (!wa || !wb) {
++                            throw std::runtime_error(format("blk.%d.%s: missing matching corr_a/corr_b pair", i, label));
++                        }
++                        if (wa->tensor->ne[1] <= 0 || wa->tensor->ne[1] != wb->tensor->ne[0] ||
++                            wa->tensor->ne[2] <= 0 || wa->tensor->ne[2] != wb->tensor->ne[2]) {
++                            throw std::runtime_error(format(
++                                "blk.%d.%s: incompatible corr_a [%" PRId64 ",%" PRId64 ",%" PRId64 "] and corr_b [%" PRId64 ",%" PRId64 ",%" PRId64 "]",
++                                i, label, wa->tensor->ne[0], wa->tensor->ne[1], wa->tensor->ne[2],
++                                wb->tensor->ne[0], wb->tensor->ne[1], wb->tensor->ne[2]));
++                        }
++                        out_a = create_tensor(tna, { wa->tensor->ne[0], wa->tensor->ne[1], wa->tensor->ne[2] }, TENSOR_NOT_REQUIRED);
++                        out_b = create_tensor(tnb, { wb->tensor->ne[0], wb->tensor->ne[1], wb->tensor->ne[2] }, TENSOR_NOT_REQUIRED);
++                    };
++
++                    load_corr_pair(LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_A, LLM_TENSOR_FFN_GATE_UP_EXPS_CORR_B,
++                                   layer.ffn_gate_up_exps_corr_a, layer.ffn_gate_up_exps_corr_b, "ffn_gate_up_exps");
++                    load_corr_pair(LLM_TENSOR_FFN_GATE_EXPS_CORR_A, LLM_TENSOR_FFN_GATE_EXPS_CORR_B,
++                                   layer.ffn_gate_exps_corr_a, layer.ffn_gate_exps_corr_b, "ffn_gate_exps");
++                    load_corr_pair(LLM_TENSOR_FFN_UP_EXPS_CORR_A, LLM_TENSOR_FFN_UP_EXPS_CORR_B,
++                                   layer.ffn_up_exps_corr_a, layer.ffn_up_exps_corr_b, "ffn_up_exps");
++                    load_corr_pair(LLM_TENSOR_FFN_DOWN_EXPS_CORR_A, LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,
++                                   layer.ffn_down_exps_corr_a, layer.ffn_down_exps_corr_b, "ffn_down_exps");
++                }
++            }
+         }
+         post_arch_tensors(ml);
+     }
+@@ -3366,6 +3411,57 @@ void llama_model_base::load_hparams_tritspeed(llama_model_loader & ml) {
+         ts_parse_exp_map_gear_ids(gear_ids_json, ts.gear_id_to_slot);
+     }
+ 
++    // Optional non-peel sparse correction metadata: tritspeed.corr_scale (F32 scalar or JSON string map) & tritspeed.corr_basis
++    {
++        const int cs_idx = gguf_find_key(ctx, "tritspeed.corr_scale");
++        if (cs_idx >= 0) {
++            const enum gguf_type cstype = gguf_get_kv_type(ctx, cs_idx);
++            if (cstype == GGUF_TYPE_FLOAT32) {
++                ts.corr_scale_default = gguf_get_val_f32(ctx, cs_idx);
++            } else if (cstype == GGUF_TYPE_FLOAT64) {
++                ts.corr_scale_default = (float) gguf_get_val_f64(ctx, cs_idx);
++            } else if (cstype == GGUF_TYPE_STRING) {
++                const std::string j = gguf_get_val_str(ctx, cs_idx);
++                const char * p = j.c_str();
++                auto skip_ws = [&]() { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; };
++                skip_ws();
++                if (*p == '{') {
++                    ++p;
++                    skip_ws();
++                    while (*p && *p != '}') {
++                        if (*p != '"') break;
++                        ++p;
++                        std::string k;
++                        while (*p && *p != '"') k.push_back(*p++);
++                        if (*p != '"') break;
++                        ++p;
++                        skip_ws();
++                        if (*p != ':') break;
++                        ++p;
++                        skip_ws();
++                        char * endp = nullptr;
++                        const float v = std::strtof(p, &endp);
++                        if (endp == p) break;
++                        p = endp;
++                        ts.corr_scale_by_name[k] = v;
++                        skip_ws();
++                        if (*p == ',') { ++p; skip_ws(); }
++                    }
++                }
++            }
++        }
++        std::string cbasis;
++        if (get_str_opt("tritspeed.corr_basis", cbasis)) {
++            if (cbasis == "rotated") {
++                ts.corr_basis_rotated = true;
++            } else if (cbasis == "unrotated") {
++                ts.corr_basis_rotated = false;
++            } else {
++                throw std::runtime_error(format("tritspeed.corr_basis: unknown basis '%s'", cbasis.c_str()));
++            }
++        }
++    }
++
+     if (ts.ple_tsv5_path.empty()) {
+         if (const char * env_tsv5 = getenv("TRITSPEED_PLE_TSV5")) {
+             if (env_tsv5[0] != '\0') {
+@@ -4476,7 +4572,7 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+ 
+     bool any_ts_layer = false;
+     for (const auto & layer : layers) {
+-        if (layer.ffn_exp_map != nullptr) {
++        if (layer.ffn_exp_map != nullptr || layer.ffn_exp_keep != nullptr || layer.ffn_exp_corr_map != nullptr) {
+             any_ts_layer = true;
+             break;
+         }
+@@ -5390,6 +5486,72 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+         }
+     }
+ 
++    // Build replicated I32 [1, E_layer] slot lookup tables for optional non-peel sparse corrections
++    for (size_t il = 0; il < layers.size(); ++il) {
++        auto & layer = layers[il];
++        if (!layer.ffn_exp_corr_map) {
++            continue;
++        }
++        if (layer.ffn_exp_map == nullptr && ts.corr_basis_rotated) {
++            throw std::runtime_error(format(
++                "blk.%zu: tritspeed.corr_basis='rotated' is not supported on uniform build_moe_ffn layers "
++                "(prism.hadamard is applied inside build_lora_mm_id); pack with unrotated corr_basis",
++                il));
++        }
++        const int64_t n_exp_layer = layer.ffn_exp_corr_map->ne[0];
++        std::vector<int16_t> raw_cmap((size_t)(2 * n_exp_layer), -1);
++        if (!no_alloc) {
++            ggml_backend_tensor_get(layer.ffn_exp_corr_map, raw_cmap.data(), 0, raw_cmap.size() * sizeof(int16_t));
++        }
++
++        ggml_tensor * gu_ref = layer.ffn_gate_up_exps_corr_a
++            ? layer.ffn_gate_up_exps_corr_a
++            : (layer.ffn_gate_exps_corr_a ? layer.ffn_gate_exps_corr_a : layer.ffn_up_exps_corr_a);
++        if (gu_ref != nullptr) {
++            const int64_t k_gu = gu_ref->ne[2];
++            std::vector<int32_t> gu_i32((size_t) n_exp_layer, -1);
++            if (!no_alloc) {
++                for (int64_t e = 0; e < n_exp_layer; ++e) {
++                    const int16_t c = raw_cmap[(size_t) e];
++                    if (c < -1 || c >= k_gu) {
++                        throw std::runtime_error(format(
++                            "blk.%zu.ffn_exp_corr_map[0, %" PRId64 "] = %d out of range [-1, %" PRId64 ")",
++                            il, e, (int) c, k_gu));
++                    }
++                    gu_i32[(size_t) e] = (int32_t) c;
++                }
++            }
++            auto buft_gu = ts_normalize_buft(gu_ref->buffer
++                ? ggml_backend_buffer_get_type(gu_ref->buffer)
++                : ggml_backend_cpu_buffer_type());
++            char nm[GGML_MAX_NAME];
++            snprintf(nm, sizeof(nm), "blk.%zu.ts_exp_corr_gu_i32", il);
++            layer.ffn_exp_corr_gu_i32 = alloc_typed_tensor(GGML_TYPE_I32, nm, 1, n_exp_layer, no_alloc ? nullptr : gu_i32.data(), buft_gu);
++        }
++
++        if (layer.ffn_down_exps_corr_a != nullptr) {
++            const int64_t k_dn = layer.ffn_down_exps_corr_a->ne[2];
++            std::vector<int32_t> dn_i32((size_t) n_exp_layer, -1);
++            if (!no_alloc) {
++                for (int64_t e = 0; e < n_exp_layer; ++e) {
++                    const int16_t c = raw_cmap[(size_t) n_exp_layer + (size_t) e];
++                    if (c < -1 || c >= k_dn) {
++                        throw std::runtime_error(format(
++                            "blk.%zu.ffn_exp_corr_map[1, %" PRId64 "] = %d out of range [-1, %" PRId64 ")",
++                            il, e, (int) c, k_dn));
++                    }
++                    dn_i32[(size_t) e] = (int32_t) c;
++                }
++            }
++            auto buft_dn = ts_normalize_buft(layer.ffn_down_exps_corr_a->buffer
++                ? ggml_backend_buffer_get_type(layer.ffn_down_exps_corr_a->buffer)
++                : ggml_backend_cpu_buffer_type());
++            char nm[GGML_MAX_NAME];
++            snprintf(nm, sizeof(nm), "blk.%zu.ts_exp_corr_dn_i32", il);
++            layer.ffn_exp_corr_dn_i32 = alloc_typed_tensor(GGML_TYPE_I32, nm, 1, n_exp_layer, no_alloc ? nullptr : dn_i32.data(), buft_dn);
++        }
++    }
++
+     // Optional PLE H128 rotation signs
+     if (ts.ple_rot_signs_i8) {
+         std::vector<float> ple_f32 = read_and_verify_signs(ts.ple_rot_signs_i8, "tritspeed.ple_rot_signs", ts.ple_rot_sha256);
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 53ef06e..27a4305 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -410,6 +410,19 @@ struct llama_layer {
+     // TritSpeed v2 optional per-layer kept expert IDs (I32 [E_kept]) for varying per-layer expert counts
+     struct ggml_tensor * ffn_exp_keep = nullptr;
+ 
++    // TritSpeed v2 non-peel sparse per-expert corrections (arbitrary subsets & Q1_0/F16/Q8_0 factors)
++    struct ggml_tensor * ffn_exp_corr_map         = nullptr; // I16 [E_layer, 2]
++    struct ggml_tensor * ffn_exp_corr_gu_i32      = nullptr; // I32 [1, E_layer] slot id or -1
++    struct ggml_tensor * ffn_exp_corr_dn_i32      = nullptr; // I32 [1, E_layer] slot id or -1
++    struct ggml_tensor * ffn_gate_up_exps_corr_a  = nullptr; // [in, r, K_gu]
++    struct ggml_tensor * ffn_gate_up_exps_corr_b  = nullptr; // [r, 2*n_ff, K_gu]
++    struct ggml_tensor * ffn_gate_exps_corr_a     = nullptr; // [in, r, K_gu]
++    struct ggml_tensor * ffn_gate_exps_corr_b     = nullptr; // [r, n_ff, K_gu]
++    struct ggml_tensor * ffn_up_exps_corr_a       = nullptr; // [in, r, K_gu]
++    struct ggml_tensor * ffn_up_exps_corr_b       = nullptr; // [r, n_ff, K_gu]
++    struct ggml_tensor * ffn_down_exps_corr_a     = nullptr; // [n_ff, r, K_dn]
++    struct ggml_tensor * ffn_down_exps_corr_b     = nullptr; // [r, out, K_dn]
++
+     // norm preserving residual coefficients
+     struct ggml_tensor * attn_resid_alpha = nullptr;
+     struct ggml_tensor * attn_resid_beta  = nullptr;
+@@ -858,6 +871,24 @@ struct llama_tritspeed_v2 {
+     // 3-bit gear_id from ffn_exp_map -> llama_ts_gear (default: 0=tq1_0, 1=lm9, 2=lm16)
+     int8_t gear_id_to_slot[8] = { 0, 1, 2, -1, -1, -1, -1, -1 };
+ 
++    // Non-peel sparse per-expert correction metadata (tritspeed.corr_scale, tritspeed.corr_basis)
++    float                                  corr_scale_default = 1.0f;
++    std::unordered_map<std::string, float> corr_scale_by_name;
++    bool                                   corr_basis_rotated = false;
++
++    float corr_scale_for(int il, const char * proj) const {
++        if (!corr_scale_by_name.empty()) {
++            const std::string key = "blk." + std::to_string(il) + ".ffn_" + proj + "_exps";
++            auto it = corr_scale_by_name.find(key);
++            if (it != corr_scale_by_name.end()) return it->second;
++            auto it_a = corr_scale_by_name.find(key + ".corr_a");
++            if (it_a != corr_scale_by_name.end()) return it_a->second;
++            auto it_b = corr_scale_by_name.find(key + ".corr_b");
++            if (it_b != corr_scale_by_name.end()) return it_b->second;
++        }
++        return corr_scale_default;
++    }
++
+     bool  has_cb_lm9   = false;
+     bool  has_cb_lm16  = false;
+     float cb_lm9[9]    = {};
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index f409514..79693d7 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -985,6 +985,12 @@ struct llama_moe_cache::impl {
+             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                 continue;
+             }
++            if (model.layers[il].ffn_exp_corr_map != nullptr) {
++                throw std::runtime_error(format(
++                    "blk.%zu: MoE cache is not supported on layers with sparse corrections (ffn_exp_corr_map); "
++                    "disable MoE cache to run this model",
++                    il));
++            }
+             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
+             size_t n_scalar = 0;
+             for (size_t ip = 0; ip < experts.size(); ++ip) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 38a1425..660beaa 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14671,8 +14671,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
+-    // skipped slots (negative ids)
+-    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
++    // skipped slots (negative ids) — includes GGML_TYPE_Q1_0 used by TritSpeed sparse corrections (V2-46)
++    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q1_0}) {
+         for (int n_used : {1, 2, 4}) {
+             for (bool b : {false, true}) {
+                 for (int n : {1, 4, 33, 129}) {
+@@ -14683,7 +14683,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     // skipped slots at 2 to 32 tokens with K = 2 units of 256 values, e.g. for the CUDA few-row MMQ, and with all slots skipped
+     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
+-                             GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
++                             GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q1_0}) {
+         for (bool b : {false, true}) {
+             for (int n : {2, 3, 5, 8, 9, 16, 32}) {
+                 test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b, 96, n, 512, 0, false, true));
+-- 
+2.56.0
+

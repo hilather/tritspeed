@@ -1,0 +1,2296 @@
+From 404298bb7dee849920a3e666b07dcc483236e2dc Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:11:16 -0500
+Subject: [PATCH] V2-38: per-expert FP16 low-rank peel/residual sidecar runtime
+ (CUDA, CPU, Metal)
+
+---
+ ggml/include/ggml.h                         |  41 +-
+ ggml/src/ggml-cpu/ops.cpp                   | 205 ++++++++
+ ggml/src/ggml-cuda/ts-cuda.cu               | 512 ++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-device.cpp   |   6 +
+ ggml/src/ggml-metal/ggml-metal-device.m     |  41 ++
+ ggml/src/ggml-metal/ggml-metal-impl.h       |  26 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      | 111 +++++
+ ggml/src/ggml-metal/kernels/tritspeed.metal | 214 ++++++++
+ ggml/src/ggml.c                             |  97 ++++
+ src/llama-arch.cpp                          |  12 +
+ src/llama-arch.h                            |   6 +
+ src/llama-graph.cpp                         | 164 ++++++-
+ src/llama-model.cpp                         | 114 +++++
+ src/llama-model.h                           |  14 +
+ tests/CMakeLists.txt                        |   1 +
+ tests/test-backend-ops.cpp                  |  66 +++
+ tests/test-peel-sidecar.cpp                 | 318 ++++++++++++
+ 17 files changed, 1942 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test-peel-sidecar.cpp
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 42e69eb..9bf5171 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2591,10 +2591,12 @@ extern "C" {
+ 
+     // TritSpeed v2 native 3-gear fused MoE op modes (op_params[0])
+     enum ggml_ts_moe_3gear_mode {
+-        GGML_TS_MOE_3GEAR_GATE_UP     = 0,
+-        GGML_TS_MOE_3GEAR_DOWN_REDUCE = 1,
+-        GGML_TS_MOE_3GEAR_SWIGLU_R256 = 2,
+-        GGML_TS_MOE_3GEAR_FUSED_T1    = 5, // reserves 3..4 for PR #54 peel sidecar modes
++        GGML_TS_MOE_3GEAR_GATE_UP       = 0,
++        GGML_TS_MOE_3GEAR_DOWN_REDUCE   = 1,
++        GGML_TS_MOE_3GEAR_SWIGLU_R256   = 2,
++        GGML_TS_MOE_3GEAR_PEEL_GU_ADD   = 3,
++        GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD = 4,
++        GGML_TS_MOE_3GEAR_FUSED_T1      = 5,
+     };
+ 
+     // Mode 0: Single-launch 3-gear MoE gate_up projection (TQ1_0 / TS_LM9 / TS_LM16)
+@@ -2693,6 +2695,37 @@ extern "C" {
+             struct ggml_tensor  * rot_mid_signs,
+             float                 swiglu_limit);
+ 
++    // Mode 3: Per-expert FP16 low-rank sidecar add onto gate_up [2*I, K_used, T]:
++    //   gate_out += B_gate[e] * (A_gate[e] * x), up_out += B_up[e] * (A_up[e] * x)
++    //   lr_{gate,up}_a: F16 [D, r, E_lr], lr_{gate,up}_b: F16 [r, I, E_lr]
++    //   exp_map: NULL for full E_lr == E, or I16/I32 map for 1p-only packed E_lr (indexes slot where gid == gid_1p)
++    GGML_API struct ggml_tensor * ggml_ts_moe_3gear_peel_gu_add(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * base_gu,
++            struct ggml_tensor  * lr_gate_a,
++            struct ggml_tensor  * lr_gate_b,
++            struct ggml_tensor  * lr_up_a,
++            struct ggml_tensor  * lr_up_b,
++            struct ggml_tensor  * x_in,
++            struct ggml_tensor  * sel_exps,
++            struct ggml_tensor  * exp_map,
++            int32_t               gid_1p);
++
++    // Mode 4: Per-expert FP16 low-rank sidecar add onto down output:
++    //   weights != NULL: base_dn is F32 [D, T], adds sum_k w[k,t] * B_down[e] * (A_down[e] * mid[k,t])
++    //   weights == NULL: base_dn is F32 [D, K_used, T], adds per-slot B_down[e] * (A_down[e] * mid[k,t])
++    //   lr_down_a: F16 [I, r, E_lr], lr_down_b: F16 [r, D, E_lr]
++    GGML_API struct ggml_tensor * ggml_ts_moe_3gear_peel_down_add(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * base_dn,
++            struct ggml_tensor  * lr_down_a,
++            struct ggml_tensor  * lr_down_b,
++            struct ggml_tensor  * mid_in,
++            struct ggml_tensor  * sel_exps,
++            struct ggml_tensor  * weights,
++            struct ggml_tensor  * exp_map,
++            int32_t               gid_1p);
++
+     // GPU-native provably exact Cauchy-Schwarz SVD lm_head (TSSVDLH2)
+     //   w_exact:  [D, V] (Q6_K, Q8_0, Q4_K, Q5_K, F16, BF16, F32)
+     //   h:        F32 [D, n_outputs] (GPU fast path for n_outputs == 1)
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 26aa073..8fc63a1 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -13424,6 +13424,211 @@ void ggml_compute_forward_ts_moe_3gear(
+ 
+     const int32_t mode = ggml_get_op_params_i32(dst, 0);
+ 
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_GU_ADD) {
++        const ggml_tensor * base_gu  = dst->src[0];
++        const ggml_tensor * lr_ga    = dst->src[1];
++        const ggml_tensor * lr_gb    = dst->src[2];
++        const ggml_tensor * lr_ua    = dst->src[3];
++        const ggml_tensor * lr_ub    = dst->src[4];
++        const ggml_tensor * x_in     = dst->src[5];
++        const ggml_tensor * sel_exps = dst->src[6];
++        const int32_t       gid_1p   = ggml_get_op_params_i32(dst, 1);
++        const bool          use_map  = (ggml_get_op_params_i32(dst, 2) != 0) && (dst->src[7] != nullptr);
++        const ggml_tensor * exp_map  = use_map ? dst->src[7] : nullptr;
++
++        const int64_t k_in   = x_in->ne[0];
++        const int64_t n_ff   = base_gu->ne[0] / 2;
++        const int64_t r      = lr_ga->ne[1];
++        const int64_t e_lr   = lr_ga->ne[2];
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        const bool    x_3d   = (x_in->ne[2] == n_tok);
++
++        const int64_t total_pairs = n_tok * k_used;
++        const int64_t p0 = ((int64_t) ith * total_pairs) / nth;
++        const int64_t p1 = ((int64_t) (ith + 1) * total_pairs) / nth;
++
++        std::vector<float> z_g((size_t) r);
++        std::vector<float> z_u((size_t) r);
++
++        for (int64_t p = p0; p < p1; ++p) {
++            const int64_t tok  = p / k_used;
++            const int64_t slot = p % k_used;
++            const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data + (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
++
++            const float * b_ptr = (const float *)((const char *) base_gu->data + (size_t) slot * base_gu->nb[1] + (size_t) tok * base_gu->nb[2]);
++            float       * d_ptr = (float *)      ((char *)       dst->data     + (size_t) slot * dst->nb[1]     + (size_t) tok * dst->nb[2]);
++
++            int32_t lr_idx = -1;
++            if (exp_id >= 0) {
++                if (use_map) {
++                    int gid = -1;
++                    int32_t loc = -1;
++                    if (exp_id < exp_map->ne[0] && ts_moe_3gear_decode_map(exp_map, 0, exp_id, gid, loc) && gid == gid_1p && loc >= 0 && loc < e_lr) {
++                        lr_idx = loc;
++                    }
++                } else if (exp_id < e_lr) {
++                    lr_idx = exp_id;
++                }
++            }
++
++            if (lr_idx < 0) {
++                if (d_ptr != b_ptr) {
++                    memcpy(d_ptr, b_ptr, (size_t)(2 * n_ff) * sizeof(float));
++                }
++                continue;
++            }
++
++            const float * x_vec = x_3d
++                ? (const float *)((const char *) x_in->data + (size_t)(slot % x_in->ne[1]) * x_in->nb[1] + (size_t) tok * x_in->nb[2])
++                : (const float *)((const char *) x_in->data + (size_t) tok * x_in->nb[1]);
++
++            for (int64_t j = 0; j < r; ++j) {
++                const ggml_fp16_t * ag_row = (const ggml_fp16_t *)((const char *) lr_ga->data + (size_t) lr_idx * lr_ga->nb[2] + (size_t) j * lr_ga->nb[1]);
++                const ggml_fp16_t * au_row = (const ggml_fp16_t *)((const char *) lr_ua->data + (size_t) lr_idx * lr_ua->nb[2] + (size_t) j * lr_ua->nb[1]);
++                float sg = 0.0f, su = 0.0f;
++                ggml_vec_dot_f16_f32((int) k_in, &sg, 0, ag_row, 0, x_vec, 0, 1);
++                ggml_vec_dot_f16_f32((int) k_in, &su, 0, au_row, 0, x_vec, 0, 1);
++                z_g[(size_t) j] = sg;
++                z_u[(size_t) j] = su;
++            }
++
++            const char * bg_base = (const char *) lr_gb->data + (size_t) lr_idx * lr_gb->nb[2];
++            const char * bu_base = (const char *) lr_ub->data + (size_t) lr_idx * lr_ub->nb[2];
++            for (int64_t row = 0; row < n_ff; ++row) {
++                const ggml_fp16_t * bg = (const ggml_fp16_t *)(bg_base + (size_t) row * lr_gb->nb[1]);
++                const ggml_fp16_t * bu = (const ggml_fp16_t *)(bu_base + (size_t) row * lr_ub->nb[1]);
++                float dg = 0.0f, du = 0.0f;
++                for (int64_t j = 0; j < r; ++j) {
++                    dg += GGML_FP16_TO_FP32(bg[j]) * z_g[(size_t) j];
++                    du += GGML_FP16_TO_FP32(bu[j]) * z_u[(size_t) j];
++                }
++                d_ptr[row]        = b_ptr[row]        + dg;
++                d_ptr[n_ff + row] = b_ptr[n_ff + row] + du;
++            }
++        }
++        return;
++    }
++
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD) {
++        const ggml_tensor * base_dn  = dst->src[0];
++        const ggml_tensor * lr_da    = dst->src[1];
++        const ggml_tensor * lr_db    = dst->src[2];
++        const ggml_tensor * mid_in   = dst->src[3];
++        const ggml_tensor * sel_exps = dst->src[4];
++        const int32_t       gid_1p   = ggml_get_op_params_i32(dst, 1);
++        const bool          use_map  = (ggml_get_op_params_i32(dst, 2) != 0) && (dst->src[6] != nullptr);
++        const bool          has_w    = (ggml_get_op_params_i32(dst, 3) != 0) && (dst->src[5] != nullptr);
++        const ggml_tensor * weights  = has_w   ? dst->src[5] : nullptr;
++        const ggml_tensor * exp_map  = use_map ? dst->src[6] : nullptr;
++
++        const int64_t k_in   = mid_in->ne[0];
++        const int64_t d_out  = base_dn->ne[0];
++        const int64_t r      = lr_da->ne[1];
++        const int64_t e_lr   = lr_da->ne[2];
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        const int64_t dn_row = use_map ? (exp_map->ne[1] - 1) : 0;
++
++        auto resolve_lr_idx = [&](int32_t exp_id) -> int32_t {
++            if (exp_id < 0) return -1;
++            if (use_map) {
++                int gid = -1;
++                int32_t loc = -1;
++                if (exp_id < exp_map->ne[0] && ts_moe_3gear_decode_map(exp_map, dn_row, exp_id, gid, loc) && gid == gid_1p && loc >= 0 && loc < e_lr) {
++                    return loc;
++                }
++                return -1;
++            }
++            return (exp_id < e_lr) ? exp_id : -1;
++        };
++
++        if (!has_w) {
++            const int64_t total_pairs = n_tok * k_used;
++            const int64_t p0 = ((int64_t) ith * total_pairs) / nth;
++            const int64_t p1 = ((int64_t) (ith + 1) * total_pairs) / nth;
++            std::vector<float> z_d((size_t) r);
++            for (int64_t p = p0; p < p1; ++p) {
++                const int64_t tok  = p / k_used;
++                const int64_t slot = p % k_used;
++                const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data + (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
++                const float * b_ptr = (const float *)((const char *) base_dn->data + (size_t) slot * base_dn->nb[1] + (size_t) tok * base_dn->nb[2]);
++                float       * d_ptr = (float *)      ((char *)       dst->data     + (size_t) slot * dst->nb[1]     + (size_t) tok * dst->nb[2]);
++                const int32_t lr_idx = resolve_lr_idx(exp_id);
++                if (lr_idx < 0) {
++                    if (d_ptr != b_ptr) memcpy(d_ptr, b_ptr, (size_t) d_out * sizeof(float));
++                    continue;
++                }
++                const float * m_vec = (const float *)((const char *) mid_in->data + (size_t) slot * mid_in->nb[1] + (size_t) tok * mid_in->nb[2]);
++                for (int64_t j = 0; j < r; ++j) {
++                    const ggml_fp16_t * a_row = (const ggml_fp16_t *)((const char *) lr_da->data + (size_t) lr_idx * lr_da->nb[2] + (size_t) j * lr_da->nb[1]);
++                    float sd = 0.0f;
++                    ggml_vec_dot_f16_f32((int) k_in, &sd, 0, a_row, 0, m_vec, 0, 1);
++                    z_d[(size_t) j] = sd;
++                }
++                const char * db_base = (const char *) lr_db->data + (size_t) lr_idx * lr_db->nb[2];
++                for (int64_t row = 0; row < d_out; ++row) {
++                    const ggml_fp16_t * b_row = (const ggml_fp16_t *)(db_base + (size_t) row * lr_db->nb[1]);
++                    float acc = b_ptr[row];
++                    for (int64_t j = 0; j < r; ++j) {
++                        acc += GGML_FP16_TO_FP32(b_row[j]) * z_d[(size_t) j];
++                    }
++                    d_ptr[row] = acc;
++                }
++            }
++            return;
++        }
++
++        // Reduced mode: dst [d_out, n_tok] = base_dn + sum_k w[k,tok] * B[e_k] * (A[e_k] * mid[k,tok])
++        // Parallelize over (tok, row) chunks so single-token decode scales across all CPU threads!
++        const int64_t total_rows = n_tok * d_out;
++        const int64_t r0 = ((int64_t) ith * total_rows) / nth;
++        const int64_t r1 = ((int64_t) (ith + 1) * total_rows) / nth;
++        const bool w_is_3d = (weights->ne[0] == 1 && weights->ne[1] == k_used);
++
++        std::vector<int32_t> slot_lr((size_t) k_used, -1);
++        std::vector<float>   slot_z((size_t)(k_used * r), 0.0f);
++        int64_t cached_tok = -1;
++
++        for (int64_t tr = r0; tr < r1; ++tr) {
++            const int64_t tok = tr / d_out;
++            const int64_t row = tr % d_out;
++            if (tok != cached_tok) {
++                cached_tok = tok;
++                for (int64_t slot = 0; slot < k_used; ++slot) {
++                    const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data + (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
++                    const int32_t lr_idx = resolve_lr_idx(exp_id);
++                    slot_lr[(size_t) slot] = lr_idx;
++                    if (lr_idx < 0) continue;
++                    const float w_s = w_is_3d
++                        ? *(const float *)((const char *) weights->data + (size_t) slot * weights->nb[1] + (size_t) tok * weights->nb[2])
++                        : *(const float *)((const char *) weights->data + (size_t) slot * weights->nb[0] + (size_t) tok * weights->nb[1]);
++                    const float * m_vec = (const float *)((const char *) mid_in->data + (size_t) slot * mid_in->nb[1] + (size_t) tok * mid_in->nb[2]);
++                    for (int64_t j = 0; j < r; ++j) {
++                        const ggml_fp16_t * a_row = (const ggml_fp16_t *)((const char *) lr_da->data + (size_t) lr_idx * lr_da->nb[2] + (size_t) j * lr_da->nb[1]);
++                        float sd = 0.0f;
++                        ggml_vec_dot_f16_f32((int) k_in, &sd, 0, a_row, 0, m_vec, 0, 1);
++                        slot_z[(size_t)(slot * r + j)] = sd * w_s;
++                    }
++                }
++            }
++            const float * b_ptr = (const float *)((const char *) base_dn->data + (size_t) tok * base_dn->nb[1]);
++            float       * d_ptr = (float *)      ((char *)       dst->data     + (size_t) tok * dst->nb[1]);
++            float acc = b_ptr[row];
++            for (int64_t slot = 0; slot < k_used; ++slot) {
++                const int32_t lr_idx = slot_lr[(size_t) slot];
++                if (lr_idx < 0) continue;
++                const ggml_fp16_t * b_row = (const ggml_fp16_t *)((const char *) lr_db->data + (size_t) lr_idx * lr_db->nb[2] + (size_t) row * lr_db->nb[1]);
++                const float * zv = slot_z.data() + (size_t)(slot * r);
++                for (int64_t j = 0; j < r; ++j) {
++                    acc += GGML_FP16_TO_FP32(b_row[j]) * zv[j];
++                }
++            }
++            d_ptr[row] = acc;
++        }
++        return;
++    }
++
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         const ggml_tensor * gate_up = dst->src[0];
+         const ggml_tensor * signs   = (ggml_get_op_params_i32(dst, 1) != 0) ? dst->src[1] : nullptr;
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
+index c7775e2..0d55f66 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cu
++++ b/ggml/src/ggml-cuda/ts-cuda.cu
+@@ -7868,6 +7868,45 @@ bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
+         return false;
+     }
+     const int32_t mode = ggml_get_op_params_i32(op, 0);
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_GU_ADD) {
++        const ggml_tensor * base_gu  = op->src[0];
++        const ggml_tensor * lr_ga    = op->src[1];
++        const ggml_tensor * lr_gb    = op->src[2];
++        const ggml_tensor * lr_ua    = op->src[3];
++        const ggml_tensor * lr_ub    = op->src[4];
++        const ggml_tensor * x_in     = op->src[5];
++        const ggml_tensor * sel_exps = op->src[6];
++        const bool          use_map  = (ggml_get_op_params_i32(op, 2) != 0);
++        const ggml_tensor * exp_map  = use_map ? op->src[7] : nullptr;
++        return base_gu != nullptr && lr_ga != nullptr && lr_gb != nullptr &&
++               lr_ua != nullptr && lr_ub != nullptr && x_in != nullptr && sel_exps != nullptr &&
++               base_gu->type == GGML_TYPE_F32 && x_in->type == GGML_TYPE_F32 &&
++               sel_exps->type == GGML_TYPE_I32 &&
++               lr_ga->type == GGML_TYPE_F16 && lr_gb->type == GGML_TYPE_F16 &&
++               lr_ua->type == GGML_TYPE_F16 && lr_ub->type == GGML_TYPE_F16 &&
++               ggml_is_contiguous(lr_ga) && ggml_is_contiguous(lr_gb) &&
++               ggml_is_contiguous(lr_ua) && ggml_is_contiguous(lr_ub) &&
++               (!use_map || (exp_map != nullptr && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && ggml_is_contiguous(exp_map)));
++    }
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD) {
++        const ggml_tensor * base_dn  = op->src[0];
++        const ggml_tensor * lr_da    = op->src[1];
++        const ggml_tensor * lr_db    = op->src[2];
++        const ggml_tensor * mid_in   = op->src[3];
++        const ggml_tensor * sel_exps = op->src[4];
++        const bool          use_map  = (ggml_get_op_params_i32(op, 2) != 0);
++        const bool          has_w    = (ggml_get_op_params_i32(op, 3) != 0);
++        const ggml_tensor * weights  = has_w   ? op->src[5] : nullptr;
++        const ggml_tensor * exp_map  = use_map ? op->src[6] : nullptr;
++        return base_dn != nullptr && lr_da != nullptr && lr_db != nullptr &&
++               mid_in != nullptr && sel_exps != nullptr &&
++               base_dn->type == GGML_TYPE_F32 && mid_in->type == GGML_TYPE_F32 &&
++               sel_exps->type == GGML_TYPE_I32 &&
++               lr_da->type == GGML_TYPE_F16 && lr_db->type == GGML_TYPE_F16 &&
++               ggml_is_contiguous(lr_da) && ggml_is_contiguous(lr_db) &&
++               (!has_w || (weights != nullptr && weights->type == GGML_TYPE_F32)) &&
++               (!use_map || (exp_map != nullptr && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && ggml_is_contiguous(exp_map)));
++    }
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         const ggml_tensor * gu = op->src[0];
+         const ggml_tensor * sg = (ggml_get_op_params_i32(op, 1) != 0) ? op->src[1] : nullptr;
+@@ -8098,6 +8137,357 @@ static __device__ __forceinline__ int32_t ts_pack_s8x4(int8_t a, int8_t b, int8_
+         (((uint32_t)(uint8_t)d) << 24u));
+ }
+ 
++static __device__ __forceinline__ int32_t ts_peel_resolve_idx(
++        const int32_t exp_id,
++        const void * __restrict__ exp_map,
++        const int64_t map_off,
++        const int64_t n_exp_map,
++        const int exp_map_i32,
++        const int32_t gid_1p,
++        const int64_t e_lr) {
++    if (exp_id < 0) {
++        return -1;
++    }
++    if (exp_map == nullptr) {
++        return (exp_id < e_lr) ? exp_id : -1;
++    }
++    if (exp_id >= n_exp_map) {
++        return -1;
++    }
++    int gid = 0, loc = 0;
++    bool is_missing = true;
++    ts_moe_3gear_decode_map(exp_map, map_off + exp_id, exp_map_i32, gid, loc, is_missing);
++    return (!is_missing && gid == gid_1p && loc >= 0 && loc < e_lr) ? (int32_t)loc : -1;
++}
++
++__launch_bounds__(128, 4)
++static __global__ void k_ts_peel_proj_a_gu(
++        const half * __restrict__ lr_ga,
++        const half * __restrict__ lr_ua,
++        const float * __restrict__ x_in,
++        const int32_t * __restrict__ sel_exps,
++        const void * __restrict__ exp_map,
++        float * __restrict__ z_gu,
++        const int64_t k_in,
++        const int64_t r,
++        const int64_t e_lr,
++        const int64_t n_exp_map,
++        const int64_t k_used,
++        const int64_t n_tok,
++        const int64_t x_ne1,
++        const int     x_is_3d,
++        const size_t  sx1,
++        const size_t  sx2,
++        const size_t  si0,
++        const size_t  si1,
++        const int32_t gid_1p,
++        const int     exp_map_i32) {
++    const int     lane = (int)threadIdx.x;
++    const int64_t j    = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
++    const int64_t ps   = (int64_t)blockIdx.y;
++    const int64_t tok  = (int64_t)blockIdx.z;
++    if (j >= r || ps >= 2 * k_used || tok >= n_tok) {
++        return;
++    }
++    const int64_t slot = ps >> 1;
++    const int64_t proj = ps & 1;
++    const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
++    const int32_t lr_idx = ts_peel_resolve_idx(exp_id, exp_map, 0, n_exp_map, exp_map_i32, gid_1p, e_lr);
++    float acc = 0.0f;
++    if (lr_idx >= 0) {
++        const half * a_base = (proj == 0 ? lr_ga : lr_ua) + ((size_t)lr_idx * (size_t)r + (size_t)j) * (size_t)k_in;
++        const float * x_vec = x_is_3d
++            ? (x_in + (size_t)(slot % x_ne1) * sx1 + (size_t)tok * sx2)
++            : (x_in + (size_t)tok * sx1);
++        if ((k_in & 1) == 0 && (((uintptr_t)x_vec & 7u) == 0)) {
++            const half2  * a2 = (const half2  *)a_base;
++            const float2 * x2 = (const float2 *)x_vec;
++            const int64_t k2 = k_in >> 1;
++            for (int64_t idx = lane; idx < k2; idx += 32) {
++                const float2 av = __half22float2(a2[idx]);
++                const float2 xv = x2[idx];
++                acc = fmaf(av.x, xv.x, acc);
++                acc = fmaf(av.y, xv.y, acc);
++            }
++        } else {
++            for (int64_t idx = lane; idx < k_in; idx += 32) {
++                acc = fmaf(__half2float(a_base[idx]), x_vec[idx], acc);
++            }
++        }
++        acc = warp_reduce_sum(acc);
++    }
++    if (lane == 0) {
++        z_gu[(((size_t)tok * (size_t)k_used + (size_t)slot) * 2 + (size_t)proj) * (size_t)r + (size_t)j] = acc;
++    }
++}
++
++__launch_bounds__(256, 2)
++static __global__ void k_ts_peel_add_b_gu(
++        const float * __restrict__ base_gu,
++        const half * __restrict__ lr_gb,
++        const half * __restrict__ lr_ub,
++        const float * __restrict__ z_gu,
++        const int32_t * __restrict__ sel_exps,
++        const void * __restrict__ exp_map,
++        float * __restrict__ dst_gu,
++        const int64_t n_ff,
++        const int64_t r,
++        const int64_t e_lr,
++        const int64_t n_exp_map,
++        const int64_t k_used,
++        const int64_t n_tok,
++        const size_t  sb1, const size_t sb2,
++        const size_t  sd1, const size_t sd2,
++        const size_t  si0, const size_t si1,
++        const int32_t gid_1p,
++        const int     exp_map_i32) {
++    __shared__ float   s_z[64];
++    __shared__ int32_t s_lr_idx;
++
++    const int64_t row  = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t slot = (int64_t)blockIdx.y;
++    const int64_t tok  = (int64_t)blockIdx.z;
++    if (slot >= k_used || tok >= n_tok) {
++        return;
++    }
++    const size_t z_off = ((size_t)tok * (size_t)k_used + (size_t)slot) * 2 * (size_t)r;
++    if (threadIdx.x == 0) {
++        const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
++        s_lr_idx = ts_peel_resolve_idx(exp_id, exp_map, 0, n_exp_map, exp_map_i32, gid_1p, e_lr);
++    }
++    const bool use_smem_z = (2 * r <= 64);
++    if (use_smem_z && (int64_t)threadIdx.x < 2 * r) {
++        s_z[threadIdx.x] = z_gu[z_off + threadIdx.x];
++    }
++    __syncthreads();
++
++    if (row >= 2 * n_ff) {
++        return;
++    }
++    float val = base_gu[(size_t)slot * sb1 + (size_t)tok * sb2 + (size_t)row];
++    const int32_t lr_idx = s_lr_idx;
++    if (lr_idx >= 0) {
++        const int64_t proj    = (row >= n_ff) ? 1 : 0;
++        const int64_t loc_row = (row >= n_ff) ? (row - n_ff) : row;
++        const half  * b_row   = (proj == 0 ? lr_gb : lr_ub) + ((size_t)lr_idx * (size_t)n_ff + (size_t)loc_row) * (size_t)r;
++        const float * z_vec   = use_smem_z ? (s_z + proj * r) : (z_gu + z_off + (size_t)proj * (size_t)r);
++        if ((r & 1) == 0) {
++            const half2 * b2 = (const half2 *)b_row;
++            const int64_t r2 = r >> 1;
++            for (int64_t j = 0; j < r2; ++j) {
++                const float2 bv = __half22float2(b2[j]);
++                val = fmaf(bv.x, z_vec[2 * j],     val);
++                val = fmaf(bv.y, z_vec[2 * j + 1], val);
++            }
++        } else {
++            for (int64_t j = 0; j < r; ++j) {
++                val = fmaf(__half2float(b_row[j]), z_vec[j], val);
++            }
++        }
++    }
++    dst_gu[(size_t)slot * sd1 + (size_t)tok * sd2 + (size_t)row] = val;
++}
++
++__launch_bounds__(128, 4)
++static __global__ void k_ts_peel_proj_a_dn(
++        const half * __restrict__ lr_da,
++        const float * __restrict__ mid_in,
++        const int32_t * __restrict__ sel_exps,
++        const float * __restrict__ weights,
++        const void * __restrict__ exp_map,
++        float * __restrict__ z_dn,
++        const int64_t k_in,
++        const int64_t r,
++        const int64_t e_lr,
++        const int64_t dn_map_off,
++        const int64_t n_exp_map,
++        const int64_t k_used,
++        const int64_t n_tok,
++        const size_t  sm1, const size_t sm2,
++        const size_t  si0, const size_t si1,
++        const int     w_is_3d,
++        const size_t  sw0, const size_t sw1, const size_t sw2,
++        const int32_t gid_1p,
++        const int     exp_map_i32) {
++    const int     lane = (int)threadIdx.x;
++    const int64_t j    = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
++    const int64_t slot = (int64_t)blockIdx.y;
++    const int64_t tok  = (int64_t)blockIdx.z;
++    if (j >= r || slot >= k_used || tok >= n_tok) {
++        return;
++    }
++    const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
++    const int32_t lr_idx = ts_peel_resolve_idx(exp_id, exp_map, dn_map_off, n_exp_map, exp_map_i32, gid_1p, e_lr);
++    float acc = 0.0f;
++    if (lr_idx >= 0) {
++        const half  * a_row = lr_da + ((size_t)lr_idx * (size_t)r + (size_t)j) * (size_t)k_in;
++        const float * m_vec = mid_in + (size_t)slot * sm1 + (size_t)tok * sm2;
++        if ((k_in & 1) == 0 && (((uintptr_t)m_vec & 7u) == 0)) {
++            const half2  * a2 = (const half2  *)a_row;
++            const float2 * m2 = (const float2 *)m_vec;
++            const int64_t k2 = k_in >> 1;
++            for (int64_t idx = lane; idx < k2; idx += 32) {
++                const float2 av = __half22float2(a2[idx]);
++                const float2 mv = m2[idx];
++                acc = fmaf(av.x, mv.x, acc);
++                acc = fmaf(av.y, mv.y, acc);
++            }
++        } else {
++            for (int64_t idx = lane; idx < k_in; idx += 32) {
++                acc = fmaf(__half2float(a_row[idx]), m_vec[idx], acc);
++            }
++        }
++        acc = warp_reduce_sum(acc);
++        if (lane == 0 && weights != nullptr) {
++            const float w_s = w_is_3d
++                ? weights[(size_t)slot * sw1 + (size_t)tok * sw2]
++                : weights[(size_t)slot * sw0 + (size_t)tok * sw1];
++            acc *= w_s;
++        }
++    }
++    if (lane == 0) {
++        z_dn[((size_t)tok * (size_t)k_used + (size_t)slot) * (size_t)r + (size_t)j] = acc;
++    }
++}
++
++__launch_bounds__(256, 2)
++static __global__ void k_ts_peel_add_b_dn_reduce(
++        const float * __restrict__ base_dn,
++        const half * __restrict__ lr_db,
++        const float * __restrict__ z_dn,
++        const int32_t * __restrict__ sel_exps,
++        const void * __restrict__ exp_map,
++        float * __restrict__ dst_dn,
++        const int64_t d_out,
++        const int64_t r,
++        const int64_t e_lr,
++        const int64_t dn_map_off,
++        const int64_t n_exp_map,
++        const int64_t k_used,
++        const int64_t n_tok,
++        const size_t  sb1,
++        const size_t  sd1,
++        const size_t  si0, const size_t si1,
++        const int32_t gid_1p,
++        const int     exp_map_i32) {
++    __shared__ int32_t s_idx[32];
++    __shared__ float   s_z[512];
++
++    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t tok = (int64_t)blockIdx.y;
++    if (tok >= n_tok) {
++        return;
++    }
++    const bool use_smem_idx = (k_used <= 32);
++    const bool use_smem_z   = (k_used * r <= 512);
++    if (use_smem_idx && (int64_t)threadIdx.x < k_used) {
++        const int32_t exp_id = sel_exps[(size_t)threadIdx.x * si0 + (size_t)tok * si1];
++        s_idx[threadIdx.x] = ts_peel_resolve_idx(exp_id, exp_map, dn_map_off, n_exp_map, exp_map_i32, gid_1p, e_lr);
++    }
++    const size_t z_tok_off = (size_t)tok * (size_t)k_used * (size_t)r;
++    if (use_smem_z) {
++        for (int64_t i = threadIdx.x; i < k_used * r; i += blockDim.x) {
++            s_z[i] = z_dn[z_tok_off + (size_t)i];
++        }
++    }
++    __syncthreads();
++
++    if (row >= d_out) {
++        return;
++    }
++    float acc = base_dn[(size_t)tok * sb1 + (size_t)row];
++    for (int64_t slot = 0; slot < k_used; ++slot) {
++        const int32_t lr_idx = use_smem_idx
++            ? s_idx[slot]
++            : ts_peel_resolve_idx(sel_exps[(size_t)slot * si0 + (size_t)tok * si1], exp_map, dn_map_off, n_exp_map, exp_map_i32, gid_1p, e_lr);
++        if (lr_idx < 0) {
++            continue;
++        }
++        const half  * b_row = lr_db + ((size_t)lr_idx * (size_t)d_out + (size_t)row) * (size_t)r;
++        const float * z_vec = use_smem_z ? (s_z + slot * r) : (z_dn + z_tok_off + (size_t)slot * (size_t)r);
++        if ((r & 1) == 0) {
++            const half2 * b2 = (const half2 *)b_row;
++            const int64_t r2 = r >> 1;
++            for (int64_t j = 0; j < r2; ++j) {
++                const float2 bv = __half22float2(b2[j]);
++                acc = fmaf(bv.x, z_vec[2 * j],     acc);
++                acc = fmaf(bv.y, z_vec[2 * j + 1], acc);
++            }
++        } else {
++            for (int64_t j = 0; j < r; ++j) {
++                acc = fmaf(__half2float(b_row[j]), z_vec[j], acc);
++            }
++        }
++    }
++    dst_dn[(size_t)tok * sd1 + (size_t)row] = acc;
++}
++
++__launch_bounds__(256, 2)
++static __global__ void k_ts_peel_add_b_dn_slots(
++        const float * __restrict__ base_dn,
++        const half * __restrict__ lr_db,
++        const float * __restrict__ z_dn,
++        const int32_t * __restrict__ sel_exps,
++        const void * __restrict__ exp_map,
++        float * __restrict__ dst_dn,
++        const int64_t d_out,
++        const int64_t r,
++        const int64_t e_lr,
++        const int64_t dn_map_off,
++        const int64_t n_exp_map,
++        const int64_t k_used,
++        const int64_t n_tok,
++        const size_t  sb1, const size_t sb2,
++        const size_t  sd1, const size_t sd2,
++        const size_t  si0, const size_t si1,
++        const int32_t gid_1p,
++        const int     exp_map_i32) {
++    __shared__ float   s_z[64];
++    __shared__ int32_t s_lr_idx;
++
++    const int64_t row  = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t slot = (int64_t)blockIdx.y;
++    const int64_t tok  = (int64_t)blockIdx.z;
++    if (slot >= k_used || tok >= n_tok) {
++        return;
++    }
++    const size_t z_off = ((size_t)tok * (size_t)k_used + (size_t)slot) * (size_t)r;
++    if (threadIdx.x == 0) {
++        const int32_t exp_id = sel_exps[slot * si0 + tok * si1];
++        s_lr_idx = ts_peel_resolve_idx(exp_id, exp_map, dn_map_off, n_exp_map, exp_map_i32, gid_1p, e_lr);
++    }
++    const bool use_smem_z = (r <= 64);
++    if (use_smem_z && (int64_t)threadIdx.x < r) {
++        s_z[threadIdx.x] = z_dn[z_off + threadIdx.x];
++    }
++    __syncthreads();
++
++    if (row >= d_out) {
++        return;
++    }
++    float acc = base_dn[(size_t)slot * sb1 + (size_t)tok * sb2 + (size_t)row];
++    const int32_t lr_idx = s_lr_idx;
++    if (lr_idx >= 0) {
++        const half  * b_row = lr_db + ((size_t)lr_idx * (size_t)d_out + (size_t)row) * (size_t)r;
++        const float * z_vec = use_smem_z ? s_z : (z_dn + z_off);
++        if ((r & 1) == 0) {
++            const half2 * b2 = (const half2 *)b_row;
++            const int64_t r2 = r >> 1;
++            for (int64_t j = 0; j < r2; ++j) {
++                const float2 bv = __half22float2(b2[j]);
++                acc = fmaf(bv.x, z_vec[2 * j],     acc);
++                acc = fmaf(bv.y, z_vec[2 * j + 1], acc);
++            }
++        } else {
++            for (int64_t j = 0; j < r; ++j) {
++                acc = fmaf(__half2float(b_row[j]), z_vec[j], acc);
++            }
++        }
++    }
++    dst_dn[(size_t)slot * sd1 + (size_t)tok * sd2 + (size_t)row] = acc;
++}
++
++
+ template <bool HAS_ARENA = false, bool USE_LUT = false>
+ __launch_bounds__(128, 4)
+ static __global__ void k_ts_moe_ptq_gate_up(
+@@ -9586,6 +9976,128 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     cudaStream_t stream = ctx.stream();
+     const int32_t mode = ggml_get_op_params_i32(dst, 0);
+ 
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_GU_ADD) {
++        const ggml_tensor * base_gu  = dst->src[0];
++        const ggml_tensor * lr_ga    = dst->src[1];
++        const ggml_tensor * lr_gb    = dst->src[2];
++        const ggml_tensor * lr_ua    = dst->src[3];
++        const ggml_tensor * lr_ub    = dst->src[4];
++        const ggml_tensor * x_in     = dst->src[5];
++        const ggml_tensor * sel_exps = dst->src[6];
++        const int32_t       gid_1p   = ggml_get_op_params_i32(dst, 1);
++        const bool          use_map  = (ggml_get_op_params_i32(dst, 2) != 0) && (dst->src[7] != nullptr);
++        const ggml_tensor * exp_map  = use_map ? dst->src[7] : nullptr;
++
++        const int64_t k_in   = x_in->ne[0];
++        const int64_t n_ff   = base_gu->ne[0] / 2;
++        const int64_t r      = lr_ga->ne[1];
++        const int64_t e_lr   = lr_ga->ne[2];
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        if (n_tok == 0 || k_used == 0 || n_ff == 0 || r == 0) {
++            return;
++        }
++        const int x_is_3d = (x_in->ne[2] == n_tok) ? 1 : 0;
++        const size_t sx1  = x_in->nb[1] / sizeof(float);
++        const size_t sx2  = x_in->nb[2] / sizeof(float);
++        const size_t si0  = sel_exps->nb[0] / sizeof(int32_t);
++        const size_t si1  = sel_exps->nb[1] / sizeof(int32_t);
++        const size_t sb1  = base_gu->nb[1] / sizeof(float);
++        const size_t sb2  = base_gu->nb[2] / sizeof(float);
++        const size_t sd1  = dst->nb[1] / sizeof(float);
++        const size_t sd2  = dst->nb[2] / sizeof(float);
++        const int64_t n_exp_map   = exp_map ? exp_map->ne[0] : 0;
++        const int     exp_map_i32 = (exp_map && exp_map->type == GGML_TYPE_I32) ? 1 : 0;
++
++        ggml_cuda_pool_alloc<float> z_buf(ctx.pool(), (size_t)n_tok * (size_t)k_used * 2 * (size_t)r);
++        const dim3 grid_a((unsigned int)((r + 3) / 4), (unsigned int)(2 * k_used), (unsigned int)n_tok);
++        const dim3 block_a(32, 4, 1);
++        k_ts_peel_proj_a_gu<<<grid_a, block_a, 0, stream>>>(
++            (const half *)lr_ga->data, (const half *)lr_ua->data,
++            (const float *)x_in->data, (const int32_t *)sel_exps->data,
++            exp_map ? exp_map->data : nullptr, z_buf.get(),
++            k_in, r, e_lr, n_exp_map, k_used, n_tok,
++            x_in->ne[1], x_is_3d, sx1, sx2, si0, si1, gid_1p, exp_map_i32);
++
++        const dim3 grid_b((unsigned int)((2 * n_ff + 255) / 256), (unsigned int)k_used, (unsigned int)n_tok);
++        k_ts_peel_add_b_gu<<<grid_b, 256, 0, stream>>>(
++            (const float *)base_gu->data, (const half *)lr_gb->data, (const half *)lr_ub->data,
++            z_buf.get(), (const int32_t *)sel_exps->data,
++            exp_map ? exp_map->data : nullptr, (float *)dst->data,
++            n_ff, r, e_lr, n_exp_map, k_used, n_tok,
++            sb1, sb2, sd1, sd2, si0, si1, gid_1p, exp_map_i32);
++        return;
++    }
++
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD) {
++        const ggml_tensor * base_dn  = dst->src[0];
++        const ggml_tensor * lr_da    = dst->src[1];
++        const ggml_tensor * lr_db    = dst->src[2];
++        const ggml_tensor * mid_in   = dst->src[3];
++        const ggml_tensor * sel_exps = dst->src[4];
++        const int32_t       gid_1p   = ggml_get_op_params_i32(dst, 1);
++        const bool          use_map  = (ggml_get_op_params_i32(dst, 2) != 0) && (dst->src[6] != nullptr);
++        const bool          has_w    = (ggml_get_op_params_i32(dst, 3) != 0) && (dst->src[5] != nullptr);
++        const ggml_tensor * weights  = has_w   ? dst->src[5] : nullptr;
++        const ggml_tensor * exp_map  = use_map ? dst->src[6] : nullptr;
++
++        const int64_t k_in   = mid_in->ne[0];
++        const int64_t d_out  = base_dn->ne[0];
++        const int64_t r      = lr_da->ne[1];
++        const int64_t e_lr   = lr_da->ne[2];
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        if (n_tok == 0 || k_used == 0 || d_out == 0 || r == 0) {
++            return;
++        }
++        const int64_t n_exp_map   = exp_map ? exp_map->ne[0] : 0;
++        const int64_t dn_map_off  = exp_map ? ((exp_map->ne[1] - 1) * exp_map->ne[0]) : 0;
++        const int     exp_map_i32 = (exp_map && exp_map->type == GGML_TYPE_I32) ? 1 : 0;
++        const size_t  sm1 = mid_in->nb[1] / sizeof(float);
++        const size_t  sm2 = mid_in->nb[2] / sizeof(float);
++        const size_t  si0 = sel_exps->nb[0] / sizeof(int32_t);
++        const size_t  si1 = sel_exps->nb[1] / sizeof(int32_t);
++        const int     w_is_3d = (weights && weights->ne[0] == 1 && weights->ne[1] == k_used) ? 1 : 0;
++        const size_t  sw0 = weights ? (weights->nb[0] / sizeof(float)) : 0;
++        const size_t  sw1 = weights ? (weights->nb[1] / sizeof(float)) : 0;
++        const size_t  sw2 = weights ? (weights->nb[2] / sizeof(float)) : 0;
++
++        ggml_cuda_pool_alloc<float> z_buf(ctx.pool(), (size_t)n_tok * (size_t)k_used * (size_t)r);
++        const dim3 grid_a((unsigned int)((r + 3) / 4), (unsigned int)k_used, (unsigned int)n_tok);
++        const dim3 block_a(32, 4, 1);
++        k_ts_peel_proj_a_dn<<<grid_a, block_a, 0, stream>>>(
++            (const half *)lr_da->data, (const float *)mid_in->data,
++            (const int32_t *)sel_exps->data, weights ? (const float *)weights->data : nullptr,
++            exp_map ? exp_map->data : nullptr, z_buf.get(),
++            k_in, r, e_lr, dn_map_off, n_exp_map, k_used, n_tok,
++            sm1, sm2, si0, si1, w_is_3d, sw0, sw1, sw2, gid_1p, exp_map_i32);
++
++        if (has_w) {
++            const size_t sb1 = base_dn->nb[1] / sizeof(float);
++            const size_t sd1 = dst->nb[1] / sizeof(float);
++            const dim3 grid_b((unsigned int)((d_out + 255) / 256), (unsigned int)n_tok, 1);
++            k_ts_peel_add_b_dn_reduce<<<grid_b, 256, 0, stream>>>(
++                (const float *)base_dn->data, (const half *)lr_db->data,
++                z_buf.get(), (const int32_t *)sel_exps->data,
++                exp_map ? exp_map->data : nullptr, (float *)dst->data,
++                d_out, r, e_lr, dn_map_off, n_exp_map, k_used, n_tok,
++                sb1, sd1, si0, si1, gid_1p, exp_map_i32);
++        } else {
++            const size_t sb1 = base_dn->nb[1] / sizeof(float);
++            const size_t sb2 = base_dn->nb[2] / sizeof(float);
++            const size_t sd1 = dst->nb[1] / sizeof(float);
++            const size_t sd2 = dst->nb[2] / sizeof(float);
++            const dim3 grid_b((unsigned int)((d_out + 255) / 256), (unsigned int)k_used, (unsigned int)n_tok);
++            k_ts_peel_add_b_dn_slots<<<grid_b, 256, 0, stream>>>(
++                (const float *)base_dn->data, (const half *)lr_db->data,
++                z_buf.get(), (const int32_t *)sel_exps->data,
++                exp_map ? exp_map->data : nullptr, (float *)dst->data,
++                d_out, r, e_lr, dn_map_off, n_exp_map, k_used, n_tok,
++                sb1, sb2, sd1, sd2, si0, si1, gid_1p, exp_map_i32);
++        }
++        return;
++    }
++
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         const ggml_tensor * gate_up = dst->src[0];
+         const ggml_tensor * signs   = (ggml_get_op_params_i32(dst, 1) != 0) ? dst->src[1] : nullptr;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d9adc02..34e45de 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1844,6 +1844,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_3gear(ggm
+         case GGML_TS_MOE_3GEAR_SWIGLU_R256:
+             name = "kernel_ts_swiglu_r256_f32";
+             break;
++        case GGML_TS_MOE_3GEAR_PEEL_GU_ADD:
++            name = "kernel_ts_peel_gu_add_f32";
++            break;
++        case GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD:
++            name = "kernel_ts_peel_down_add_f32";
++            break;
+         default: GGML_ABORT("fatal error: unknown GGML_OP_TS_MOE_3GEAR mode %d", mode);
+     }
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 88f643c..dbfc5b4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2058,6 +2058,47 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+                     return false;
+                 }
+                 const int32_t mode = ggml_get_op_params_i32(op, 0);
++                if (mode == GGML_TS_MOE_3GEAR_PEEL_GU_ADD) {
++                    const struct ggml_tensor * base_gu  = op->src[0];
++                    const struct ggml_tensor * lr_ga    = op->src[1];
++                    const struct ggml_tensor * lr_gb    = op->src[2];
++                    const struct ggml_tensor * lr_ua    = op->src[3];
++                    const struct ggml_tensor * lr_ub    = op->src[4];
++                    const struct ggml_tensor * x_in     = op->src[5];
++                    const struct ggml_tensor * sel_exps = op->src[6];
++                    const bool use_map = (ggml_get_op_params_i32(op, 2) != 0);
++                    const struct ggml_tensor * exp_map = use_map ? op->src[7] : NULL;
++                    return base_gu != NULL && lr_ga != NULL && lr_gb != NULL &&
++                           lr_ua != NULL && lr_ub != NULL && x_in != NULL && sel_exps != NULL &&
++                           base_gu->type == GGML_TYPE_F32 && x_in->type == GGML_TYPE_F32 &&
++                           sel_exps->type == GGML_TYPE_I32 &&
++                           lr_ga->type == GGML_TYPE_F16 && lr_gb->type == GGML_TYPE_F16 &&
++                           lr_ua->type == GGML_TYPE_F16 && lr_ub->type == GGML_TYPE_F16 &&
++                           ggml_is_contiguous(lr_ga) && ggml_is_contiguous(lr_gb) &&
++                           ggml_is_contiguous(lr_ua) && ggml_is_contiguous(lr_ub) &&
++                           lr_ga->ne[1] <= 32 &&
++                           (!use_map || (exp_map != NULL && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && ggml_is_contiguous(exp_map)));
++                }
++                if (mode == GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD) {
++                    const struct ggml_tensor * base_dn  = op->src[0];
++                    const struct ggml_tensor * lr_da    = op->src[1];
++                    const struct ggml_tensor * lr_db    = op->src[2];
++                    const struct ggml_tensor * mid_in   = op->src[3];
++                    const struct ggml_tensor * sel_exps = op->src[4];
++                    const bool use_map = (ggml_get_op_params_i32(op, 2) != 0);
++                    const bool has_w   = (ggml_get_op_params_i32(op, 3) != 0);
++                    const struct ggml_tensor * weights = has_w   ? op->src[5] : NULL;
++                    const struct ggml_tensor * exp_map = use_map ? op->src[6] : NULL;
++                    return base_dn != NULL && lr_da != NULL && lr_db != NULL &&
++                           mid_in != NULL && sel_exps != NULL &&
++                           base_dn->type == GGML_TYPE_F32 && mid_in->type == GGML_TYPE_F32 &&
++                           sel_exps->type == GGML_TYPE_I32 &&
++                           lr_da->type == GGML_TYPE_F16 && lr_db->type == GGML_TYPE_F16 &&
++                           ggml_is_contiguous(lr_da) && ggml_is_contiguous(lr_db) &&
++                           sel_exps->ne[0] <= 32 && (sel_exps->ne[0] * lr_da->ne[1] <= 512) &&
++                           (!has_w || (weights != NULL && weights->type == GGML_TYPE_F32)) &&
++                           (!use_map || (exp_map != NULL && (exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && ggml_is_contiguous(exp_map)));
++                }
+                 if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+                     const struct ggml_tensor * gu = op->src[0];
+                     const struct ggml_tensor * sg = (ggml_get_op_params_i32(op, 1) != 0) ? op->src[1] : NULL;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 4b78684..f7c6fd6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1483,6 +1483,32 @@ typedef struct {
+     float   swiglu_limit;
+ } ggml_metal_kargs_ts_swiglu_r256;
+ 
++typedef struct {
++    int32_t  k_in;
++    int32_t  n_out;
++    int32_t  r;
++    int32_t  e_lr;
++    int32_t  n_exp_map;
++    int32_t  dn_map_off;
++    int32_t  k_used;
++    int32_t  n_tok;
++    int32_t  x_ne1;
++    int32_t  x_is_3d;
++    int32_t  gid_1p;
++    int32_t  flags; // bit0=use_map, bit1=exp_map_i32, bit2=has_weights, bit3=w_is_3d
++    uint64_t sb1;
++    uint64_t sb2;
++    uint64_t sd1;
++    uint64_t sd2;
++    uint64_t sx1;
++    uint64_t sx2;
++    uint64_t si0;
++    uint64_t si1;
++    uint64_t sw0;
++    uint64_t sw1;
++    uint64_t sw2;
++} ggml_metal_kargs_ts_peel;
++
+ typedef struct {
+     int32_t  D;
+     int32_t  V;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index feef94c..151385e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2763,6 +2763,117 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+ 
+     const int32_t mode = ggml_get_op_params_i32(op, 0);
+ 
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_GU_ADD) {
++        ggml_tensor * base_gu  = op->src[0];
++        ggml_tensor * lr_ga    = op->src[1];
++        ggml_tensor * lr_gb    = op->src[2];
++        ggml_tensor * lr_ua    = op->src[3];
++        ggml_tensor * lr_ub    = op->src[4];
++        ggml_tensor * x_in     = op->src[5];
++        ggml_tensor * sel_exps = op->src[6];
++        const bool    use_map  = (ggml_get_op_params_i32(op, 2) != 0) && (op->src[7] != nullptr);
++        ggml_tensor * exp_map  = use_map ? op->src[7] : sel_exps;
++
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        if (k_used == 0 || n_tok == 0) return 1;
++
++        ggml_metal_kargs_ts_peel args = {};
++        args.k_in      = (int32_t) x_in->ne[0];
++        args.n_out     = (int32_t) (base_gu->ne[0] / 2);
++        args.r         = (int32_t) lr_ga->ne[1];
++        args.e_lr      = (int32_t) lr_ga->ne[2];
++        args.n_exp_map = use_map ? (int32_t) exp_map->ne[0] : 0;
++        args.k_used    = (int32_t) k_used;
++        args.n_tok     = (int32_t) n_tok;
++        args.x_ne1     = (int32_t) x_in->ne[1];
++        args.x_is_3d   = (x_in->ne[2] == n_tok) ? 1 : 0;
++        args.gid_1p    = ggml_get_op_params_i32(op, 1);
++        args.flags     = (use_map ? 1 : 0) | ((use_map && exp_map->type == GGML_TYPE_I32) ? 2 : 0);
++        args.sb1       = base_gu->nb[1] / sizeof(float);
++        args.sb2       = base_gu->nb[2] / sizeof(float);
++        args.sd1       = op->nb[1] / sizeof(float);
++        args.sd2       = op->nb[2] / sizeof(float);
++        args.sx1       = x_in->nb[1] / sizeof(float);
++        args.sx2       = x_in->nb[2] / sizeof(float);
++        args.si0       = sel_exps->nb[0] / sizeof(int32_t);
++        args.si1       = sel_exps->nb[1] / sizeof(int32_t);
++
++        auto pipe = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, mode, false, false);
++        ggml_metal_encoder_set_pipeline(enc, pipe);
++        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(base_gu),  1);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_ga),    2);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_gb),    3);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_ua),    4);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_ub),    5);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x_in),     6);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 7);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(exp_map),  8);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       9);
++        ggml_metal_encoder_dispatch_threadgroups(enc, 1, k_used, n_tok, 256, 1, 1);
++        return 1;
++    }
++
++    if (mode == GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD) {
++        ggml_tensor * base_dn  = op->src[0];
++        ggml_tensor * lr_da    = op->src[1];
++        ggml_tensor * lr_db    = op->src[2];
++        ggml_tensor * mid_in   = op->src[3];
++        ggml_tensor * sel_exps = op->src[4];
++        const bool    use_map  = (ggml_get_op_params_i32(op, 2) != 0) && (op->src[6] != nullptr);
++        const bool    has_w    = (ggml_get_op_params_i32(op, 3) != 0) && (op->src[5] != nullptr);
++        ggml_tensor * weights  = has_w   ? op->src[5] : base_dn;
++        ggml_tensor * exp_map  = use_map ? op->src[6] : sel_exps;
++
++        const int64_t k_used = sel_exps->ne[0];
++        const int64_t n_tok  = sel_exps->ne[1];
++        if (k_used == 0 || n_tok == 0) return 1;
++
++        const bool w_is_3d = has_w && (weights->ne[0] == 1 && weights->ne[1] == k_used);
++        ggml_metal_kargs_ts_peel args = {};
++        args.k_in       = (int32_t) mid_in->ne[0];
++        args.n_out      = (int32_t) base_dn->ne[0];
++        args.r          = (int32_t) lr_da->ne[1];
++        args.e_lr       = (int32_t) lr_da->ne[2];
++        args.n_exp_map  = use_map ? (int32_t) exp_map->ne[0] : 0;
++        args.dn_map_off = use_map ? (int32_t) ((exp_map->ne[1] - 1) * exp_map->ne[0]) : 0;
++        args.k_used     = (int32_t) k_used;
++        args.n_tok      = (int32_t) n_tok;
++        args.gid_1p     = ggml_get_op_params_i32(op, 1);
++        args.flags      = (use_map ? 1 : 0) | ((use_map && exp_map->type == GGML_TYPE_I32) ? 2 : 0) |
++                          (has_w ? 4 : 0) | (w_is_3d ? 8 : 0);
++        args.sb1        = base_dn->nb[1] / sizeof(float);
++        args.sb2        = base_dn->nb[2] / sizeof(float);
++        args.sd1        = op->nb[1] / sizeof(float);
++        args.sd2        = op->nb[2] / sizeof(float);
++        args.sx1        = mid_in->nb[1] / sizeof(float);
++        args.sx2        = mid_in->nb[2] / sizeof(float);
++        args.si0        = sel_exps->nb[0] / sizeof(int32_t);
++        args.si1        = sel_exps->nb[1] / sizeof(int32_t);
++        args.sw0        = has_w ? (weights->nb[0] / sizeof(float)) : 0;
++        args.sw1        = has_w ? (weights->nb[1] / sizeof(float)) : 0;
++        args.sw2        = has_w ? (weights->nb[2] / sizeof(float)) : 0;
++
++        auto pipe = ggml_metal_library_get_pipeline_ts_moe_3gear(lib, mode, false, false);
++        ggml_metal_encoder_set_pipeline(enc, pipe);
++        ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(base_dn),  1);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_da),    2);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lr_db),    3);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mid_in),   4);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(sel_exps), 5);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(weights),  6);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(exp_map),  7);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       8);
++        if (has_w) {
++            ggml_metal_encoder_dispatch_threadgroups(enc, 1, n_tok, 1, 256, 1, 1);
++        } else {
++            ggml_metal_encoder_dispatch_threadgroups(enc, 1, k_used, n_tok, 256, 1, 1);
++        }
++        return 1;
++    }
++
+     if (mode == GGML_TS_MOE_3GEAR_SWIGLU_R256) {
+         ggml_tensor * gate_up = op->src[0];
+         const bool has_signs  = (ggml_get_op_params_i32(op, 1) != 0) && (op->src[1] != nullptr);
+diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
+index 77cb35b..da4e5b4 100644
+--- a/ggml/src/ggml-metal/kernels/tritspeed.metal
++++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
+@@ -6518,3 +6518,217 @@ kernel void kernel_ts_svd_eval_survivors_f32(
+         }
+     }
+ }
++
++// ============================================================================
++// Per-expert FP16 low-rank peel/residual sidecar kernels (single-launch TG)
++// ============================================================================
++static inline int32_t ts_metal_peel_resolve_idx(
++        int32_t exp_id,
++        device const void * exp_map,
++        int32_t map_off,
++        int32_t n_exp_map,
++        int32_t flags,
++        int32_t gid_1p,
++        int32_t e_lr) {
++    if (exp_id < 0) return -1;
++    if ((flags & 1) == 0) {
++        return (exp_id < e_lr) ? exp_id : -1;
++    }
++    if (exp_id >= n_exp_map) return -1;
++    if ((flags & 2) != 0) {
++        const int32_t raw = ((device const int32_t *)exp_map)[map_off + exp_id];
++        if (raw < 0) return -1;
++        const uint32_t code = uint32_t(raw);
++        const int32_t gid = int32_t((code >> 24) & 0x7u);
++        const int32_t loc = int32_t(code & 0x00FFFFFFu);
++        return (loc != 0x00FFFFFF && gid == gid_1p && loc < e_lr) ? loc : -1;
++    } else {
++        const int16_t raw = ((device const int16_t *)exp_map)[map_off + exp_id];
++        if (raw < 0) return -1;
++        const uint16_t code = uint16_t(raw);
++        const int32_t gid = int32_t((code >> 12) & 0x7u);
++        const int32_t loc = int32_t(code & 0xFFFu);
++        return (loc != 0xFFF && gid == gid_1p && loc < e_lr) ? loc : -1;
++    }
++}
++
++kernel void kernel_ts_peel_gu_add_f32(
++        constant ggml_metal_kargs_ts_peel & args,
++        device const float * base_gu,
++        device const half  * lr_ga,
++        device const half  * lr_gb,
++        device const half  * lr_ua,
++        device const half  * lr_ub,
++        device const float * x_in,
++        device const int32_t * sel_exps,
++        device const void  * exp_map,
++        device       float * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tpitg[[thread_index_in_threadgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]]) {
++    threadgroup float   s_z[64];
++    threadgroup int32_t s_lr_idx;
++
++    const int64_t slot = int64_t(tgpig.y);
++    const int64_t tok  = int64_t(tgpig.z);
++    if (slot >= args.k_used || tok >= args.n_tok) return;
++
++    if (tpitg == 0) {
++        const int32_t exp_id = sel_exps[size_t(slot) * args.si0 + size_t(tok) * args.si1];
++        s_lr_idx = ts_metal_peel_resolve_idx(exp_id, exp_map, 0, args.n_exp_map, args.flags, args.gid_1p, args.e_lr);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int32_t lr_idx = s_lr_idx;
++    const int64_t r      = args.r;
++    const int64_t n_ff   = args.n_out;
++    const int64_t k_in   = args.k_in;
++
++    if (lr_idx >= 0) {
++        device const float * x_vec = (args.x_is_3d != 0)
++            ? (x_in + size_t(slot % args.x_ne1) * args.sx1 + size_t(tok) * args.sx2)
++            : (x_in + size_t(tok) * args.sx1);
++        const int64_t total_z = 2 * r;
++        for (int64_t zi = int64_t(sgitg); zi < total_z; zi += 8) {
++            const int64_t proj = zi / r;
++            const int64_t j    = zi - proj * r;
++            device const half * a_row = (proj == 0 ? lr_ga : lr_ua) + (size_t(lr_idx) * size_t(r) + size_t(j)) * size_t(k_in);
++            float acc = 0.0f;
++            for (int64_t k = int64_t(tiisg); k < k_in; k += 32) {
++                acc = fma(float(a_row[k]), x_vec[k], acc);
++            }
++            acc = simd_sum(acc);
++            if (tiisg == 0) {
++                s_z[zi] = acc;
++            }
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const float * b_ptr = base_gu + size_t(slot) * args.sb1 + size_t(tok) * args.sb2;
++    device       float * d_ptr = dst     + size_t(slot) * args.sd1 + size_t(tok) * args.sd2;
++    for (int64_t row = int64_t(tpitg); row < 2 * n_ff; row += 256) {
++        float val = b_ptr[row];
++        if (lr_idx >= 0) {
++            const int64_t proj = (row >= n_ff) ? 1 : 0;
++            const int64_t lrow = (row >= n_ff) ? (row - n_ff) : row;
++            device const half * b_row = (proj == 0 ? lr_gb : lr_ub) + (size_t(lr_idx) * size_t(n_ff) + size_t(lrow)) * size_t(r);
++            for (int64_t j = 0; j < r; ++j) {
++                val = fma(float(b_row[j]), s_z[proj * r + j], val);
++            }
++        }
++        d_ptr[row] = val;
++    }
++}
++
++kernel void kernel_ts_peel_down_add_f32(
++        constant ggml_metal_kargs_ts_peel & args,
++        device const float * base_dn,
++        device const half  * lr_da,
++        device const half  * lr_db,
++        device const float * mid_in,
++        device const int32_t * sel_exps,
++        device const float * weights,
++        device const void  * exp_map,
++        device       float * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tpitg[[thread_index_in_threadgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]]) {
++    threadgroup int32_t s_idx[32];
++    threadgroup float   s_z[512];
++
++    const bool has_w = ((args.flags & 4) != 0);
++    const int64_t r     = args.r;
++    const int64_t k_in  = args.k_in;
++    const int64_t d_out = args.n_out;
++
++    if (has_w) {
++        const int64_t tok = int64_t(tgpig.y);
++        if (tok >= args.n_tok) return;
++        const int64_t k_used = args.k_used;
++        if (int64_t(tpitg) < k_used) {
++            const int32_t exp_id = sel_exps[size_t(tpitg) * args.si0 + size_t(tok) * args.si1];
++            s_idx[tpitg] = ts_metal_peel_resolve_idx(exp_id, exp_map, args.dn_map_off, args.n_exp_map, args.flags, args.gid_1p, args.e_lr);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const int64_t total_z = k_used * r;
++        for (int64_t zi = int64_t(sgitg); zi < total_z; zi += 8) {
++            const int64_t slot   = zi / r;
++            const int64_t j      = zi - slot * r;
++            const int32_t lr_idx = s_idx[slot];
++            float acc = 0.0f;
++            if (lr_idx >= 0) {
++                device const half  * a_row = lr_da  + (size_t(lr_idx) * size_t(r) + size_t(j)) * size_t(k_in);
++                device const float * m_vec = mid_in + size_t(slot) * args.sx1 + size_t(tok) * args.sx2;
++                for (int64_t k = int64_t(tiisg); k < k_in; k += 32) {
++                    acc = fma(float(a_row[k]), m_vec[k], acc);
++                }
++                acc = simd_sum(acc);
++                if (tiisg == 0) {
++                    const float w_s = ((args.flags & 8) != 0)
++                        ? weights[size_t(slot) * args.sw1 + size_t(tok) * args.sw2]
++                        : weights[size_t(slot) * args.sw0 + size_t(tok) * args.sw1];
++                    s_z[zi] = acc * w_s;
++                }
++            } else if (tiisg == 0) {
++                s_z[zi] = 0.0f;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        device const float * b_ptr = base_dn + size_t(tok) * args.sb1;
++        device       float * d_ptr = dst     + size_t(tok) * args.sd1;
++        for (int64_t row = int64_t(tpitg); row < d_out; row += 256) {
++            float acc = b_ptr[row];
++            for (int64_t slot = 0; slot < k_used; ++slot) {
++                const int32_t lr_idx = s_idx[slot];
++                if (lr_idx < 0) continue;
++                device const half * b_row = lr_db + (size_t(lr_idx) * size_t(d_out) + size_t(row)) * size_t(r);
++                for (int64_t j = 0; j < r; ++j) {
++                    acc = fma(float(b_row[j]), s_z[slot * r + j], acc);
++                }
++            }
++            d_ptr[row] = acc;
++        }
++    } else {
++        const int64_t slot = int64_t(tgpig.y);
++        const int64_t tok  = int64_t(tgpig.z);
++        if (slot >= args.k_used || tok >= args.n_tok) return;
++        if (tpitg == 0) {
++            const int32_t exp_id = sel_exps[size_t(slot) * args.si0 + size_t(tok) * args.si1];
++            s_idx[0] = ts_metal_peel_resolve_idx(exp_id, exp_map, args.dn_map_off, args.n_exp_map, args.flags, args.gid_1p, args.e_lr);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const int32_t lr_idx = s_idx[0];
++        if (lr_idx >= 0) {
++            device const float * m_vec = mid_in + size_t(slot) * args.sx1 + size_t(tok) * args.sx2;
++            for (int64_t j = int64_t(sgitg); j < r; j += 8) {
++                device const half * a_row = lr_da + (size_t(lr_idx) * size_t(r) + size_t(j)) * size_t(k_in);
++                float acc = 0.0f;
++                for (int64_t k = int64_t(tiisg); k < k_in; k += 32) {
++                    acc = fma(float(a_row[k]), m_vec[k], acc);
++                }
++                acc = simd_sum(acc);
++                if (tiisg == 0) s_z[j] = acc;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        device const float * b_ptr = base_dn + size_t(slot) * args.sb1 + size_t(tok) * args.sb2;
++        device       float * d_ptr = dst     + size_t(slot) * args.sd1 + size_t(tok) * args.sd2;
++        for (int64_t row = int64_t(tpitg); row < d_out; row += 256) {
++            float acc = b_ptr[row];
++            if (lr_idx >= 0) {
++                device const half * b_row = lr_db + (size_t(lr_idx) * size_t(d_out) + size_t(row)) * size_t(r);
++                for (int64_t j = 0; j < r; ++j) {
++                    acc = fma(float(b_row[j]), s_z[j], acc);
++                }
++            }
++            d_ptr[row] = acc;
++        }
++    }
++}
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index d1f98ee..2391990 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7195,6 +7195,103 @@ struct ggml_tensor * ggml_ts_moe_3gear_fused_t1_ex(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_ts_moe_3gear_peel_gu_add(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * base_gu,
++        struct ggml_tensor  * lr_gate_a,
++        struct ggml_tensor  * lr_gate_b,
++        struct ggml_tensor  * lr_up_a,
++        struct ggml_tensor  * lr_up_b,
++        struct ggml_tensor  * x_in,
++        struct ggml_tensor  * sel_exps,
++        struct ggml_tensor  * exp_map,
++        int32_t               gid_1p) {
++    GGML_ASSERT(base_gu != NULL && base_gu->type == GGML_TYPE_F32);
++    GGML_ASSERT(lr_gate_a != NULL && lr_gate_b != NULL && lr_up_a != NULL && lr_up_b != NULL);
++    GGML_ASSERT(lr_gate_a->type == GGML_TYPE_F16 && lr_gate_b->type == GGML_TYPE_F16);
++    GGML_ASSERT(lr_up_a->type   == GGML_TYPE_F16 && lr_up_b->type   == GGML_TYPE_F16);
++    GGML_ASSERT(x_in != NULL && x_in->type == GGML_TYPE_F32);
++    GGML_ASSERT(sel_exps != NULL && sel_exps->type == GGML_TYPE_I32);
++    const int64_t n_ff = base_gu->ne[0] / 2;
++    const int64_t r    = lr_gate_a->ne[1];
++    GGML_ASSERT(base_gu->ne[0] == 2 * n_ff && r > 0);
++    GGML_ASSERT(lr_gate_a->ne[0] == x_in->ne[0] && lr_up_a->ne[0] == x_in->ne[0]);
++    GGML_ASSERT(lr_gate_b->ne[0] == r && lr_gate_b->ne[1] == n_ff);
++    GGML_ASSERT(lr_up_a->ne[1]   == r && lr_up_b->ne[0] == r && lr_up_b->ne[1] == n_ff);
++    GGML_ASSERT(lr_gate_a->ne[2] == lr_gate_b->ne[2] && lr_up_a->ne[2] == lr_gate_a->ne[2] && lr_up_b->ne[2] == lr_gate_a->ne[2]);
++    GGML_ASSERT(base_gu->ne[1] == sel_exps->ne[0] && base_gu->ne[2] == sel_exps->ne[1]);
++    if (exp_map != NULL) {
++        GGML_ASSERT((exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && exp_map->ne[1] >= 2);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(
++        ctx, GGML_TYPE_F32, base_gu->ne[0], base_gu->ne[1], base_gu->ne[2], base_gu->ne[3]);
++    result->op     = GGML_OP_TS_MOE_3GEAR;
++    result->src[0] = base_gu;
++    result->src[1] = lr_gate_a;
++    result->src[2] = lr_gate_b;
++    result->src[3] = lr_up_a;
++    result->src[4] = lr_up_b;
++    result->src[5] = x_in;
++    result->src[6] = sel_exps;
++    result->src[7] = exp_map;
++
++    ggml_set_op_params_i32(result, 0, GGML_TS_MOE_3GEAR_PEEL_GU_ADD);
++    ggml_set_op_params_i32(result, 1, gid_1p);
++    ggml_set_op_params_i32(result, 2, exp_map != NULL ? 1 : 0);
++
++    return result;
++}
++
++struct ggml_tensor * ggml_ts_moe_3gear_peel_down_add(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * base_dn,
++        struct ggml_tensor  * lr_down_a,
++        struct ggml_tensor  * lr_down_b,
++        struct ggml_tensor  * mid_in,
++        struct ggml_tensor  * sel_exps,
++        struct ggml_tensor  * weights,
++        struct ggml_tensor  * exp_map,
++        int32_t               gid_1p) {
++    GGML_ASSERT(base_dn != NULL && base_dn->type == GGML_TYPE_F32);
++    GGML_ASSERT(lr_down_a != NULL && lr_down_b != NULL);
++    GGML_ASSERT(lr_down_a->type == GGML_TYPE_F16 && lr_down_b->type == GGML_TYPE_F16);
++    GGML_ASSERT(mid_in != NULL && mid_in->type == GGML_TYPE_F32);
++    GGML_ASSERT(sel_exps != NULL && sel_exps->type == GGML_TYPE_I32);
++    const int64_t r = lr_down_a->ne[1];
++    GGML_ASSERT(r > 0 && lr_down_a->ne[0] == mid_in->ne[0]);
++    GGML_ASSERT(lr_down_b->ne[0] == r && lr_down_b->ne[1] == base_dn->ne[0]);
++    GGML_ASSERT(lr_down_a->ne[2] == lr_down_b->ne[2]);
++    GGML_ASSERT(mid_in->ne[1] == sel_exps->ne[0] && mid_in->ne[2] == sel_exps->ne[1]);
++    if (weights != NULL) {
++        GGML_ASSERT(weights->type == GGML_TYPE_F32);
++        GGML_ASSERT(base_dn->ne[1] == sel_exps->ne[1]);
++    } else {
++        GGML_ASSERT(base_dn->ne[1] == sel_exps->ne[0] && base_dn->ne[2] == sel_exps->ne[1]);
++    }
++    if (exp_map != NULL) {
++        GGML_ASSERT((exp_map->type == GGML_TYPE_I16 || exp_map->type == GGML_TYPE_I32) && exp_map->ne[1] >= 2);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(
++        ctx, GGML_TYPE_F32, base_dn->ne[0], base_dn->ne[1], base_dn->ne[2], base_dn->ne[3]);
++    result->op     = GGML_OP_TS_MOE_3GEAR;
++    result->src[0] = base_dn;
++    result->src[1] = lr_down_a;
++    result->src[2] = lr_down_b;
++    result->src[3] = mid_in;
++    result->src[4] = sel_exps;
++    result->src[5] = weights;
++    result->src[6] = exp_map;
++
++    ggml_set_op_params_i32(result, 0, GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD);
++    ggml_set_op_params_i32(result, 1, gid_1p);
++    ggml_set_op_params_i32(result, 2, exp_map != NULL ? 1 : 0);
++    ggml_set_op_params_i32(result, 3, weights != NULL ? 1 : 0);
++
++    return result;
++}
++
+ struct ggml_tensor * ggml_ts_svd_lmhead(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * w_exact,
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index f3382fc..7ff3e53 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -972,6 +972,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
+     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
+     { LLM_TENSOR_FFN_EXP_MAP,                            "blk.%d.ffn_exp_map" },
++    { LLM_TENSOR_FFN_GATE_EXPS_LR_A,                     "blk.%d.ffn_gate_exps_lr_a" },
++    { LLM_TENSOR_FFN_GATE_EXPS_LR_B,                     "blk.%d.ffn_gate_exps_lr_b" },
++    { LLM_TENSOR_FFN_UP_EXPS_LR_A,                       "blk.%d.ffn_up_exps_lr_a" },
++    { LLM_TENSOR_FFN_UP_EXPS_LR_B,                       "blk.%d.ffn_up_exps_lr_b" },
++    { LLM_TENSOR_FFN_DOWN_EXPS_LR_A,                     "blk.%d.ffn_down_exps_lr_a" },
++    { LLM_TENSOR_FFN_DOWN_EXPS_LR_B,                     "blk.%d.ffn_down_exps_lr_b" },
+     { LLM_TENSOR_TS_ROT_IN_SIGNS,                        "tritspeed.rot_in_signs" },
+     { LLM_TENSOR_TS_ROT_MID_SIGNS,                       "tritspeed.rot_mid_signs" },
+     { LLM_TENSOR_TS_PLE_ROT_BASIS,                       "tritspeed.ple_rot_basis" },
+@@ -1421,6 +1427,12 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_FFN_EXP_MAP,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_GATE_EXPS_LR_A,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GATE_EXPS_LR_B,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_UP_EXPS_LR_A,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_UP_EXPS_LR_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_DOWN_EXPS_LR_A,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_DOWN_EXPS_LR_B,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_TS_ROT_IN_SIGNS,            {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+     {LLM_TENSOR_TS_ROT_MID_SIGNS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+     {LLM_TENSOR_TS_PLE_ROT_BASIS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 6b5e97f..2c96d9a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -976,6 +976,12 @@ enum llm_tensor {
+     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
+     // TritSpeed v2 tensors
+     LLM_TENSOR_FFN_EXP_MAP,
++    LLM_TENSOR_FFN_GATE_EXPS_LR_A,
++    LLM_TENSOR_FFN_GATE_EXPS_LR_B,
++    LLM_TENSOR_FFN_UP_EXPS_LR_A,
++    LLM_TENSOR_FFN_UP_EXPS_LR_B,
++    LLM_TENSOR_FFN_DOWN_EXPS_LR_A,
++    LLM_TENSOR_FFN_DOWN_EXPS_LR_B,
+     LLM_TENSOR_TS_ROT_IN_SIGNS,
+     LLM_TENSOR_TS_ROT_MID_SIGNS,
+     LLM_TENSOR_TS_PLE_ROT_BASIS,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 043bcad..a02da9c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2922,11 +2922,17 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     const int64_t n_exp_used   = selected_experts->ne[0];
+     const float   swiglu_limit = opts.swiglu_limit;
+ 
++    const bool has_peel_gu = (layer.ffn_gate_exps_lr_a != nullptr && layer.ffn_gate_exps_lr_b != nullptr &&
++                              layer.ffn_up_exps_lr_a   != nullptr && layer.ffn_up_exps_lr_b   != nullptr);
++    const bool has_peel_dn = (layer.ffn_down_exps_lr_a != nullptr && layer.ffn_down_exps_lr_b != nullptr);
++    const bool has_peel    = has_peel_gu || has_peel_dn;
++
+     // Legacy single-threaded CPU custom op: ONLY when explicitly opted in via TRITSPEED_LEGACY_CPU_COLD_OP=1
+-    // (disabled when --heretic-edit is active so runtime directional edits are never silently bypassed)
++    // (disabled when --heretic-edit or peel sidecars are active so runtime edits are never silently bypassed)
+     const bool use_legacy_cold_op =
+             model.ts.legacy_cpu_cold_op &&
+             model.ts.heretic == nullptr &&
++            !has_peel &&
+             model.ts_residency == nullptr &&
+             model.ts.cold_moe_enabled &&
+             (size_t) il < model.ts.cold_moe_layer_flags.size() &&
+@@ -3197,6 +3203,128 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     const llama_ts_heretic_layer_tensors * heretic_hl =
+         (model.ts.heretic != nullptr) ? model.ts.heretic->layer_for(il) : nullptr;
+ 
++    ggml_backend_dev_t peel_dev = nullptr;
++    if (has_peel) {
++        peel_dev = ggml_backend_buft_get_device(layer_buft);
++        if (peel_dev == nullptr && ggml_backend_buft_is_host(layer_buft)) {
++            peel_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        }
++    }
++
++    auto apply_peel_gu = [&](ggml_tensor * base_gu, ggml_tensor * x_gu) -> ggml_tensor * {
++        if (!has_peel_gu) return base_gu;
++        const bool is_1p_packed = (layer.ffn_gate_exps_lr_a->ne[2] < (int64_t) hparams.n_expert);
++        ggml_tensor * pmap = is_1p_packed ? exp_map_dev : nullptr;
++        ggml_tensor * base_c = ggml_is_contiguous(base_gu) ? base_gu : ggml_cont(ctx0, base_gu);
++        ggml_tensor * x_c    = ggml_is_contiguous(x_gu)    ? x_gu    : ggml_cont(ctx0, x_gu);
++        bool use_native = (peel_dev == nullptr || layer.ffn_gate_exps_lr_a->buffer == nullptr);
++        if (!use_native) {
++            ggml_tensor probe = {};
++            probe.type = GGML_TYPE_F32;
++            probe.op   = GGML_OP_TS_MOE_3GEAR;
++            probe.ne[0] = base_c->ne[0];
++            probe.ne[1] = base_c->ne[1];
++            probe.ne[2] = base_c->ne[2];
++            probe.ne[3] = 1;
++            probe.src[0] = base_c;
++            probe.src[1] = layer.ffn_gate_exps_lr_a;
++            probe.src[2] = layer.ffn_gate_exps_lr_b;
++            probe.src[3] = layer.ffn_up_exps_lr_a;
++            probe.src[4] = layer.ffn_up_exps_lr_b;
++            probe.src[5] = x_c;
++            probe.src[6] = sel_cont;
++            probe.src[7] = pmap;
++            probe.op_params[0] = GGML_TS_MOE_3GEAR_PEEL_GU_ADD;
++            probe.op_params[1] = gid_tq1;
++            probe.op_params[2] = pmap != nullptr ? 1 : 0;
++            use_native = ggml_backend_dev_supports_op(peel_dev, &probe);
++        }
++        if (use_native) {
++            ggml_tensor * out = ggml_ts_moe_3gear_peel_gu_add(
++                ctx0, base_c,
++                layer.ffn_gate_exps_lr_a, layer.ffn_gate_exps_lr_b,
++                layer.ffn_up_exps_lr_a,   layer.ffn_up_exps_lr_b,
++                x_c, sel_cont, pmap, gid_tq1);
++            cb(out, "ffn_moe_gate_up_peel", il);
++            return out;
++        }
++        // Generic backend fallback via mul_mat_id (full E_lr == n_expert or local 1p ids)
++        ggml_tensor * ids_lr = sel_cont;
++        if (is_1p_packed) {
++            GGML_ASSERT(layer.ffn_exp_map_gu_i32[0] != nullptr);
++            ggml_tensor * fl = ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
++            ids_lr = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_gu_i32[0], fl), n_exp_used, n_tokens_cur);
++        }
++        ggml_tensor * zg = ggml_mul_mat_id(ctx0, layer.ffn_gate_exps_lr_a, x_c, ids_lr);
++        ggml_tensor * dg = ggml_mul_mat_id(ctx0, layer.ffn_gate_exps_lr_b, zg,  ids_lr);
++        ggml_tensor * zu = ggml_mul_mat_id(ctx0, layer.ffn_up_exps_lr_a,   x_c, ids_lr);
++        ggml_tensor * du = ggml_mul_mat_id(ctx0, layer.ffn_up_exps_lr_b,   zu,  ids_lr);
++        ggml_tensor * dgu = ggml_concat(ctx0, dg, du, 0);
++        ggml_tensor * out = ggml_add(ctx0, base_c, dgu);
++        cb(out, "ffn_moe_gate_up_peel", il);
++        return out;
++    };
++
++    auto apply_peel_down = [&](ggml_tensor * base_dn, ggml_tensor * x_dn, ggml_tensor * w_opt) -> ggml_tensor * {
++        if (!has_peel_dn) return base_dn;
++        const bool is_1p_packed = (layer.ffn_down_exps_lr_a->ne[2] < (int64_t) hparams.n_expert);
++        ggml_tensor * pmap   = is_1p_packed ? exp_map_dev : nullptr;
++        ggml_tensor * base_c = ggml_is_contiguous(base_dn) ? base_dn : ggml_cont(ctx0, base_dn);
++        ggml_tensor * x_c    = ggml_is_contiguous(x_dn)    ? x_dn    : ggml_cont(ctx0, x_dn);
++        ggml_tensor * w_c    = (w_opt != nullptr) ? (ggml_is_contiguous(w_opt) ? w_opt : ggml_cont(ctx0, w_opt)) : nullptr;
++        bool use_native = (peel_dev == nullptr || layer.ffn_down_exps_lr_a->buffer == nullptr);
++        if (!use_native) {
++            ggml_tensor probe = {};
++            probe.type = GGML_TYPE_F32;
++            probe.op   = GGML_OP_TS_MOE_3GEAR;
++            probe.ne[0] = base_c->ne[0];
++            probe.ne[1] = base_c->ne[1];
++            probe.ne[2] = base_c->ne[2];
++            probe.ne[3] = 1;
++            probe.src[0] = base_c;
++            probe.src[1] = layer.ffn_down_exps_lr_a;
++            probe.src[2] = layer.ffn_down_exps_lr_b;
++            probe.src[3] = x_c;
++            probe.src[4] = sel_cont;
++            probe.src[5] = w_c;
++            probe.src[6] = pmap;
++            probe.op_params[0] = GGML_TS_MOE_3GEAR_PEEL_DOWN_ADD;
++            probe.op_params[1] = gid_tq1;
++            probe.op_params[2] = pmap != nullptr ? 1 : 0;
++            probe.op_params[3] = w_c != nullptr ? 1 : 0;
++            use_native = ggml_backend_dev_supports_op(peel_dev, &probe);
++        }
++        if (use_native) {
++            ggml_tensor * out = ggml_ts_moe_3gear_peel_down_add(
++                ctx0, base_c,
++                layer.ffn_down_exps_lr_a, layer.ffn_down_exps_lr_b,
++                x_c, sel_cont, w_c, pmap, gid_tq1);
++            cb(out, "ffn_moe_down_peel", il);
++            return out;
++        }
++        ggml_tensor * ids_lr = sel_cont;
++        if (is_1p_packed) {
++            GGML_ASSERT(layer.ffn_exp_map_dn_i32[0] != nullptr);
++            ggml_tensor * fl = ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
++            ids_lr = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[0], fl), n_exp_used, n_tokens_cur);
++        }
++        ggml_tensor * zd = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_lr_a, x_c, ids_lr);
++        ggml_tensor * dd = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_lr_b, zd,  ids_lr);
++        if (w_c == nullptr) {
++            ggml_tensor * out = ggml_add(ctx0, base_c, dd);
++            cb(out, "ffn_moe_down_peel", il);
++            return out;
++        }
++        dd = ggml_mul(ctx0, dd, w_c);
++        ggml_tensor * red = ggml_view_2d(ctx0, dd, n_embd_cur, n_tokens_cur, dd->nb[2], 0);
++        for (int64_t k = 1; k < n_exp_used; ++k) {
++            red = ggml_add(ctx0, red, ggml_view_2d(ctx0, dd, n_embd_cur, n_tokens_cur, dd->nb[2], k * dd->nb[1]));
++        }
++        ggml_tensor * out = ggml_add(ctx0, base_c, red);
++        cb(out, "ffn_moe_down_peel", il);
++        return out;
++    };
++
+     auto make_split_ids = [&](int half, int g, int32_t n_pin, int is_arena) -> ggml_tensor * {
+         auto uctx = std::make_unique<llm_graph_result::ts_unfused_split_op_ctx>();
+         uctx->half       = half;
+@@ -3219,6 +3347,7 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         if (ggml_ts_get_cuda_fused_moe() != 0 &&
+             n_tokens_cur == 1 &&
+             heretic_hl == nullptr &&
++            !has_peel &&
+             exp_map_dev->ne[1] == 2 &&
+             w_gu_any->buffer != nullptr &&
+             layer.ffn_gate_up_exps_ts[2] == nullptr &&
+@@ -3314,16 +3443,24 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             arena_gu[0], arena_gu[1], arena_gu[2],
+             n_pinned_gu[0], n_pinned_gu[1], n_pinned_gu[2]);
+         cb(gate_up, "ffn_moe_gate_up", il);
++        if (has_peel_gu) {
++            ggml_tensor * x_peel_gu = model.ts.peel_rotated
++                ? cur_rot_c
++                : ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_cur, 1, n_tokens_cur);
++            gate_up = apply_peel_gu(gate_up, x_peel_gu);
++        }
+ 
+         const int64_t n_ff_e = gate_up->ne[0] / 2;
++        ggml_tensor * mid_unrot = nullptr;
+         ggml_tensor * mid_rot = nullptr;
+         const bool need_pre_rot_col_scale = (heretic_hl != nullptr && heretic_hl->moe_col_scale != nullptr);
++        const bool need_unrot_mid = has_peel_dn && !model.ts.peel_rotated;
+         if (!model.ts.rot_mid_signs_f32.empty()) {
+             auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
+             ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
+                 ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
+             GGML_ASSERT(rot_mid_s != nullptr);
+-            bool use_swiglu_r256 = !need_pre_rot_col_scale &&
++            bool use_swiglu_r256 = !need_pre_rot_col_scale && !need_unrot_mid &&
+                                    (rot_mid_s->ne[0] == 128 || rot_mid_s->ne[0] == 256 || rot_mid_s->ne[0] == 512) &&
+                                    (n_ff_e % rot_mid_s->ne[0] == 0);
+             if (use_swiglu_r256 && rot_mid_s->ne[0] == 128 && w_gu_any->buffer != nullptr) {
+@@ -3358,6 +3495,7 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 if (need_pre_rot_col_scale) {
+                     mid = build_heretic_moe_pre_rot(mid, sel_cont, il);
+                 }
++                mid_unrot = mid;
+                 const int64_t rdim = rot_mid_s->ne[0];
+                 GGML_ASSERT(n_ff_e % rdim == 0);
+                 ggml_tensor * x = ggml_is_contiguous(mid) ? mid : ggml_cont(ctx0, mid);
+@@ -3372,9 +3510,11 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             if (need_pre_rot_col_scale) {
+                 mid_rot = build_heretic_moe_pre_rot(mid_rot, sel_cont, il);
+             }
++            mid_unrot = mid_rot;
+         }
+ 
+         ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
++        ggml_tensor * x_peel_dn = (has_peel_dn && !model.ts.peel_rotated && mid_unrot != nullptr) ? mid_unrot : mid_rot_c;
+         if (heretic_hl == nullptr) {
+             ggml_tensor * moe_out = ggml_ts_moe_3gear_down_reduce_ex(
+                 ctx0,
+@@ -3388,6 +3528,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 gid_tq1, gid_g1, gid_lm16,
+                 arena_dn[0], arena_dn[1], arena_dn[2],
+                 n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
++            if (has_peel_dn) {
++                moe_out = apply_peel_down(moe_out, x_peel_dn, wgt_c);
++            }
+             cb(moe_out, "ffn_moe_out", il);
+             return moe_out;
+         }
+@@ -3419,6 +3562,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 }
+             }
+             GGML_ASSERT(experts != nullptr);
++            if (has_peel_dn) {
++                experts = apply_peel_down(experts, x_peel_dn, nullptr);
++            }
+             cb(experts, "ffn_moe_down", il);
+             ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, wgt_c, il);
+             cb(moe_out, "ffn_moe_out", il);
+@@ -3435,6 +3581,10 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                 ctx0, layer.ffn_down_exps_ts[0], layer.ffn_down_exps_ts[1], layer.ffn_down_exps_ts[2],
+                 exp_map_dev, mid_rot_c, sel_cont, wgt_alpha, gid_tq1, gid_g1, gid_lm16,
+                 arena_dn[0], arena_dn[1], arena_dn[2], n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
++            if (has_peel_dn) {
++                s0 = apply_peel_down(s0, x_peel_dn, wgt_c);
++                s1 = apply_peel_down(s1, x_peel_dn, wgt_alpha);
++            }
+             ggml_tensor * coeff = ggml_mul_mat(ctx0, heretic_hl->u_d_r, s1);
+             ggml_tensor * proj  = ggml_mul_mat(ctx0, heretic_hl->u_r_d, coeff);
+             if (model.ts.heretic->scale != 1.0f) {
+@@ -3475,6 +3625,12 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     }
+     GGML_ASSERT(gate_up != nullptr);
+     cb(gate_up, "ffn_moe_gate_up", il);
++    if (has_peel_gu) {
++        ggml_tensor * x_peel_gu = model.ts.peel_rotated
++            ? cur_rot
++            : ggml_reshape_3d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_cur, 1, n_tokens_cur);
++        gate_up = apply_peel_gu(gate_up, x_peel_gu);
++    }
+ 
+     const int64_t n_ff_e = gate_up->ne[0] / 2;
+     ggml_tensor * mid = apply_swiglu_unfused(gate_up);
+@@ -3522,6 +3678,10 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         }
+     }
+     GGML_ASSERT(experts != nullptr);
++    if (has_peel_dn) {
++        ggml_tensor * x_peel_dn = model.ts.peel_rotated ? mid_rot : mid;
++        experts = apply_peel_down(experts, x_peel_dn, nullptr);
++    }
+     cb(experts, "ffn_moe_down", il);
+     if (heretic_hl != nullptr) {
+         ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, weights, il);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 08694e3..68a7cea 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3302,6 +3302,40 @@ void llama_model_base::load_hparams_tritspeed(llama_model_loader & ml) {
+     get_str_opt("tritspeed.ple_rot_mode",   ts.ple_rot_mode);
+     get_str_opt("tritspeed.ple_rot_sha256", ts.ple_rot_sha256);
+ 
++    // Optional per-expert low-rank peel/residual sidecar metadata (tritspeed.peel.*)
++    {
++        const int pr_idx = gguf_find_key(ctx, "tritspeed.peel.rank");
++        if (pr_idx >= 0) {
++            const enum gguf_type kt = gguf_get_kv_type(ctx, pr_idx);
++            if (kt == GGUF_TYPE_ARRAY) {
++                const enum gguf_type et = gguf_get_arr_type(ctx, pr_idx);
++                const size_t n = gguf_get_arr_n(ctx, pr_idx);
++                ts.peel_ranks.resize(n, 0);
++                if (et == GGUF_TYPE_INT32) {
++                    const int32_t * d = (const int32_t *) gguf_get_arr_data(ctx, pr_idx);
++                    for (size_t i = 0; i < n; ++i) ts.peel_ranks[i] = d[i];
++                } else if (et == GGUF_TYPE_UINT32) {
++                    const uint32_t * d = (const uint32_t *) gguf_get_arr_data(ctx, pr_idx);
++                    for (size_t i = 0; i < n; ++i) ts.peel_ranks[i] = (int32_t) d[i];
++                } else {
++                    throw std::runtime_error("tritspeed.peel.rank array must be INT32 or UINT32");
++                }
++            } else if (kt == GGUF_TYPE_INT32) {
++                ts.peel_ranks.assign(hparams.n_layer(), gguf_get_val_i32(ctx, pr_idx));
++            } else if (kt == GGUF_TYPE_UINT32) {
++                ts.peel_ranks.assign(hparams.n_layer(), (int32_t) gguf_get_val_u32(ctx, pr_idx));
++            }
++        }
++        const int rot_idx = gguf_find_key(ctx, "tritspeed.peel.rotated");
++        if (rot_idx >= 0 && gguf_get_kv_type(ctx, rot_idx) == GGUF_TYPE_BOOL) {
++            ts.peel_rotated = gguf_get_val_bool(ctx, rot_idx);
++        }
++        const int p1_idx = gguf_find_key(ctx, "tritspeed.peel.1p_only");
++        if (p1_idx >= 0 && gguf_get_kv_type(ctx, p1_idx) == GGUF_TYPE_BOOL) {
++            ts.peel_1p_only = gguf_get_val_bool(ctx, p1_idx);
++        }
++    }
++
+     std::string gear_ids_json;
+     if (get_str_opt("tritspeed.exp_map_gear_ids", gear_ids_json)) {
+         ts_parse_exp_map_gear_ids(gear_ids_json, ts.gear_id_to_slot);
+@@ -3987,6 +4021,17 @@ bool llama_model_base::load_ts_split_gear_layer(
+                 create_tensor(tn_dn, { n_ff_exp, n_embd_in, w_dn->tensor->ne[2] }, skip_flags);
+             }
+         }
++        const llm_tensor lr_t[6] = {
++            LLM_TENSOR_FFN_GATE_EXPS_LR_A, LLM_TENSOR_FFN_GATE_EXPS_LR_B,
++            LLM_TENSOR_FFN_UP_EXPS_LR_A,   LLM_TENSOR_FFN_UP_EXPS_LR_B,
++            LLM_TENSOR_FFN_DOWN_EXPS_LR_A, LLM_TENSOR_FFN_DOWN_EXPS_LR_B,
++        };
++        for (int k = 0; k < 6; ++k) {
++            const auto tnm = tn(lr_t[k], il);
++            if (const auto * w_lr = ml.get_weight(tnm.str().c_str())) {
++                create_tensor(tnm, { w_lr->tensor->ne[0], w_lr->tensor->ne[1], w_lr->tensor->ne[2] }, skip_flags);
++            }
++        }
+         return true;
+     }
+ 
+@@ -4099,6 +4144,75 @@ bool llama_model_base::load_ts_split_gear_layer(
+         }
+     }
+ 
++    // Optional per-expert FP16 low-rank peel/residual sidecar tensors (blk.{il}.ffn_{gate,up,down}_exps_lr_{a,b})
++    {
++        const int32_t meta_r = ((size_t) il < ts.peel_ranks.size()) ? ts.peel_ranks[il] : 0;
++        const auto tn_ga = tn(LLM_TENSOR_FFN_GATE_EXPS_LR_A, il);
++        const auto tn_gb = tn(LLM_TENSOR_FFN_GATE_EXPS_LR_B, il);
++        const auto tn_ua = tn(LLM_TENSOR_FFN_UP_EXPS_LR_A,   il);
++        const auto tn_ub = tn(LLM_TENSOR_FFN_UP_EXPS_LR_B,   il);
++        const auto tn_da = tn(LLM_TENSOR_FFN_DOWN_EXPS_LR_A, il);
++        const auto tn_db = tn(LLM_TENSOR_FFN_DOWN_EXPS_LR_B, il);
++
++        const auto * w_ga = ml.get_weight(tn_ga.str().c_str());
++        const auto * w_gb = ml.get_weight(tn_gb.str().c_str());
++        const auto * w_ua = ml.get_weight(tn_ua.str().c_str());
++        const auto * w_ub = ml.get_weight(tn_ub.str().c_str());
++        const auto * w_da = ml.get_weight(tn_da.str().c_str());
++        const auto * w_db = ml.get_weight(tn_db.str().c_str());
++
++        const bool any_gu = (w_ga || w_gb || w_ua || w_ub);
++        const bool any_dn = (w_da || w_db);
++        if (meta_r > 0 && !any_gu && !any_dn && !(flags & TENSOR_SKIP)) {
++            throw std::runtime_error(format(
++                "blk.%d: tritspeed.peel.rank[%d]=%d declared, but no ffn_*_exps_lr_{a,b} tensors found",
++                il, il, meta_r));
++        }
++        if (any_gu) {
++            if (!w_ga || !w_gb || !w_ua || !w_ub) {
++                throw std::runtime_error(format(
++                    "blk.%d: incomplete gate/up peel sidecar tensors (all 4 of gate/up lr_a/lr_b required)", il));
++            }
++            const int64_t r   = w_ga->tensor->ne[1];
++            const int64_t elr = w_ga->tensor->ne[2];
++            if (r <= 0 || (meta_r > 0 && r != meta_r) ||
++                w_ga->tensor->type != GGML_TYPE_F16 || w_gb->tensor->type != GGML_TYPE_F16 ||
++                w_ua->tensor->type != GGML_TYPE_F16 || w_ub->tensor->type != GGML_TYPE_F16 ||
++                w_ga->tensor->ne[0] != n_embd_in || w_ua->tensor->ne[0] != n_embd_in ||
++                w_ua->tensor->ne[1] != r || w_gb->tensor->ne[0] != r || w_gb->tensor->ne[1] != n_ff_exp ||
++                w_ub->tensor->ne[0] != r || w_ub->tensor->ne[1] != n_ff_exp ||
++                w_gb->tensor->ne[2] != elr || w_ua->tensor->ne[2] != elr || w_ub->tensor->ne[2] != elr ||
++                elr <= 0 || elr > n_expert) {
++                throw std::runtime_error(format(
++                    "blk.%d: invalid gate/up peel sidecar tensor shapes or types (r=%" PRId64 ", E_lr=%" PRId64 ")",
++                    il, r, elr));
++            }
++            layer.ffn_gate_exps_lr_a = create_tensor(tn_ga, { n_embd_in, r, elr }, flags);
++            layer.ffn_gate_exps_lr_b = create_tensor(tn_gb, { r, n_ff_exp, elr }, flags);
++            layer.ffn_up_exps_lr_a   = create_tensor(tn_ua, { n_embd_in, r, elr }, flags);
++            layer.ffn_up_exps_lr_b   = create_tensor(tn_ub, { r, n_ff_exp, elr }, flags);
++        }
++        if (any_dn) {
++            if (!w_da || !w_db) {
++                throw std::runtime_error(format(
++                    "blk.%d: incomplete down peel sidecar tensors (both down lr_a and lr_b required)", il));
++            }
++            const int64_t r   = w_da->tensor->ne[1];
++            const int64_t elr = w_da->tensor->ne[2];
++            if (r <= 0 || (meta_r > 0 && r != meta_r) ||
++                w_da->tensor->type != GGML_TYPE_F16 || w_db->tensor->type != GGML_TYPE_F16 ||
++                w_da->tensor->ne[0] != n_ff_exp || w_db->tensor->ne[0] != r ||
++                w_db->tensor->ne[1] != n_embd_in || w_db->tensor->ne[2] != elr ||
++                elr <= 0 || elr > n_expert) {
++                throw std::runtime_error(format(
++                    "blk.%d: invalid down peel sidecar tensor shapes or types (r=%" PRId64 ", E_lr=%" PRId64 ")",
++                    il, r, elr));
++            }
++            layer.ffn_down_exps_lr_a = create_tensor(tn_da, { n_ff_exp, r, elr }, flags);
++            layer.ffn_down_exps_lr_b = create_tensor(tn_db, { r, n_embd_in, elr }, flags);
++        }
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index b36c974..3dc1106 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -387,6 +387,15 @@ struct llama_layer {
+     struct ggml_tensor * ffn_exp_map_dn_i32[3]  = { nullptr, nullptr, nullptr }; // I32 [1, n_expert]
+     bool                 ffn_exp_map_same_gu_dn = true;
+ 
++    // TritSpeed v2 per-expert FP16 low-rank peel/residual sidecars:
++    //   lr_a: F16 [in, r, E_lr], lr_b: F16 [r, out, E_lr] (E_lr == n_expert, or n_ptq1 when peel_1p_only)
++    struct ggml_tensor * ffn_gate_exps_lr_a = nullptr;
++    struct ggml_tensor * ffn_gate_exps_lr_b = nullptr;
++    struct ggml_tensor * ffn_up_exps_lr_a   = nullptr;
++    struct ggml_tensor * ffn_up_exps_lr_b   = nullptr;
++    struct ggml_tensor * ffn_down_exps_lr_a = nullptr;
++    struct ggml_tensor * ffn_down_exps_lr_b = nullptr;
++
+     // ff MoE latent proj
+     struct ggml_tensor * ffn_latent_down = nullptr;
+     struct ggml_tensor * ffn_latent_up   = nullptr;
+@@ -838,6 +847,11 @@ struct llama_tritspeed_v2 {
+     std::string rot_in_sha256;
+     std::string rot_mid_sha256;
+ 
++    // Per-expert low-rank peel/residual sidecar metadata (tritspeed.peel.*)
++    std::vector<int32_t> peel_ranks;        // per-layer rank (0 = absent)
++    bool                 peel_rotated = true;
++    bool                 peel_1p_only = false;
++
+     // 3-bit gear_id from ffn_exp_map -> llama_ts_gear (default: 0=tq1_0, 1=lm9, 2=lm16)
+     int8_t gear_id_to_slot[8] = { 0, 1, 2, -1, -1, -1, -1, -1 };
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9ceed11..6c82a20 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -469,3 +469,4 @@ endif()
+ 
+ llama_build_and_test(test-heretic-edit.cpp  LABEL behavior  LINK llama)
+ target_include_directories(test-heretic-edit PRIVATE ${PROJECT_SOURCE_DIR}/src)
++llama_build_and_test(test-peel-sidecar.cpp  LABEL behavior  LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index c127110..38a1425 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12293,6 +12293,64 @@ static const ggml_type other_types[] = {
+ #endif
+ 
+ // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
++// GGML_OP_TS_MOE_3GEAR peel/residual low-rank sidecar (modes 3 & 4)
++struct test_ts_moe_3gear_peel : public test_case {
++    const bool is_down;
++    const bool reduced;
++    const int64_t D;
++    const int64_t I;
++    const int64_t E;
++    const int64_t K;
++    const int64_t M;
++    const int64_t r;
++
++    std::string vars() override {
++        return VARS_TO_STR8(is_down, reduced, D, I, E, K, M, r);
++    }
++
++    test_ts_moe_3gear_peel(bool is_down, bool reduced, int64_t D, int64_t I, int64_t E, int64_t K, int64_t M, int64_t r)
++        : is_down(is_down), reduced(reduced), D(D), I(I), E(E), K(K), M(M), r(r) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, M);
++        ggml_set_name(sel, "sel_exps");
++        if (!is_down) {
++            ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * I, K, M);
++            ggml_tensor * ga   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, r, E);
++            ggml_tensor * gb   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, I, E);
++            ggml_tensor * ua   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, r, E);
++            ggml_tensor * ub   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, I, E);
++            ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, M);
++            return ggml_ts_moe_3gear_peel_gu_add(ctx, base, ga, gb, ua, ub, x, sel, nullptr, 3);
++        } else {
++            ggml_tensor * base = reduced
++                ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, M)
++                : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, K, M);
++            ggml_tensor * da   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, I, r, E);
++            ggml_tensor * db   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, D, E);
++            ggml_tensor * mid  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, I, K, M);
++            ggml_tensor * w    = reduced ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K, M) : nullptr;
++            return ggml_ts_moe_3gear_peel_down_add(ctx, base, da, db, mid, sel, w, nullptr, 3);
++        }
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 rng(42);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) continue;
++            if (t->type == GGML_TYPE_I32) {
++                std::vector<int32_t> ids((size_t)ggml_nelements(t));
++                for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t)(rng() % (uint32_t)E);
++                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
++            } else {
++                init_tensor_uniform(t, -0.5f, 0.5f);
++            }
++        }
++    }
++
++    double max_nmse_err() override { return 1e-4; }
++};
++
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+     std::default_random_engine rng(0);
+@@ -16128,6 +16186,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    for (int64_t r : { 2, 4, 8 }) {
++        for (int64_t M : { 1, 4, 17 }) {
++            test_cases.emplace_back(new test_ts_moe_3gear_peel(false, false, 256, 128, 16, 8, M, r));
++            test_cases.emplace_back(new test_ts_moe_3gear_peel(true,  true,  256, 128, 16, 8, M, r));
++            test_cases.emplace_back(new test_ts_moe_3gear_peel(true,  false, 256, 128, 16, 8, M, r));
++        }
++    }
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER
+diff --git a/tests/test-peel-sidecar.cpp b/tests/test-peel-sidecar.cpp
+new file mode 100644
+index 0000000..313f02f
+--- /dev/null
++++ b/tests/test-peel-sidecar.cpp
+@@ -0,0 +1,318 @@
++// TritSpeed per-expert FP16 low-rank peel/residual sidecar parity & identity tests.
++// Verifies:
++//   1. Exact parity (< 1e-3 relative) against FP32 dequantized reference `(planes + B @ A) @ x`
++//      across gate, up, and down for ranks r in {2, 3, 4, 8, 16} and batches M in {1, 2, 4, 8, 16, 17, 32}.
++//   2. Full [E, r, in] layout AND 1p-only packed layout (I16 & I32 exp_map, 2p experts untouched).
++//   3. Down reduced mode (weights != NULL -> [D, M]) AND per-slot mode (weights == NULL -> [D, K, M], Heretic path).
++//   4. Exact identity (0.000e+00 max diff) when sidecar weights are zero / absent.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static float rel_l2(const std::vector<float> & got, const std::vector<float> & ref) {
++    double num = 0.0, den = 0.0;
++    for (size_t i = 0; i < got.size(); ++i) {
++        const double d = (double)got[i] - (double)ref[i];
++        num += d * d;
++        den += (double)ref[i] * (double)ref[i];
++    }
++    return (float)std::sqrt(num / std::max(den, 1e-18));
++}
++
++static float max_abs(const std::vector<float> & got, const std::vector<float> & ref) {
++    float m = 0.0f;
++    for (size_t i = 0; i < got.size(); ++i) {
++        const float d = std::fabs(got[i] - ref[i]);
++        if (d > m) m = d;
++    }
++    return m;
++}
++
++static bool test_peel_gu_and_down(
++        ggml_backend_t backend,
++        int64_t D,
++        int64_t I,
++        int64_t E,
++        int64_t K,
++        int64_t M,
++        int64_t r,
++        bool    is_1p_only,
++        bool    use_i32_map,
++        bool    down_reduced,
++        bool    zero_sidecar,
++        uint32_t seed) {
++    std::mt19937 rng(seed);
++    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
++    std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
++
++    const int32_t gid_1p = 3;
++    const int32_t gid_2p = 4;
++
++    // Assign half experts to 1p (gid_1p) and half to 2p (gid_2p)
++    std::vector<int32_t> exp_to_1p_slot((size_t)E, -1);
++    int64_t n_1p = 0;
++    for (int64_t e = 0; e < E; ++e) {
++        if ((e % 2) == 0) {
++            exp_to_1p_slot[(size_t)e] = (int32_t)n_1p++;
++        }
++    }
++    const int64_t E_lr = is_1p_only ? n_1p : E;
++
++    std::vector<float> base_gu((size_t)(2 * I * K * M));
++    std::vector<float> x_in((size_t)(D * M));
++    std::vector<float> mid_in((size_t)(I * K * M));
++    std::vector<float> base_dn((size_t)(down_reduced ? (D * M) : (D * K * M)));
++    std::vector<float> weights((size_t)(K * M));
++    std::vector<int32_t> sel((size_t)(K * M));
++
++    for (auto & v : base_gu) v = dist(rng);
++    for (auto & v : x_in)    v = dist(rng);
++    for (auto & v : mid_in)  v = dist(rng);
++    for (auto & v : base_dn) v = dist(rng);
++    for (int64_t t = 0; t < M; ++t) {
++        float wsum = 0.0f;
++        for (int64_t k = 0; k < K; ++k) {
++            sel[(size_t)(t * K + k)] = (int32_t)((t * 7 + k * 3 + seed) % E);
++            const float w = wdist(rng);
++            weights[(size_t)(t * K + k)] = w;
++            wsum += w;
++        }
++        for (int64_t k = 0; k < K; ++k) {
++            weights[(size_t)(t * K + k)] /= wsum;
++        }
++    }
++
++    auto make_f16 = [&](size_t n) {
++        std::vector<ggml_fp16_t> out(n);
++        for (size_t i = 0; i < n; ++i) {
++            out[i] = ggml_fp32_to_fp16(zero_sidecar ? 0.0f : dist(rng));
++        }
++        return out;
++    };
++
++    auto ga_f16 = make_f16((size_t)(D * r * E_lr));
++    auto gb_f16 = make_f16((size_t)(r * I * E_lr));
++    auto ua_f16 = make_f16((size_t)(D * r * E_lr));
++    auto ub_f16 = make_f16((size_t)(r * I * E_lr));
++    auto da_f16 = make_f16((size_t)(I * r * E_lr));
++    auto db_f16 = make_f16((size_t)(r * D * E_lr));
++
++    // Reference FP32 computation using exact FP16-rounded sidecar weights
++    std::vector<float> ref_gu = base_gu;
++    for (int64_t t = 0; t < M; ++t) {
++        for (int64_t k = 0; k < K; ++k) {
++            const int32_t e = sel[(size_t)(t * K + k)];
++            const int32_t lr_idx = is_1p_only ? exp_to_1p_slot[(size_t)e] : e;
++            if (lr_idx < 0) continue;
++            std::vector<float> zg((size_t)r, 0.0f), zu((size_t)r, 0.0f);
++            for (int64_t j = 0; j < r; ++j) {
++                double sg = 0.0, su = 0.0;
++                for (int64_t d = 0; d < D; ++d) {
++                    const double xv = x_in[(size_t)(t * D + d)];
++                    sg += (double)ggml_fp16_to_fp32(ga_f16[(size_t)(((lr_idx * r + j) * D) + d)]) * xv;
++                    su += (double)ggml_fp16_to_fp32(ua_f16[(size_t)(((lr_idx * r + j) * D) + d)]) * xv;
++                }
++                zg[(size_t)j] = (float)sg;
++                zu[(size_t)j] = (float)su;
++            }
++            const size_t off = (size_t)((t * K + k) * (2 * I));
++            for (int64_t row = 0; row < I; ++row) {
++                double dg = 0.0, du = 0.0;
++                for (int64_t j = 0; j < r; ++j) {
++                    dg += (double)ggml_fp16_to_fp32(gb_f16[(size_t)(((lr_idx * I + row) * r) + j)]) * (double)zg[(size_t)j];
++                    du += (double)ggml_fp16_to_fp32(ub_f16[(size_t)(((lr_idx * I + row) * r) + j)]) * (double)zu[(size_t)j];
++                }
++                ref_gu[off + (size_t)row]             += (float)dg;
++                ref_gu[off + (size_t)(I + row)]       += (float)du;
++            }
++        }
++    }
++
++    std::vector<float> ref_dn = base_dn;
++    for (int64_t t = 0; t < M; ++t) {
++        for (int64_t k = 0; k < K; ++k) {
++            const int32_t e = sel[(size_t)(t * K + k)];
++            const int32_t lr_idx = is_1p_only ? exp_to_1p_slot[(size_t)e] : e;
++            if (lr_idx < 0) continue;
++            const double wk = down_reduced ? (double)weights[(size_t)(t * K + k)] : 1.0;
++            std::vector<float> zd((size_t)r, 0.0f);
++            for (int64_t j = 0; j < r; ++j) {
++                double sd = 0.0;
++                for (int64_t ii = 0; ii < I; ++ii) {
++                    const double mv = mid_in[(size_t)((t * K + k) * I + ii)];
++                    sd += (double)ggml_fp16_to_fp32(da_f16[(size_t)(((lr_idx * r + j) * I) + ii)]) * mv;
++                }
++                zd[(size_t)j] = (float)(sd * wk);
++            }
++            const size_t off = down_reduced ? (size_t)(t * D) : (size_t)((t * K + k) * D);
++            for (int64_t row = 0; row < D; ++row) {
++                double dd = 0.0;
++                for (int64_t j = 0; j < r; ++j) {
++                    dd += (double)ggml_fp16_to_fp32(db_f16[(size_t)(((lr_idx * D + row) * r) + j)]) * (double)zd[(size_t)j];
++                }
++                ref_dn[off + (size_t)row] += (float)dd;
++            }
++        }
++    }
++
++    // Build and run ggml graph on target backend
++    ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(p);
++
++    ggml_tensor * t_base_gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * I, K, M);
++    ggml_tensor * t_ga      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, r, E_lr);
++    ggml_tensor * t_gb      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, I, E_lr);
++    ggml_tensor * t_ua      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, r, E_lr);
++    ggml_tensor * t_ub      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, I, E_lr);
++    ggml_tensor * t_x       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, M);
++    ggml_tensor * t_sel     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, M);
++
++    ggml_tensor * t_base_dn = down_reduced
++        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, M)
++        : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, K, M);
++    ggml_tensor * t_da      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, I, r, E_lr);
++    ggml_tensor * t_db      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, r, D, E_lr);
++    ggml_tensor * t_mid     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, I, K, M);
++    ggml_tensor * t_w       = down_reduced ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K, M) : nullptr;
++    ggml_tensor * t_map     = is_1p_only ? ggml_new_tensor_2d(ctx, use_i32_map ? GGML_TYPE_I32 : GGML_TYPE_I16, E, 2) : nullptr;
++
++    ggml_tensor * out_gu = ggml_ts_moe_3gear_peel_gu_add(ctx, t_base_gu, t_ga, t_gb, t_ua, t_ub, t_x, t_sel, t_map, gid_1p);
++    ggml_tensor * out_dn = ggml_ts_moe_3gear_peel_down_add(ctx, t_base_dn, t_da, t_db, t_mid, t_sel, t_w, t_map, gid_1p);
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    ggml_backend_tensor_set(t_base_gu, base_gu.data(), 0, ggml_nbytes(t_base_gu));
++    ggml_backend_tensor_set(t_ga,      ga_f16.data(),  0, ggml_nbytes(t_ga));
++    ggml_backend_tensor_set(t_gb,      gb_f16.data(),  0, ggml_nbytes(t_gb));
++    ggml_backend_tensor_set(t_ua,      ua_f16.data(),  0, ggml_nbytes(t_ua));
++    ggml_backend_tensor_set(t_ub,      ub_f16.data(),  0, ggml_nbytes(t_ub));
++    ggml_backend_tensor_set(t_x,       x_in.data(),    0, ggml_nbytes(t_x));
++    ggml_backend_tensor_set(t_sel,     sel.data(),     0, ggml_nbytes(t_sel));
++    ggml_backend_tensor_set(t_base_dn, base_dn.data(), 0, ggml_nbytes(t_base_dn));
++    ggml_backend_tensor_set(t_da,      da_f16.data(),  0, ggml_nbytes(t_da));
++    ggml_backend_tensor_set(t_db,      db_f16.data(),  0, ggml_nbytes(t_db));
++    ggml_backend_tensor_set(t_mid,     mid_in.data(),  0, ggml_nbytes(t_mid));
++    if (t_w) {
++        ggml_backend_tensor_set(t_w, weights.data(), 0, ggml_nbytes(t_w));
++    }
++    if (t_map) {
++        if (use_i32_map) {
++            std::vector<int32_t> mp((size_t)(2 * E));
++            int32_t c2 = 0;
++            for (int64_t e = 0; e < E; ++e) {
++                const int32_t code = (exp_to_1p_slot[(size_t)e] >= 0)
++                    ? ((gid_1p << 24) | exp_to_1p_slot[(size_t)e])
++                    : ((gid_2p << 24) | (c2++));
++                mp[(size_t)e]     = code;
++                mp[(size_t)(E+e)] = code;
++            }
++            ggml_backend_tensor_set(t_map, mp.data(), 0, ggml_nbytes(t_map));
++        } else {
++            std::vector<int16_t> mp((size_t)(2 * E));
++            int16_t c2 = 0;
++            for (int64_t e = 0; e < E; ++e) {
++                const int16_t code = (exp_to_1p_slot[(size_t)e] >= 0)
++                    ? (int16_t)((gid_1p << 12) | exp_to_1p_slot[(size_t)e])
++                    : (int16_t)((gid_2p << 12) | (c2++));
++                mp[(size_t)e]     = code;
++                mp[(size_t)(E+e)] = code;
++            }
++            ggml_backend_tensor_set(t_map, mp.data(), 0, ggml_nbytes(t_map));
++        }
++    }
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out_gu);
++    ggml_build_forward_expand(gf, out_dn);
++    ggml_backend_graph_compute(backend, gf);
++
++    std::vector<float> got_gu(ref_gu.size()), got_dn(ref_dn.size());
++    ggml_backend_tensor_get(out_gu, got_gu.data(), 0, ggml_nbytes(out_gu));
++    ggml_backend_tensor_get(out_dn, got_dn.data(), 0, ggml_nbytes(out_dn));
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++
++    const float rel_gu = rel_l2(got_gu, ref_gu);
++    const float rel_dn = rel_l2(got_dn, ref_dn);
++    const float max_gu = max_abs(got_gu, ref_gu);
++    const float max_dn = max_abs(got_dn, ref_dn);
++    const float tol = zero_sidecar ? 0.0f : 1e-3f;
++    const bool ok = (rel_gu <= tol && rel_dn <= tol && (!zero_sidecar || (max_gu == 0.0f && max_dn == 0.0f)));
++    if (!ok) {
++        std::fprintf(stderr,
++            "FAIL peel (D=%lld I=%lld E=%lld K=%lld M=%lld r=%lld 1p=%d i32=%d red=%d zero=%d): "
++            "rel_gu=%.3e rel_dn=%.3e max_gu=%.3e max_dn=%.3e\n",
++            (long long)D, (long long)I, (long long)E, (long long)K, (long long)M, (long long)r,
++            (int)is_1p_only, (int)use_i32_map, (int)down_reduced, (int)zero_sidecar,
++            rel_gu, rel_dn, max_gu, max_dn);
++    }
++    return ok;
++}
++
++int main() {
++    ggml_backend_load_all();
++    std::vector<ggml_backend_t> backends;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
++        if (b) {
++            backends.push_back(b);
++        }
++    }
++    if (backends.empty()) {
++        backends.push_back(ggml_backend_cpu_init());
++    }
++
++    int total = 0, passed = 0;
++    for (ggml_backend_t b : backends) {
++        const char * bname = ggml_backend_name(b);
++        // Probe support on this backend
++        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * bg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, 1);
++        ggml_tensor * a  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, 4, 8);
++        ggml_tensor * bm = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 4,  64, 8);
++        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 1, 1);
++        ggml_tensor * id = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
++        ggml_tensor * pr = ggml_ts_moe_3gear_peel_gu_add(ctx, bg, a, bm, a, bm, x, id, nullptr, 3);
++        const bool supported = ggml_backend_supports_op(b, pr);
++        ggml_free(ctx);
++        if (!supported) {
++            std::printf("[skip] backend %s does not implement native PEEL_GU_ADD\n", bname);
++            continue;
++        }
++        std::printf("[test] backend %s\n", bname);
++        uint32_t seed = 100;
++        for (int64_t r : {2, 3, 4, 8, 16}) {
++            for (int64_t M : {1, 2, 4, 8, 16, 17, 32}) {
++                ++total;
++                if (test_peel_gu_and_down(b, 256, 128, 16, 8, M, r, false, false, true, false, seed++)) ++passed;
++            }
++        }
++        // 1p_only I16 & I32 map, Heretic per-slot down (weights == NULL), and zero-sidecar exact identity
++        for (bool use_i32 : {false, true}) {
++            for (bool red : {true, false}) {
++                ++total;
++                if (test_peel_gu_and_down(b, 256, 128, 16, 8, 5, 4, true, use_i32, red, false, seed++)) ++passed;
++            }
++        }
++        ++total;
++        if (test_peel_gu_and_down(b, 256, 128, 16, 8, 4, 4, false, false, true, true, seed++)) ++passed;
++    }
++
++    for (ggml_backend_t b : backends) {
++        ggml_backend_free(b);
++    }
++
++    std::printf("test-peel-sidecar: %d/%d PASSED\n", passed, total);
++    return (passed == total && total > 0) ? 0 : 1;
++}
+-- 
+2.56.0
+

@@ -73,6 +73,7 @@ from .part_c import (
     build_expert_keep_kvs,
     build_extra_corr_specs_and_kvs,
     build_peel_specs_and_kvs,
+    build_varying_keep_specs,
     check_engine_pending_requirements,
     resolve_replacement_tensor,
     slice_body_tensor_axis0,
@@ -584,11 +585,14 @@ def _plan_from_planes_uniform(
     arch = str(body.kv_value("general.architecture") or "")
     if not arch:
         raise SystemExit("REFUSE: body GGUF is missing general.architecture")
-    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    requires = check_engine_pending_requirements(
+        pf, allow_engine_pending=allow_engine_pending, supported_features={"peel-pr54", "corr-c2"}
+    )
     plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="uniform", alignment=alignment, requires=requires)
     prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
     if prune_plan is not None:
         plan.pruning_summary = prune_plan.to_report_dict()
+    n_expert_groups = int(body.kv_value(f"{arch}.expert_group_count") or 0)
 
     # Check if body has fused ffn_gate_up_exps while plane file provides separate gate/up
     body_names = set(body.tensor_map.keys())
@@ -626,7 +630,7 @@ def _plan_from_planes_uniform(
             em = EXPERT_TENSOR_RE.match(t.name)
             keep_idx: np.ndarray | None = None
             if prune_plan is not None:
-                if rm is not None:
+                if rm is not None and (not prune_plan.varying or n_expert_groups <= 1):
                     keep_idx = prune_plan.keep_by_layer.get(int(rm.group(1)))
                 elif em is not None and em.group(1) is not None:
                     keep_idx = prune_plan.keep_by_layer.get(int(em.group(1)))
@@ -835,9 +839,15 @@ def _plan_from_planes_uniform(
     extra_kvs: list[GgufKV] = []
     ref_extra_kvs: list[GgufKV] = []
     if prune_plan is not None:
-        ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
-        extra_kvs.append(ek_kv)
-        ref_extra_kvs.append(ek_kv)
+        if prune_plan.varying:
+            for sp, rp, sh in build_varying_keep_specs(prune_plan, sha256_array_f32):
+                plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_f32_sha256=sh, check_readback=True))
+                ref_tensors.append(sp)
+        else:
+            assert prune_plan.n_kept is not None
+            ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
+            extra_kvs.append(ek_kv)
+            ref_extra_kvs.append(ek_kv)
         extra_kvs.extend(build_expert_keep_kvs(prune_plan))
 
     peel_items, peel_kvs = build_peel_specs_and_kvs(
@@ -850,7 +860,9 @@ def _plan_from_planes_uniform(
     rot = pf.header.rotation
     s_in_c = _resolve_plane_sign_vector(pf, "in", rot.block_in) if rot.mode == "hadamard" else None
     s_mid_c = _resolve_plane_sign_vector(pf, "mid", rot.block_mid) if rot.mode == "hadamard" else None
-    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in_c, s_mid_c, sha256_array_f32, prune_plan=prune_plan)
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(
+        pf, s_in_c, s_mid_c, sha256_array_f32, prune_plan=prune_plan, layout="uniform"
+    )
     for sp, rp, sh_fn in corr_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(corr_kvs)
@@ -881,11 +893,14 @@ def _plan_from_planes_split_gear(
     if body.kv_value("tritspeed.layout") not in (None, "split_gear_fused"):
         raise SystemExit(f"REFUSE: body GGUF already has incompatible tritspeed.layout={body.kv_value('tritspeed.layout')!r}")
 
-    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    requires = check_engine_pending_requirements(
+        pf, allow_engine_pending=allow_engine_pending, supported_features={"peel-pr54", "corr-c2"}
+    )
     plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="split_gear_fused", alignment=alignment, requires=requires)
     prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
     if prune_plan is not None:
         plan.pruning_summary = prune_plan.to_report_dict()
+    n_expert_groups = int(body.kv_value(f"{arch}.expert_group_count") or 0)
 
     # Group plane-file expert weights by layer
     layer_pf: dict[int, dict[str, str]] = {}
@@ -938,7 +953,7 @@ def _plan_from_planes_split_gear(
         em = EXPERT_TENSOR_RE.match(t.name)
         keep_idx: np.ndarray | None = None
         if prune_plan is not None:
-            if rm is not None:
+            if rm is not None and (not prune_plan.varying or n_expert_groups <= 1):
                 keep_idx = prune_plan.keep_by_layer.get(int(rm.group(1)))
             elif em is not None and em.group(1) is not None:
                 keep_idx = prune_plan.keep_by_layer.get(int(em.group(1)))
@@ -1258,9 +1273,15 @@ def _plan_from_planes_split_gear(
     extra_kvs: list[GgufKV] = []
     ref_extra_kvs: list[GgufKV] = []
     if prune_plan is not None:
-        ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
-        extra_kvs.append(ek_kv)
-        ref_extra_kvs.append(ek_kv)
+        if prune_plan.varying:
+            for sp, rp, sh in build_varying_keep_specs(prune_plan, sha256_array_f32):
+                plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_f32_sha256=sh, check_readback=True))
+                ref_tensors.append(sp)
+        else:
+            assert prune_plan.n_kept is not None
+            ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
+            extra_kvs.append(ek_kv)
+            ref_extra_kvs.append(ek_kv)
         extra_kvs.extend(build_expert_keep_kvs(prune_plan))
 
     peel_items, peel_kvs = build_peel_specs_and_kvs(
@@ -1270,7 +1291,9 @@ def _plan_from_planes_split_gear(
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(peel_kvs)
 
-    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in, s_mid, sha256_array_f32, prune_plan=prune_plan)
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(
+        pf, s_in, s_mid, sha256_array_f32, prune_plan=prune_plan, layout="split_gear_fused"
+    )
     for sp, rp, sh_fn in corr_items:
         plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
     extra_kvs.extend(corr_kvs)
