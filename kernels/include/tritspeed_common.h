@@ -38,6 +38,7 @@ extern "C" {
 #define TS_GGML_TYPE_TS_PTQ1_0      203  /* First-class 128-wide ternary (PLE n-gram & 0.5B): QK=128, 28 B = 1.7500 bpw */
 #define TS_GGML_TYPE_TS_PTQ2_0      204  /* First-class 2-plane 128-wide ternary (PLE / MoE): QK=128, 56 B = 3.5000 bpw */
 #define TS_GGML_TYPE_TS_V5_PLE      205  /* Variable-rate Table v5.4 ternary PLE marker for GGUF / TSV5 v2 */
+#define TS_GGML_TYPE_TS_TQ2_0       206  /* First-class 2-plane 256-wide ternary (MiniCPM5 MoE): QK=256, 108 B = 3.3750 bpw */
 
 /* Legacy macro aliases pointing to safe v2 IDs (never colliding 44..46) */
 #define TS_GGML_TYPE_TP2_0          TS_GGML_TYPE_TS_TP2_0
@@ -51,6 +52,7 @@ extern "C" {
 #define TS_QK_TP2_0                 128
 #define TS_QK_PTQ1_0                128
 #define TS_QK_PTQ2_0                128
+#define TS_QK_TS_TQ2_0              256
 
 #define TS_BLOCK_TQ1_0_BYTES        54
 #define TS_BLOCK_TS_LM9_BYTES       106
@@ -58,6 +60,7 @@ extern "C" {
 #define TS_BLOCK_TP2_0_BYTES        68
 #define TS_BLOCK_PTQ1_0_BYTES       28
 #define TS_BLOCK_PTQ2_0_BYTES       56
+#define TS_BLOCK_TS_TQ2_0_BYTES     108
 
 #define TS_GGUF_TYPE_REGISTRY_JSON \
     "{\"TQ1_0\":{\"id\":34,\"qk\":256,\"bytes\":54}," \
@@ -66,7 +69,8 @@ extern "C" {
     "\"TS_TP2_0\":{\"id\":202,\"qk\":128,\"bytes\":68}," \
     "\"TS_PTQ1_0\":{\"id\":203,\"qk\":128,\"bytes\":28}," \
     "\"TS_PTQ2_0\":{\"id\":204,\"qk\":128,\"bytes\":56}," \
-    "\"TS_V5_PLE\":{\"id\":205,\"qk\":128,\"bytes\":0}}"
+    "\"TS_V5_PLE\":{\"id\":205,\"qk\":128,\"bytes\":0}," \
+    "\"TS_TQ2_0\":{\"id\":206,\"qk\":256,\"bytes\":108}}"
 
 /* --------------------------------------------------------------------------
  * Canonical On-Disk / In-Memory Quantized Block Structs
@@ -131,6 +135,16 @@ typedef struct {
     ts_block_ptq1_0_t p1;
     ts_block_ptq1_0_t p2;
 } ts_block_ptq2_0_t; /* TOTAL = 56 bytes */
+
+/* First-class 2-plane 256-wide ternary with independent fp16 scales (MiniCPM5 MoE, 4B-aligned) */
+typedef struct {
+    uint8_t  qs1[48]; /* plane 1: 5 trits/byte (240 w) */
+    uint8_t  qh1[4];  /* plane 1: 4 trits/byte ( 16 w) */
+    uint8_t  qs2[48]; /* plane 2: 5 trits/byte (240 w) */
+    uint8_t  qh2[4];  /* plane 2: 4 trits/byte ( 16 w) */
+    uint16_t d1;      /* plane 1 fp16 scale (LE, offset 104, 4-byte aligned) */
+    uint16_t d2;      /* plane 2 fp16 scale (LE, offset 106) */
+} ts_block_ts_tq2_0_t; /* TOTAL = 108 bytes */
 
 #pragma pack(pop)
 
