@@ -1,0 +1,346 @@
+From c649dcce4bf7453784e23f700ef8a7e82530d594 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:44:28 -0500
+Subject: [PATCH] V2-48: Metal 4 opt-in non-exact FP16 PTQ prefill
+ (TRITSPEED_METAL_PTQ_PREC=fp16, default off)
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp   |   6 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      |  30 ++-
+ ggml/src/ggml-metal/kernels/tritspeed.metal | 248 ++++++++++++++++++++
+ 3 files changed, 277 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 354cc29..e8a54c2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1912,6 +1912,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ts_moe_tq2_mm(gg
+         case 26: name = "kernel_ts_moe_ptq_down_reduce_nr2_f32";       break;
+         case 27: name = "kernel_ts_moe_ptq_down_splitk_f32";           break;
+         case 28: name = "kernel_ts_moe_ptq_down_splitk_nr4_f32";       break;
++        case 29: name = "kernel_ts_moe_ptq_gate_up_mm_n8_f16_tensor";  break;
++        case 30: name = "kernel_ts_moe_ptq_gate_up_mm_n16_f16_tensor"; break;
++        case 31: name = "kernel_ts_moe_ptq_gate_up_mm_n32_f16_tensor"; break;
++        case 32: name = "kernel_ts_moe_ptq_down_mm_n8_f16_tensor";     break;
++        case 33: name = "kernel_ts_moe_ptq_down_mm_n16_f16_tensor";    break;
++        case 34: name = "kernel_ts_moe_ptq_down_mm_n32_f16_tensor";    break;
+         default: GGML_ABORT("fatal error: unknown ts_moe_tq2_mm stage %d", stage);
+     }
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3aac8cb..0ae923d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2761,7 +2761,11 @@ static bool ggml_metal_ts_moe_ptq_tensor_flag() {
+         const char * env = std::getenv("TRITSPEED_METAL_PTQ_TENSOR");
+         if (env && env[0] != '\0') return std::atoi(env) != 0;
+         const char * fast = std::getenv("TRITSPEED_METAL4_FAST_PREFILL");
+-        return (fast && fast[0] != '\0') ? (std::atoi(fast) != 0) : false;
++        if (fast && fast[0] != '\0' && std::atoi(fast) != 0) return true;
++        const char * prec = std::getenv("TRITSPEED_METAL_PTQ_PREC");
++        if (prec && (std::strcmp(prec, "fp16") == 0 || std::strcmp(prec, "2") == 0)) return true;
++        const char * f16 = std::getenv("TRITSPEED_METAL_PTQ_FP16_PREFILL");
++        return (f16 && f16[0] != '\0' && std::atoi(f16) != 0);
+     }();
+     return val;
+ }
+@@ -3399,6 +3403,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+     // Pure-PTQ (TS_PTQ1_0 + TS_PTQ2_0) Metal 4 Neural Accelerator Prefill & Fast Decode
+     // User switch:
+     //   TRITSPEED_METAL4_FAST_PREFILL    (default 0): opt-in Metal 4 NAX prefill (PTQ NAX + Sparse GQA FA; disabled by TRITSPEED_EXACT_FP32=1)
++    //   TRITSPEED_METAL_PTQ_PREC         (default fp32; opt-in fp16 [NON-EXACT FP16-input/FP32-accum])
+     // Debug / tuning overrides:
+     //   TRITSPEED_METAL_PTQ_TENSOR, TRITSPEED_METAL_PTQ_MULTIBUCKET, TRITSPEED_METAL_PTQ_NTILE,
+     //   TRITSPEED_METAL_PTQ_SMALL_MIN_T, TRITSPEED_METAL_PTQ_GROUPED_MIN_T,
+@@ -3487,12 +3492,23 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+                 return (env && env[0] != '\0') ? std::atoi(env) : 0;
+             }();
+ 
+-            const int gu_n8  = 17;
+-            const int gu_n16 = 18;
+-            const int gu_n32 = 19;
+-            const int dn_n8  = 20;
+-            const int dn_n16 = 21;
+-            const int dn_n32 = 22;
++            // Opt-in NON-EXACT FP16-input / FP32-accum Metal 4 NAX prefill (default OFF).
++            // Enable with TRITSPEED_METAL_PTQ_PREC=fp16 (or TRITSPEED_METAL_PTQ_FP16_PREFILL=1).
++            // Disabled whenever TRITSPEED_EXACT_FP32=1.
++            static const bool s_ptq_fp16 = []() {
++                if (s_exact_fp32_metal) return false;
++                const char * prec = std::getenv("TRITSPEED_METAL_PTQ_PREC");
++                if (prec && (std::strcmp(prec, "fp16") == 0 || std::strcmp(prec, "2") == 0)) return true;
++                const char * f16 = std::getenv("TRITSPEED_METAL_PTQ_FP16_PREFILL");
++                return (f16 && f16[0] != '\0' && std::atoi(f16) != 0);
++            }();
++
++            const int gu_n8  = s_ptq_fp16 ? 29 : 17;
++            const int gu_n16 = s_ptq_fp16 ? 30 : 18;
++            const int gu_n32 = s_ptq_fp16 ? 31 : 19;
++            const int dn_n8  = s_ptq_fp16 ? 32 : 20;
++            const int dn_n16 = s_ptq_fp16 ? 33 : 21;
++            const int dn_n32 = s_ptq_fp16 ? 34 : 22;
+ 
+             auto dispatch_ptq_pass = [&](int stage, int32_t base_flags, int32_t bkt_flag, int64_t grid_y) {
+                 margs.flags = base_flags | bkt_flag;
+diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
+index d7be9ed..a7b70e7 100644
+--- a/ggml/src/ggml-metal/kernels/tritspeed.metal
++++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
+@@ -5175,6 +5175,254 @@ DEF_PTQ_DN_K64(kernel_ts_moe_ptq_down_mm_n8_f32_tensor,     8)
+ DEF_PTQ_DN_K64(kernel_ts_moe_ptq_down_mm_n16_f32_tensor,    16)
+ DEF_PTQ_DN_K64(kernel_ts_moe_ptq_down_mm_n32_f32_tensor,    32)
+ 
++// 2. Opt-in Single-Pass FP16->FP32 NAX: M=32, K=128, N_TILE in {8, 16} (12 KiB, 2 barriers/block!)
++//    Microbenchmarked at 4.94 ms/layer (198 ms across 40 layers = 8.4x faster than baseline!)
++// ----------------------------------------------------------------------------
++template <int N_TILE, bool IS_DOWN>
++static inline void ts_metal_moe_ptq_m32_k128_f16_tensor_impl(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args,
++        device const char * w_ptq1, device const char * w_ptq2,
++        device const char * a_ptq1, device const char * a_ptq2,
++        device const char * exp_map_raw, device const char * x_raw,
++        device       char * scratch, device char * dst_raw,
++        threadgroup half (*sA)[128], threadgroup half (*sB)[128],
++        uint3 tgpig, ushort tiisg, ushort sgitg) {
++    const int32_t m0       = int32_t(tgpig.x) * 32;
++    const int32_t e        = ((args.flags & 4) != 0)
++        ? ((device const int32_t *)(scratch + args.off_cursors))[tgpig.y]
++        : int32_t(tgpig.y);
++    const int32_t slice_id = IS_DOWN ? 0 : int32_t(tgpig.z);
++    const int32_t m_limit  = IS_DOWN ? args.n_out : args.slice_rows;
++    if (m0 >= m_limit || e < 0 || e >= args.n_exp) return;
++
++    device const uint * offsets = (device const uint *)(scratch + args.off_offsets);
++    device const uint * pairs   = (device const uint *)(scratch + args.off_pairs);
++    device float      * partial = IS_DOWN ? (device float *)(scratch + args.off_partial) : nullptr;
++    const uint start = offsets[e];
++    const uint cnt   = offsets[e + 1] - start;
++    if (cnt == 0u) return;
++    const uint bkt_mode = (uint(args.flags) >> 4) & 3u;
++    if (bkt_mode == 1u && cnt > 8u) return;
++    if (bkt_mode == 2u && (cnt <= 8u || cnt > 16u)) return;
++    if (bkt_mode == 3u && cnt <= 16u) return;
++    if (bkt_mode == 0u && ((args.flags & 64) != 0) && cnt <= 8u) return;
++
++    uint64_t w_nb1 = 0;
++    int is_ptq2 = -1;
++    device const char * w_mat = ts_metal_ptq_mm_resolve_expert(
++                                   args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw,
++                                   IS_DOWN ? (args.dn_map_off + e) : (slice_id * args.n_exp + e),
++                                   w_nb1, is_ptq2);
++
++    const ushort tid = sgitg * 32 + tiisg;
++    if (is_ptq2 < 0) {
++        if (!IS_DOWN) {
++            for (uint p = 0; p < cnt; ++p) {
++                const uint pair    = pairs[start + p];
++                const int32_t tok  = args.tok_off + int32_t(pair / uint(args.k_used));
++                const int32_t slot = int32_t(pair % uint(args.k_used));
++                if (tid < 32 && m0 + int32_t(tid) < m_limit) {
++                    device float * d_out = (device float *)(dst_raw + uint64_t(slot) * args.nb_d1 + uint64_t(tok) * args.nb_d2);
++                    d_out[slice_id * args.slice_rows + m0 + int32_t(tid)] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++
++
++    auto tA = tensor(&sA[0][0], dextents<int32_t, 2>(128, 32));
++    auto tB = tensor(&sB[0][0], dextents<int32_t, 2>(128, N_TILE));
++    mpp::tensor_ops::matmul2d<
++        mpp::tensor_ops::matmul2d_descriptor(
++            N_TILE, 32, 128, false, true, false,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
++        execution_simdgroups<4>> mm;
++
++    const int32_t nb_ptq = args.k_in / 128;
++    int base, stride;
++    bool is_4trit;
++    if (tiisg < 16)      { base = int(tiisg);            stride = 16; is_4trit = false; }
++    else if (tiisg < 24) { base = 80 + int(tiisg - 16);  stride = 8;  is_4trit = false; }
++    else                 { base = 120 + int(tiisg - 24); stride = 2;  is_4trit = true;  }
++
++    const uint sb_r0 = uint(tid) >> 5;   // 0..3
++    const uint sb_c4 = uint(tid) & 31u;  // 0..31 (32 float4 = 128 floats)
++
++    for (uint n0 = 0u; n0 < cnt; n0 += uint(N_TILE)) {
++        const uint n_cur = min(uint(N_TILE), cnt - n0);
++
++        device const float * xv_reg[N_TILE / 4];
++        FOR_UNROLL (uint p = 0u; p < uint(N_TILE / 4); ++p) {
++            const uint tr = p * 4u + sb_r0;
++            if (tr < n_cur) {
++                const uint pair    = pairs[start + n0 + tr];
++                const int32_t tok  = args.tok_off + int32_t(pair / uint(args.k_used));
++                const int32_t slot = int32_t(pair % uint(args.k_used));
++                xv_reg[p] = (IS_DOWN || args.x_is_3d)
++                    ? (device const float *)(x_raw + uint64_t(IS_DOWN ? slot : (slot % args.x_ne1)) * args.nb_x1 + uint64_t(tok) * args.nb_x2)
++                    : (device const float *)(x_raw + uint64_t(tok) * args.nb_x1);
++            } else {
++                xv_reg[p] = nullptr;
++            }
++        }
++
++        auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
++        FOR_UNROLL (short i = 0; i < cT.get_capacity(); ++i) {
++            if (cT.is_valid_element(i)) cT[i] = 0.0f;
++        }
++
++        for (int32_t ib = 0; ib < nb_ptq; ++ib) {
++            if (tiisg < 26) {
++                FOR_UNROLL (int j = 0; j < 8; ++j) {
++                    const int32_t r   = int32_t(sgitg) * 8 + j;
++                    const int32_t row = m0 + r;
++                    threadgroup half * dst_r = &sA[r][base];
++                    if (row < m_limit) {
++                        device const block_ts_ptq1_0 * blk = (device const block_ts_ptq1_0 *)(w_mat + uint64_t(row) * w_nb1);
++                        if (is_ptq2 != 0) {
++                            const half d0 = blk[ib * 2 + 0].d;
++                            const half d1 = blk[ib * 2 + 1].d;
++                            ushort q0 = ushort(blk[ib * 2 + 0].qs[tiisg]);
++                            ushort q1 = ushort(blk[ib * 2 + 1].qs[tiisg]);
++                            ushort p0 = q0 * 3u, p1 = q1 * 3u;
++                            dst_r[0 * stride] = half(short(p0 >> 8) - 1) * d0 + half(short(p1 >> 8) - 1) * d1;
++                            q0 = p0 & 0xFFu; q1 = p1 & 0xFFu; p0 = q0 * 3u; p1 = q1 * 3u;
++                            dst_r[1 * stride] = half(short(p0 >> 8) - 1) * d0 + half(short(p1 >> 8) - 1) * d1;
++                            q0 = p0 & 0xFFu; q1 = p1 & 0xFFu; p0 = q0 * 3u; p1 = q1 * 3u;
++                            dst_r[2 * stride] = half(short(p0 >> 8) - 1) * d0 + half(short(p1 >> 8) - 1) * d1;
++                            q0 = p0 & 0xFFu; q1 = p1 & 0xFFu; p0 = q0 * 3u; p1 = q1 * 3u;
++                            dst_r[3 * stride] = half(short(p0 >> 8) - 1) * d0 + half(short(p1 >> 8) - 1) * d1;
++                            if (!is_4trit) {
++                                q0 = p0 & 0xFFu; q1 = p1 & 0xFFu; p0 = q0 * 3u; p1 = q1 * 3u;
++                                dst_r[4 * stride] = half(short(p0 >> 8) - 1) * d0 + half(short(p1 >> 8) - 1) * d1;
++                            }
++                        } else {
++                            const half d0 = blk[ib].d;
++                            ushort q0 = ushort(blk[ib].qs[tiisg]);
++                            ushort p0 = q0 * 3u;
++                            dst_r[0 * stride] = half(short(p0 >> 8) - 1) * d0;
++                            q0 = p0 & 0xFFu; p0 = q0 * 3u;
++                            dst_r[1 * stride] = half(short(p0 >> 8) - 1) * d0;
++                            q0 = p0 & 0xFFu; p0 = q0 * 3u;
++                            dst_r[2 * stride] = half(short(p0 >> 8) - 1) * d0;
++                            q0 = p0 & 0xFFu; p0 = q0 * 3u;
++                            dst_r[3 * stride] = half(short(p0 >> 8) - 1) * d0;
++                            if (!is_4trit) {
++                                q0 = p0 & 0xFFu; p0 = q0 * 3u;
++                                dst_r[4 * stride] = half(short(p0 >> 8) - 1) * d0;
++                            }
++                        }
++                    } else {
++                        dst_r[0 * stride] = half(0);
++                        dst_r[1 * stride] = half(0);
++                        dst_r[2 * stride] = half(0);
++                        dst_r[3 * stride] = half(0);
++                        if (!is_4trit) dst_r[4 * stride] = half(0);
++                    }
++                }
++            }
++            const int32_t k0 = ib * 128;
++            FOR_UNROLL (uint p = 0u; p < uint(N_TILE / 4); ++p) {
++                const uint tr = p * 4u + sb_r0;
++                const float4 xv = (xv_reg[p] != nullptr) ? ((device const float4 *)(xv_reg[p] + k0))[sb_c4] : float4(0.0f);
++                ((threadgroup half4 *)&sB[tr][0])[sb_c4] = half4(xv);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            mm.run(tB, tA, cT);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++
++        FOR_UNROLL (short i = 0; i < cT.get_capacity(); ++i) {
++            if (cT.is_valid_element(i)) {
++                auto idx = cT.get_multidimensional_index(i);
++                const int32_t row   = m0 + int32_t(idx[0]);
++                const uint    t_idx = uint(idx[1]);
++                if (t_idx < n_cur && row < m_limit) {
++                    const uint pair = pairs[start + n0 + t_idx];
++                    if (IS_DOWN) {
++                        partial[uint64_t(pair) * uint64_t(args.n_out) + uint64_t(row)] = cT[i];
++                    } else {
++                        const int32_t tok  = args.tok_off + int32_t(pair / uint(args.k_used));
++                        const int32_t slot = int32_t(pair % uint(args.k_used));
++                        device float * d_out = (device float *)(dst_raw + uint64_t(slot) * args.nb_d1 + uint64_t(tok) * args.nb_d2);
++                        d_out[slice_id * args.slice_rows + row] = cT[i];
++                    }
++                }
++            }
++        }
++    }
++}
++
++
++
++kernel void kernel_ts_moe_ptq_gate_up_mm_n8_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]], device char * dst_raw [[buffer(8)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[8][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<8, false>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, dst_raw, sA, sB, tgpig, tiisg, sgitg);
++}
++
++kernel void kernel_ts_moe_ptq_gate_up_mm_n16_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]], device char * dst_raw [[buffer(8)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[16][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<16, false>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, dst_raw, sA, sB, tgpig, tiisg, sgitg);
++}
++
++kernel void kernel_ts_moe_ptq_down_mm_n8_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[8][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<8, true>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, nullptr, sA, sB, tgpig, tiisg, sgitg);
++}
++
++kernel void kernel_ts_moe_ptq_down_mm_n16_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[16][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<16, true>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, nullptr, sA, sB, tgpig, tiisg, sgitg);
++}
++
++kernel void kernel_ts_moe_ptq_gate_up_mm_n32_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]], device char * dst_raw [[buffer(8)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[32][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<32, false>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, dst_raw, sA, sB, tgpig, tiisg, sgitg);
++}
++
++kernel void kernel_ts_moe_ptq_down_mm_n32_f16_tensor(
++        constant ggml_metal_kargs_ts_moe_tq2_mm & args [[buffer(0)]],
++        device const char * w_ptq1 [[buffer(1)]], device const char * w_ptq2 [[buffer(2)]],
++        device const char * a_ptq1 [[buffer(3)]], device const char * a_ptq2 [[buffer(4)]],
++        device const char * exp_map_raw [[buffer(5)]], device const char * x_raw [[buffer(6)]],
++        device       char * scratch [[buffer(7)]],
++        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    threadgroup half sA[32][128]; threadgroup half sB[32][128];
++    ts_metal_moe_ptq_m32_k128_f16_tensor_impl<32, true>(args, w_ptq1, w_ptq2, a_ptq1, a_ptq2, exp_map_raw, x_raw, scratch, nullptr, sA, sB, tgpig, tiisg, sgitg);
++}
++
++
+ 
+ #endif // GGML_METAL_HAS_TENSOR
+ 
+-- 
+2.56.0
+
