@@ -66,6 +66,17 @@ from .gguf_io import (
     write_gguf_via_gguf_py,
 )
 from .planes import PlaneFile
+from .part_c import (
+    ROUTER_TENSOR_RE,
+    PrunePlan,
+    analyze_pruning,
+    build_expert_keep_kvs,
+    build_extra_corr_specs_and_kvs,
+    build_peel_specs_and_kvs,
+    check_engine_pending_requirements,
+    resolve_replacement_tensor,
+    slice_body_tensor_axis0,
+)
 from .report import BackendRunResult, PackReport, TensorReportEntry
 
 SPLIT_GEAR_ARCHS = frozenset({"qwen4exp", "minicpm5_moe", "glm5next"})
@@ -185,6 +196,7 @@ class PlannedTensor:
     spec: OutputTensorSpec
     report: TensorReportEntry
     expected_f32_sha256: str | None = None    # Check 1 (bit-identical read-back)
+    expected_sha_fn: Callable[[], str] | None = None  # optional lazy Check 1 SHA populated during data_fn
     source_f32_sha256: str | None = None      # Check 2 (source fidelity when exact)
     check_readback: bool = False              # verify via ts-gguf-check
     needs_scale_rounding: bool = False
@@ -200,7 +212,9 @@ class PackPlan:
     kvs: list[GgufKV] = field(default_factory=list)
     tensors: list[PlannedTensor] = field(default_factory=list)
     rotation_summary: dict[str, Any] = field(default_factory=dict)
-    # Reference-out overrides (used by split-gear to emit uniform unrotated F32 experts)
+    pruning_summary: dict[str, Any] | None = None
+    requires: list[str] = field(default_factory=list)
+    # Reference-out overrides (used by split-gear / pruning / replacements to emit float reference)
     ref_kvs: list[GgufKV] | None = None
     ref_tensors: list[OutputTensorSpec] | None = None
 
@@ -562,11 +576,19 @@ def _plan_from_planes_uniform(
     body: GgufInput,
     pf: PlaneFile,
     alignment: int,
+    *,
+    allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile_path: str | None = None,
 ) -> PackPlan:
     arch = str(body.kv_value("general.architecture") or "")
     if not arch:
         raise SystemExit("REFUSE: body GGUF is missing general.architecture")
-    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="uniform", alignment=alignment)
+    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="uniform", alignment=alignment, requires=requires)
+    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
+    if prune_plan is not None:
+        plan.pruning_summary = prune_plan.to_report_dict()
 
     # Check if body has fused ffn_gate_up_exps while plane file provides separate gate/up
     body_names = set(body.tensor_map.keys())
@@ -583,19 +605,76 @@ def _plan_from_planes_uniform(
                 consumed_separate.add(g_nm)
                 consumed_separate.add(u_nm)
 
-    # Refuse plane-file weights that don't match any tensor in the body GGUF
+    # Refuse plane-file weights or replacements that don't match any tensor in the body GGUF
     unmatched = sorted(n for n in pf_names if n not in body_names and n not in consumed_separate)
     if unmatched:
         raise SystemExit(f"REFUSE: plane file contains weights absent from body GGUF: {unmatched[:5]}")
+    unmatched_rep = sorted(n for n in pf.replacements.keys() if n not in body_names)
+    if unmatched_rep:
+        raise SystemExit(f"REFUSE: plane file contains .replace tensors absent from body GGUF: {unmatched_rep[:5]}")
 
     folded_weights: list[tuple[str, int]] = []
     ref_tensors: list[OutputTensorSpec] = []
+    planes_by_layer: dict[int, np.ndarray] = {}
+    orig_planes_by_layer: dict[int, np.ndarray] = {}
 
     for t in body.tensors:
-        n_elems = int(math.prod(t.shape_c))
         t_in_name = type_name(t.ggml_type)
 
         if t.name not in pf_names and t.name not in fused_from_separate:
+            rm = ROUTER_TENSOR_RE.match(t.name)
+            em = EXPERT_TENSOR_RE.match(t.name)
+            keep_idx: np.ndarray | None = None
+            if prune_plan is not None:
+                if rm is not None:
+                    keep_idx = prune_plan.keep_by_layer.get(int(rm.group(1)))
+                elif em is not None and em.group(1) is not None:
+                    keep_idx = prune_plan.keep_by_layer.get(int(em.group(1)))
+
+            eff_shape = (int(keep_idx.size), *t.shape_c[1:]) if keep_idx is not None else t.shape_c
+            if t.name in pf.replacements:
+                rep_tid, rep_bytes, rep_sha, _ = resolve_replacement_tensor(
+                    pf, t.name, eff_shape, keep_idx,
+                    prune_plan.n_expert_orig if prune_plan is not None else None,
+                    sha256_array_f32,
+                )
+                n_el = int(math.prod(eff_shape))
+                spec = OutputTensorSpec(
+                    name=t.name, shape_c=eff_shape, ggml_type=rep_tid, nbytes=len(rep_bytes),
+                    data_fn=lambda b=rep_bytes: np.frombuffer(b, dtype=np.uint8),
+                )
+                rep = TensorReportEntry(
+                    name=t.name, shape=list(eff_shape), type_in=t_in_name, type_out=type_name(rep_tid),
+                    status="replaced", n_elems=n_el, bytes_out=len(rep_bytes),
+                    bpw=8.0 * len(rep_bytes) / n_el if n_el else 0.0, reason="replacement from plane file",
+                )
+                plan.tensors.append(
+                    PlannedTensor(spec=spec, report=rep, expected_f32_sha256=rep_sha, check_readback=True)
+                )
+                ref_tensors.append(spec)
+                continue
+
+            if keep_idx is not None:
+                new_sh, new_tid, sl_bytes, sl_f32 = slice_body_tensor_axis0(body, t.name, keep_idx)
+                n_el = int(math.prod(new_sh))
+                spec = OutputTensorSpec(
+                    name=t.name, shape_c=new_sh, ggml_type=new_tid, nbytes=len(sl_bytes),
+                    data_fn=lambda b=sl_bytes: np.frombuffer(b, dtype=np.uint8),
+                )
+                rep = TensorReportEntry(
+                    name=t.name, shape=list(new_sh), type_in=t_in_name, type_out=t_in_name,
+                    status="replaced", n_elems=n_el, bytes_out=len(sl_bytes),
+                    bpw=8.0 * len(sl_bytes) / n_el if n_el else 0.0, reason="pruned expert rows",
+                )
+                plan.tensors.append(
+                    PlannedTensor(
+                        spec=spec, report=rep, expected_f32_sha256=sha256_array_f32(sl_f32), check_readback=True
+                    )
+                )
+                ref_tensors.append(spec)
+                continue
+
+            n_elems = int(math.prod(t.shape_c))
             spec = OutputTensorSpec(
                 name=t.name, shape_c=t.shape_c, ggml_type=t.ggml_type, nbytes=t.nbytes,
                 data_fn=lambda nm=t.name: body.tensor_u8_view(nm),
@@ -642,26 +721,45 @@ def _plan_from_planes_uniform(
         if w_shape != t.shape_c:
             raise SystemExit(f"REFUSE: plane weight {t.name} shape {w_shape} != body shape {t.shape_c}")
 
+        em = EXPERT_TENSOR_RE.match(t.name)
+        li_exp = int(em.group(1)) if (em is not None and em.group(1) is not None) else None
+        keep_idx_exp = prune_plan.keep_by_layer.get(li_exp) if (prune_plan is not None and li_exp is not None) else None
+        out_shape = (int(keep_idx_exp.size), *t.shape_c[1:]) if keep_idx_exp is not None else t.shape_c
+        eff_planes = planes_arr[keep_idx_exp] if (planes_arr is not None and keep_idx_exp is not None) else planes_arr
+        if li_exp is not None:
+            orig_planes_by_layer[li_exp] = (
+                planes_arr if planes_arr is not None else np.full((t.shape_c[0],), 2 if has_p2 else 1, dtype=np.uint8)
+            )
+            if eff_planes is not None:
+                planes_by_layer[li_exp] = eff_planes
+            else:
+                planes_by_layer[li_exp] = np.full((out_shape[0],), 2 if has_p2 else 1, dtype=np.uint8)
+
         # Determine uniform output type: 1-plane -> TS_PTQ1_0; 2-plane or mixed 1p/2p -> TS_PTQ2_0 (1p padded with zero p2)
-        use_1p_only = (not has_p2) or (planes_arr is not None and bool(np.all(planes_arr == 1)))
+        use_1p_only = (not has_p2) or (eff_planes is not None and bool(np.all(eff_planes == 1)))
         out_type = GGML_TYPE_TS_PTQ1_0 if use_1p_only else GGML_TYPE_TS_PTQ2_0
-        out_nbytes = tensor_nbytes(out_type, t.shape_c)
+        out_nbytes = tensor_nbytes(out_type, out_shape)
+        n_elems_out = int(math.prod(out_shape))
 
         rep = TensorReportEntry(
             name=t.name,
-            shape=list(t.shape_c),
+            shape=list(out_shape),
             type_in=f"planes({t_in_name})",
             type_out=type_name(out_type),
             status="packed",
-            n_elems=n_elems,
+            n_elems=n_elems_out,
             bytes_out=out_nbytes,
-            bpw=8.0 * out_nbytes / n_elems if n_elems else 0.0,
+            bpw=8.0 * out_nbytes / n_elems_out if n_elems_out else 0.0,
         )
 
         pt_slot: list[PlannedTensor] = []
 
         def _make_uniform_plane_fns(
-            nm: str, pair: tuple[str, str] | None, only_1p: bool, slot_ref: list[PlannedTensor]
+            nm: str,
+            pair: tuple[str, str] | None,
+            only_1p: bool,
+            kidx: np.ndarray | None,
+            slot_ref: list[PlannedTensor],
         ) -> tuple[Callable[[], np.ndarray], Callable[[], np.ndarray]]:
             def _load_eff() -> tuple[list[np.ndarray], list[np.ndarray]]:
                 if pair is not None:
@@ -674,6 +772,14 @@ def _plan_from_planes_uniform(
                     pl = gpl2 if gpl2 is not None else upl2
                 else:
                     t1, s1, t2, s2, pl = pf.load_weight(nm)
+                if kidx is not None:
+                    t1 = t1[kidx]
+                    s1 = s1[kidx]
+                    if t2 is not None and s2 is not None:
+                        t2 = t2[kidx]
+                        s2 = s2[kidx]
+                    if pl is not None:
+                        pl = pl[kidx]
                 if only_1p or t2 is None or s2 is None:
                     return [t1], [s1]
                 if pl is not None:
@@ -698,10 +804,10 @@ def _plan_from_planes_uniform(
 
             return _encode, _ref
 
-        encode_fn, ref_u8_fn = _make_uniform_plane_fns(t.name, src_pair, use_1p_only, pt_slot)
+        encode_fn, ref_u8_fn = _make_uniform_plane_fns(t.name, src_pair, use_1p_only, keep_idx_exp, pt_slot)
         spec = OutputTensorSpec(
             name=t.name,
-            shape_c=t.shape_c,
+            shape_c=out_shape,
             ggml_type=out_type,
             nbytes=out_nbytes,
             data_fn=encode_fn,
@@ -718,18 +824,41 @@ def _plan_from_planes_uniform(
         ref_tensors.append(
             OutputTensorSpec(
                 name=t.name,
-                shape_c=t.shape_c,
+                shape_c=out_shape,
                 ggml_type=GGML_TYPE_F32,
-                nbytes=n_elems * 4,
+                nbytes=n_elems_out * 4,
                 data_fn=ref_u8_fn,
             )
         )
-        folded_weights.append((t.name, t.shape_c[-1]))
+        folded_weights.append((t.name, out_shape[-1]))
+
+    extra_kvs: list[GgufKV] = []
+    ref_extra_kvs: list[GgufKV] = []
+    if prune_plan is not None:
+        ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
+        extra_kvs.append(ek_kv)
+        ref_extra_kvs.append(ek_kv)
+        extra_kvs.extend(build_expert_keep_kvs(prune_plan))
+
+    peel_items, peel_kvs = build_peel_specs_and_kvs(
+        body, pf, prune_plan, planes_by_layer, sha256_array_f32, orig_planes_by_layer=orig_planes_by_layer
+    )
+    for sp, rp, sh_fn in peel_items:
+        plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
+    extra_kvs.extend(peel_kvs)
+
+    rot = pf.header.rotation
+    s_in_c = _resolve_plane_sign_vector(pf, "in", rot.block_in) if rot.mode == "hadamard" else None
+    s_mid_c = _resolve_plane_sign_vector(pf, "mid", rot.block_mid) if rot.mode == "hadamard" else None
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in_c, s_mid_c, sha256_array_f32, prune_plan=prune_plan)
+    for sp, rp, sh_fn in corr_items:
+        plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
+    extra_kvs.extend(corr_kvs)
 
     hadamard_kvs = _build_prism_hadamard_kvs(pf, folded_weights)
     drop_kv = {kv.key for kv in body.kvs if kv.key.startswith("prism.hadamard.")} if hadamard_kvs else set()
-    plan.kvs = _upsert_kvs(body.kvs, hadamard_kvs, drop_keys=drop_kv)
-    plan.ref_kvs = list(plan.kvs)
+    plan.kvs = _upsert_kvs(body.kvs, hadamard_kvs + extra_kvs, drop_keys=drop_kv)
+    plan.ref_kvs = _upsert_kvs(body.kvs, hadamard_kvs + ref_extra_kvs, drop_keys=drop_kv)
     plan.ref_tensors = ref_tensors
     plan.rotation_summary = _extract_rotation_summary_from_kvs(plan.kvs)
     return plan
@@ -739,6 +868,10 @@ def _plan_from_planes_split_gear(
     body: GgufInput,
     pf: PlaneFile,
     alignment: int,
+    *,
+    allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile_path: str | None = None,
 ) -> PackPlan:
     arch = str(body.kv_value("general.architecture") or "")
     if arch not in SPLIT_GEAR_ARCHS:
@@ -748,7 +881,11 @@ def _plan_from_planes_split_gear(
     if body.kv_value("tritspeed.layout") not in (None, "split_gear_fused"):
         raise SystemExit(f"REFUSE: body GGUF already has incompatible tritspeed.layout={body.kv_value('tritspeed.layout')!r}")
 
-    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="split_gear_fused", alignment=alignment)
+    requires = check_engine_pending_requirements(pf, allow_engine_pending=allow_engine_pending)
+    plan = PackPlan(arch=arch, input_kind="body_plus_planes", layout="split_gear_fused", alignment=alignment, requires=requires)
+    prune_plan = analyze_pruning(body, pf, allow_reweight=allow_reweight, usage_profile_path=usage_profile_path)
+    if prune_plan is not None:
+        plan.pruning_summary = prune_plan.to_report_dict()
 
     # Group plane-file expert weights by layer
     layer_pf: dict[int, dict[str, str]] = {}
@@ -769,6 +906,12 @@ def _plan_from_planes_split_gear(
     if not layer_pf:
         raise SystemExit("REFUSE: plane file contains no routed expert tensors for split-gear layout")
 
+    # Refuse replacement keys absent from body GGUF
+    body_names = set(body.tensor_map.keys())
+    unmatched_rep = sorted(n for n in pf.replacements.keys() if n not in body_names)
+    if unmatched_rep:
+        raise SystemExit(f"REFUSE: plane file contains .replace tensors absent from body GGUF: {unmatched_rep[:5]}")
+
     # Identify body expert tensors per layer
     body_exp_by_layer: dict[int, list[str]] = {}
     for t in body.tensors:
@@ -786,12 +929,64 @@ def _plan_from_planes_split_gear(
 
     ref_tensors: list[OutputTensorSpec] = []
 
-    # Copy all non-dropped body tensors
+    # Copy all non-dropped body tensors (applying §5.2 pruning and §5.4 replacements to routers/biases)
     for t in body.tensors:
         if t.name in drop_tensors:
             continue
-        n_elems = int(math.prod(t.shape_c))
         t_in_name = type_name(t.ggml_type)
+        rm = ROUTER_TENSOR_RE.match(t.name)
+        em = EXPERT_TENSOR_RE.match(t.name)
+        keep_idx: np.ndarray | None = None
+        if prune_plan is not None:
+            if rm is not None:
+                keep_idx = prune_plan.keep_by_layer.get(int(rm.group(1)))
+            elif em is not None and em.group(1) is not None:
+                keep_idx = prune_plan.keep_by_layer.get(int(em.group(1)))
+
+        eff_shape = (int(keep_idx.size), *t.shape_c[1:]) if keep_idx is not None else t.shape_c
+        if t.name in pf.replacements:
+            rep_tid, rep_bytes, rep_sha, _ = resolve_replacement_tensor(
+                pf, t.name, eff_shape, keep_idx,
+                prune_plan.n_expert_orig if prune_plan is not None else None,
+                sha256_array_f32,
+            )
+            n_el = int(math.prod(eff_shape))
+            spec = OutputTensorSpec(
+                name=t.name, shape_c=eff_shape, ggml_type=rep_tid, nbytes=len(rep_bytes),
+                data_fn=lambda b=rep_bytes: np.frombuffer(b, dtype=np.uint8),
+            )
+            rep = TensorReportEntry(
+                name=t.name, shape=list(eff_shape), type_in=t_in_name, type_out=type_name(rep_tid),
+                status="replaced", n_elems=n_el, bytes_out=len(rep_bytes),
+                bpw=8.0 * len(rep_bytes) / n_el if n_el else 0.0, reason="replacement from plane file",
+            )
+            plan.tensors.append(
+                PlannedTensor(spec=spec, report=rep, expected_f32_sha256=rep_sha, check_readback=True)
+            )
+            ref_tensors.append(spec)
+            continue
+
+        if keep_idx is not None:
+            new_sh, new_tid, sl_bytes, sl_f32 = slice_body_tensor_axis0(body, t.name, keep_idx)
+            n_el = int(math.prod(new_sh))
+            spec = OutputTensorSpec(
+                name=t.name, shape_c=new_sh, ggml_type=new_tid, nbytes=len(sl_bytes),
+                data_fn=lambda b=sl_bytes: np.frombuffer(b, dtype=np.uint8),
+            )
+            rep = TensorReportEntry(
+                name=t.name, shape=list(new_sh), type_in=t_in_name, type_out=t_in_name,
+                status="replaced", n_elems=n_el, bytes_out=len(sl_bytes),
+                bpw=8.0 * len(sl_bytes) / n_el if n_el else 0.0, reason="pruned expert rows",
+            )
+            plan.tensors.append(
+                PlannedTensor(
+                    spec=spec, report=rep, expected_f32_sha256=sha256_array_f32(sl_f32), check_readback=True
+                )
+            )
+            ref_tensors.append(spec)
+            continue
+
+        n_elems = int(math.prod(t.shape_c))
         spec = OutputTensorSpec(
             name=t.name, shape_c=t.shape_c, ggml_type=t.ggml_type, nbytes=t.nbytes,
             data_fn=lambda nm=t.name: body.tensor_u8_view(nm),
@@ -826,7 +1021,9 @@ def _plan_from_planes_split_gear(
         ]
 
     used_gears: set[str] = set()
-    # Emit split-gear tensors per layer (streaming: read metadata + tiny .planes now, pack lazily in data_fn)
+    planes_by_layer: dict[int, np.ndarray] = {}
+    orig_planes_by_layer: dict[int, np.ndarray] = {}
+
     def _sg_planes_meta(nm: str) -> tuple[tuple[int, ...], bool, np.ndarray | None]:
         ent = pf.weights[nm]
         pl_arr: np.ndarray | None = None
@@ -861,8 +1058,8 @@ def _plan_from_planes_split_gear(
 
         dn_shape, dn_has2, dn_pl = _sg_planes_meta(entry_map["down"])
 
-        E, two_I, D = gu_shape
-        if dn_shape[0] != E or dn_shape[1] != D or dn_shape[2] * 2 != two_I:
+        E_orig, two_I, D = gu_shape
+        if dn_shape[0] != E_orig or dn_shape[1] != D or dn_shape[2] * 2 != two_I:
             raise SystemExit(
                 f"REFUSE: layer {li} shape mismatch gate_up={gu_shape} vs down={dn_shape}"
             )
@@ -870,30 +1067,43 @@ def _plan_from_planes_split_gear(
         if (I % QK) != 0 or (D % QK) != 0:
             raise SystemExit(f"REFUSE: layer {li} widths D={D}, I={I} not multiples of 128")
 
-        # Determine per-expert plane counts (1 or 2)
+        # Determine per-expert plane counts (1 or 2), slicing by keep_idx if pruned
         if gu_pl is not None and dn_pl is not None and not np.array_equal(gu_pl, dn_pl):
             raise SystemExit(f"REFUSE: layer {li} mismatched .planes between gate_up and down")
-        pl = gu_pl if gu_pl is not None else dn_pl
-        if pl is None:
+        pl_raw = gu_pl if gu_pl is not None else dn_pl
+        if pl_raw is None:
             has2 = gu_has2 and dn_has2
-            pl = np.full((E,), 2 if has2 else 1, dtype=np.uint8)
+            pl_raw = np.full((E_orig,), 2 if has2 else 1, dtype=np.uint8)
+
+        keep_idx_l = prune_plan.keep_by_layer.get(li) if prune_plan is not None else None
+        orig_planes_by_layer[li] = pl_raw
+        pl = pl_raw[keep_idx_l] if keep_idx_l is not None else pl_raw
+        E = int(pl.size)
+        planes_by_layer[li] = pl
 
         gears_for_e = ["ptq1_0" if int(pl[e]) == 1 else "ptq2_0" for e in range(E)]
         emap = np.zeros((2, E), dtype="<i2")
 
-        def _load_layer_proj(emap_l: dict[str, str], is_down: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        def _load_layer_proj(
+            emap_l: dict[str, str], is_down: bool, kidx_l: np.ndarray | None
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
             if is_down:
                 t1, s1, t2, s2, _ = pf.load_weight(emap_l["down"])
-                return t1, s1, t2, s2
-            if "gate_up" in emap_l:
+            elif "gate_up" in emap_l:
                 t1, s1, t2, s2, _ = pf.load_weight(emap_l["gate_up"])
-                return t1, s1, t2, s2
-            gt1, gs1, gt2, gs2, _ = pf.load_weight(emap_l["gate"])
-            ut1, us1, ut2, us2, _ = pf.load_weight(emap_l["up"])
-            t1 = np.concatenate([gt1, ut1], axis=1)
-            s1 = np.concatenate([gs1, us1], axis=1)
-            t2 = np.concatenate([gt2, ut2], axis=1) if gt2 is not None and ut2 is not None else None
-            s2 = np.concatenate([gs2, us2], axis=1) if gs2 is not None and us2 is not None else None
+            else:
+                gt1, gs1, gt2, gs2, _ = pf.load_weight(emap_l["gate"])
+                ut1, us1, ut2, us2, _ = pf.load_weight(emap_l["up"])
+                t1 = np.concatenate([gt1, ut1], axis=1)
+                s1 = np.concatenate([gs1, us1], axis=1)
+                t2 = np.concatenate([gt2, ut2], axis=1) if gt2 is not None and ut2 is not None else None
+                s2 = np.concatenate([gs2, us2], axis=1) if gs2 is not None and us2 is not None else None
+            if kidx_l is not None:
+                t1 = t1[kidx_l]
+                s1 = s1[kidx_l]
+                if t2 is not None and s2 is not None:
+                    t2 = t2[kidx_l]
+                    s2 = s2[kidx_l]
             return t1, s1, t2, s2
 
         for gear in ("ptq2_0", "ptq1_0"):
@@ -921,10 +1131,15 @@ def _plan_from_planes_split_gear(
                 pt_slot: list[PlannedTensor] = []
 
                 def _make_sg_encode(
-                    emap_l: dict[str, str], is_dn: bool, mem_idx: list[int], g_name: str, slot_ref: list[PlannedTensor]
+                    emap_l: dict[str, str],
+                    is_dn: bool,
+                    kidx_l: np.ndarray | None,
+                    mem_idx: list[int],
+                    g_name: str,
+                    slot_ref: list[PlannedTensor],
                 ) -> Callable[[], np.ndarray]:
                     def _encode() -> np.ndarray:
-                        t1, s1, t2, s2 = _load_layer_proj(emap_l, is_dn)
+                        t1, s1, t2, s2 = _load_layer_proj(emap_l, is_dn, kidx_l)
                         if g_name == "ptq1_0":
                             tr_l, sc_l = [t1[mem_idx]], [s1[mem_idx]]
                         else:
@@ -938,7 +1153,7 @@ def _plan_from_planes_split_gear(
 
                 spec = OutputTensorSpec(
                     name=proj_nm, shape_c=shp, ggml_type=g_type, nbytes=nb,
-                    data_fn=_make_sg_encode(entry_map, is_down, mem, gear, pt_slot),
+                    data_fn=_make_sg_encode(entry_map, is_down, keep_idx_l, mem, gear, pt_slot),
                 )
                 pt = PlannedTensor(
                     spec=spec, report=rep,
@@ -967,10 +1182,10 @@ def _plan_from_planes_split_gear(
 
         # Lazy un-rotated F32 reference expert tensors (only evaluated if --reference-out is requested)
         def _make_sg_ref(
-            emap_l: dict[str, str], pl_l: np.ndarray, is_dn: bool, slice_part: str = "full"
+            emap_l: dict[str, str], pl_l: np.ndarray, kidx_l: np.ndarray | None, is_dn: bool, slice_part: str = "full"
         ) -> Callable[[], np.ndarray]:
             def _ref() -> np.ndarray:
-                t1, s1, t2, s2 = _load_layer_proj(emap_l, is_dn)
+                t1, s1, t2, s2 = _load_layer_proj(emap_l, is_dn, kidx_l)
                 arr = dequant_from_planes([t1], [s1])
                 if t2 is not None and s2 is not None:
                     m2 = pl_l == 2
@@ -995,7 +1210,7 @@ def _plan_from_planes_split_gear(
                 OutputTensorSpec(
                     name=f"blk.{li}.ffn_gate_up_exps.weight", shape_c=(E, two_I, D),
                     ggml_type=GGML_TYPE_F32, nbytes=E * two_I * D * 4,
-                    data_fn=_make_sg_ref(entry_map, pl, False, "full"),
+                    data_fn=_make_sg_ref(entry_map, pl, keep_idx_l, False, "full"),
                 )
             )
         else:
@@ -1003,21 +1218,21 @@ def _plan_from_planes_split_gear(
                 OutputTensorSpec(
                     name=f"blk.{li}.ffn_gate_exps.weight", shape_c=(E, I, D),
                     ggml_type=GGML_TYPE_F32, nbytes=E * I * D * 4,
-                    data_fn=_make_sg_ref(entry_map, pl, False, "gate"),
+                    data_fn=_make_sg_ref(entry_map, pl, keep_idx_l, False, "gate"),
                 )
             )
             ref_tensors.append(
                 OutputTensorSpec(
                     name=f"blk.{li}.ffn_up_exps.weight", shape_c=(E, I, D),
                     ggml_type=GGML_TYPE_F32, nbytes=E * I * D * 4,
-                    data_fn=_make_sg_ref(entry_map, pl, False, "up"),
+                    data_fn=_make_sg_ref(entry_map, pl, keep_idx_l, False, "up"),
                 )
             )
         ref_tensors.append(
             OutputTensorSpec(
                 name=f"blk.{li}.ffn_down_exps.weight", shape_c=(E, D, I),
                 ggml_type=GGML_TYPE_F32, nbytes=E * D * I * 4,
-                data_fn=_make_sg_ref(entry_map, pl, True, "full"),
+                data_fn=_make_sg_ref(entry_map, pl, keep_idx_l, True, "full"),
             )
         )
 
@@ -1040,15 +1255,36 @@ def _plan_from_planes_split_gear(
                 )
             )
 
+    extra_kvs: list[GgufKV] = []
+    ref_extra_kvs: list[GgufKV] = []
+    if prune_plan is not None:
+        ek_kv = GgufKV(f"{arch}.expert_count", prune_plan.n_kept, int(GGUFValueType.UINT32))
+        extra_kvs.append(ek_kv)
+        ref_extra_kvs.append(ek_kv)
+        extra_kvs.extend(build_expert_keep_kvs(prune_plan))
+
+    peel_items, peel_kvs = build_peel_specs_and_kvs(
+        body, pf, prune_plan, planes_by_layer, sha256_array_f32, orig_planes_by_layer=orig_planes_by_layer
+    )
+    for sp, rp, sh_fn in peel_items:
+        plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
+    extra_kvs.extend(peel_kvs)
+
+    corr_items, corr_kvs = build_extra_corr_specs_and_kvs(pf, s_in, s_mid, sha256_array_f32, prune_plan=prune_plan)
+    for sp, rp, sh_fn in corr_items:
+        plan.tensors.append(PlannedTensor(spec=sp, report=rp, expected_sha_fn=sh_fn, check_readback=True))
+    extra_kvs.extend(corr_kvs)
+
     gear_ids_obj = {g: GEAR_ID[g] for g in sorted(used_gears, key=lambda x: GEAR_ID[x])}
     sg_kvs = [
         GgufKV("tritspeed.layout", "split_gear_fused", int(GGUFValueType.STRING)),
         GgufKV("tritspeed.exp_map_gear_ids", json.dumps(gear_ids_obj, separators=(",", ":")), int(GGUFValueType.STRING)),
         *rot_kvs,
+        *extra_kvs,
     ]
     drop_ref_kv = {kv.key for kv in body.kvs if kv.key.startswith("tritspeed.")}
     plan.kvs = _upsert_kvs(body.kvs, sg_kvs, drop_keys={kv.key for kv in body.kvs if kv.key.startswith("tritspeed.rot_")})
-    plan.ref_kvs = _upsert_kvs(body.kvs, [], drop_keys=drop_ref_kv)
+    plan.ref_kvs = _upsert_kvs(body.kvs, ref_extra_kvs, drop_keys=drop_ref_kv)
     plan.ref_tensors = ref_tensors
     plan.rotation_summary = _extract_rotation_summary_from_kvs(plan.kvs)
     return plan
@@ -1177,6 +1413,79 @@ def run_check3_load_and_run(
 # Main packing orchestration
 # ---------------------------------------------------------------------------
 
+def _apply_merge_lora_to_plan(
+    plan: PackPlan,
+    body: GgufInput,
+    merge_lora_dir: str | os.PathLike[str],
+    base_hf_dir: str | os.PathLike[str] | None = None,
+) -> None:
+    """Merge a PEFT body LoRA into non-ternary body tensors at their own type (§5.5).
+
+    Ternary/packed expert tensors are NEVER merged into (hard refusal).
+    """
+    from .formats import f32_to_bf16_u8
+    from .gguf_io import GGMLQuantizationType, gguf as gguf_mod
+    from .lora import compute_peft_gguf_deltas
+
+    deltas = compute_peft_gguf_deltas(merge_lora_dir, body, base_hf_dir)
+    by_name = {pt.spec.name: pt for pt in plan.tensors}
+    ref_by_name = {rt.name: i for i, rt in enumerate(plan.ref_tensors)} if plan.ref_tensors is not None else {}
+
+    for gname, dw_f64 in sorted(deltas.items()):
+        if gname not in by_name:
+            raise SystemExit(f"REFUSE (--merge-lora): adapted weight {gname!r} is absent from output plan")
+        pt = by_name[gname]
+        if pt.report.status in ("packed", "relabelled") or EXPERT_TENSOR_RE.match(gname):
+            raise SystemExit(
+                f"REFUSE (--merge-lora): cannot merge body LoRA into ternary/expert tensor {gname!r}; "
+                f"ternary experts are never merged into"
+            )
+        if tuple(dw_f64.shape) != pt.spec.shape_c:
+            raise SystemExit(
+                f"REFUSE (--merge-lora): delta shape {tuple(dw_f64.shape)} != tensor shape {pt.spec.shape_c} for {gname!r}"
+            )
+
+        raw_u8 = np.ascontiguousarray(pt.spec.data_fn(), dtype=np.uint8)
+        tid = pt.spec.ggml_type
+        shp = pt.spec.shape_c
+        if tid == GGML_TYPE_F32:
+            w64 = raw_u8.view("<f4").reshape(shp).astype(np.float64)
+            merged_f32 = np.ascontiguousarray((w64 + dw_f64).astype("<f4"))
+            out_bytes = merged_f32.tobytes()
+            out_f32 = merged_f32
+        elif tid == GGML_TYPE_F16:
+            w64 = raw_u8.view("<f2").reshape(shp).astype(np.float64)
+            merged_f16 = np.ascontiguousarray((w64 + dw_f64).astype("<f2"))
+            out_bytes = merged_f16.tobytes()
+            out_f32 = merged_f16.astype(np.float32)
+        elif tid == GGML_TYPE_BF16:
+            w64 = bf16_to_f32(raw_u8, shp).astype(np.float64)
+            merged_u8 = f32_to_bf16_u8((w64 + dw_f64).astype(np.float32))
+            out_bytes = merged_u8.tobytes()
+            out_f32 = bf16_to_f32(merged_u8, shp)
+        else:
+            # Non-ternary quantized body tensor (e.g. Q8_0 / Q4_K): dequantize, add delta in f64, re-quantize
+            qtype = GGMLQuantizationType(tid)
+            w_f32 = gguf_mod.dequantize(raw_u8, qtype).reshape(shp)
+            merged_f32 = (w_f32.astype(np.float64) + dw_f64).astype(np.float32)
+            req = gguf_mod.quants.quantize(merged_f32, qtype)
+            out_bytes = np.ascontiguousarray(req, dtype=np.uint8).tobytes()
+            out_f32 = gguf_mod.dequantize(np.frombuffer(out_bytes, dtype=np.uint8), qtype).reshape(shp)
+
+        new_spec = OutputTensorSpec(
+            name=gname, shape_c=shp, ggml_type=tid, nbytes=len(out_bytes),
+            data_fn=lambda b=out_bytes: np.frombuffer(b, dtype=np.uint8),
+        )
+        pt.spec = new_spec
+        pt.report.status = "replaced"
+        pt.report.reason = "merged body LoRA"
+        pt.expected_f32_sha256 = sha256_array_f32(out_f32)
+        pt.source_f32_sha256 = None
+        pt.check_readback = True
+        if plan.ref_tensors is not None and gname in ref_by_name:
+            plan.ref_tensors[ref_by_name[gname]] = new_spec
+
+
 def pack_model(
     in_path: str | os.PathLike[str],
     out_path: str | os.PathLike[str],
@@ -1185,6 +1494,11 @@ def pack_model(
     layout: str = "uniform",
     alignment: int = 16384,
     allow_scale_rounding: bool = False,
+    allow_reweight: bool = False,
+    allow_engine_pending: bool = False,
+    usage_profile: str | os.PathLike[str] | None = None,
+    merge_lora: str | os.PathLike[str] | None = None,
+    base_hf: str | os.PathLike[str] | None = None,
     strict: bool = False,
     keep_regex: str | None = None,
     reference_out: str | os.PathLike[str] | None = None,
@@ -1242,12 +1556,25 @@ def pack_model(
                     )
                 elif layout == "uniform":
                     assert pf is not None
-                    plan = _plan_from_planes_uniform(gguf_in, pf, alignment)
+                    plan = _plan_from_planes_uniform(
+                        gguf_in, pf, alignment,
+                        allow_reweight=allow_reweight,
+                        allow_engine_pending=allow_engine_pending,
+                        usage_profile_path=str(usage_profile) if usage_profile else None,
+                    )
                 else:
                     assert pf is not None
-                    plan = _plan_from_planes_split_gear(gguf_in, pf, alignment)
+                    plan = _plan_from_planes_split_gear(
+                        gguf_in, pf, alignment,
+                        allow_reweight=allow_reweight,
+                        allow_engine_pending=allow_engine_pending,
+                        usage_profile_path=str(usage_profile) if usage_profile else None,
+                    )
 
-                # Pluggable Part C transform hooks (keep lists, replacement routers, corrections)
+                if merge_lora:
+                    _apply_merge_lora_to_plan(plan, gguf_in, merge_lora, base_hf)
+
+                # Pluggable Part C transform hooks
                 for fn in transforms:
                     fn(plan)
 
@@ -1265,6 +1592,10 @@ def pack_model(
                     GgufKV("tritspeed.type_registry", reg_json, int(GGUFValueType.STRING)),
                     GgufKV("tritspeed.builder", json.dumps(builder_info, separators=(",", ":")), int(GGUFValueType.STRING)),
                 ]
+                if plan.requires:
+                    meta_kvs.append(
+                        GgufKV("tritspeed.requires", list(plan.requires), int(GGUFValueType.ARRAY), int(GGUFValueType.STRING))
+                    )
                 final_kvs = _upsert_kvs(plan.kvs, meta_kvs)
 
                 # Stream output GGUF to <out>.partial via stock gguf-py; rename to <out> only after Checks 1-3 pass
@@ -1315,7 +1646,7 @@ def pack_model(
                                 r_tensors.append(pt.spec)
                         r_kvs = plan.kvs
                     write_gguf_via_gguf_py(ref_path, arch=plan.arch, kvs=r_kvs, tensors=r_tensors, alignment=32)
-                elif src_is_ggml_readable:
+                elif src_is_ggml_readable and not merge_lora:
                     # Stock-loadable float or ternary GGUF (Q2_0/TQ1_0/TQ2_0) is the Check 3 logits reference by default
                     ref_path = in_p
             finally:
@@ -1336,11 +1667,14 @@ def pack_model(
                 raise SystemExit(
                     f"CHECK 1 FAILED: tensor {pt.spec.name!r} type mismatch (wrote {pt.spec.ggml_type}, read {tid})"
                 )
-            if pt.expected_f32_sha256 is not None and got_sha != pt.expected_f32_sha256:
+            exp_sha = pt.expected_f32_sha256
+            if exp_sha is None and pt.expected_sha_fn is not None:
+                exp_sha = pt.expected_sha_fn() or None
+            if exp_sha is not None and got_sha != exp_sha:
                 pt.report.readback_ok = False
                 raise SystemExit(
                     f"CHECK 1 FAILED: bit-identical read-back mismatch on {pt.spec.name!r} "
-                    f"(expected {pt.expected_f32_sha256}, ggml decoded {got_sha})"
+                    f"(expected {exp_sha}, ggml decoded {got_sha})"
                 )
             pt.report.readback_ok = True
             n_checked += 1
@@ -1368,9 +1702,12 @@ def pack_model(
                     if not ok:
                         raise SystemExit(f"CHECK 2 FAILED: unexpected source mismatch on {pt.spec.name!r}")
         else:
-            src_ggml_hashes = run_ts_gguf_check_hash(check_tool, in_p) if src_is_ggml_readable else None
+            src_ggml_hashes = run_ts_gguf_check_hash(check_tool, in_p) if (src_is_ggml_readable and not merge_lora) else None
             for pt in plan.tensors:
                 if not pt.check_readback:
+                    continue
+                if pt.report.status == "replaced" and pt.source_f32_sha256 is None:
+                    pt.report.source_fidelity_ok = True
                     continue
                 expected_src_sha = (
                     src_ggml_hashes[pt.spec.name][3]
@@ -1431,6 +1768,10 @@ def pack_model(
         },
     )
     report.finalize_summary()
+    if plan.pruning_summary is not None:
+        report.summary["pruning"] = plan.pruning_summary
+    if plan.requires:
+        report.summary["requires"] = list(plan.requires)
 
     json_p = Path(report_json) if report_json else Path(str(out_p) + ".report.json")
     txt_p = Path(report_txt) if report_txt else None
@@ -1450,6 +1791,19 @@ def _add_pack_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--layout", choices=("uniform", "split-gear"), default="uniform", help="Output layout (default: uniform)")
     ap.add_argument("--alignment", type=int, default=16384, help="GGUF tensor alignment in bytes (default: 16384)")
     ap.add_argument("--allow-scale-rounding", action="store_true", help="Permit fp16 rounding of non-fp16 float scales")
+    ap.add_argument("--allow-reweight", action="store_true", help="Permit pruning on non-renormalizing MoE archs (§5.2)")
+    ap.add_argument(
+        "--allow-engine-pending",
+        action="store_true",
+        help="Permit emitting engine-pending tensors (peel-pr54 / corr-c2); writes tritspeed.requires metadata",
+    )
+    ap.add_argument(
+        "--usage-profile",
+        default="",
+        help="Optional TSUSAGE1 usage/hot-set file (refused when pruning renumbers expert IDs)",
+    )
+    ap.add_argument("--merge-lora", default="", help="Optional PEFT body LoRA dir to merge into non-ternary body tensors (§5.5)")
+    ap.add_argument("--base-hf", default="", help="Optional HF config dir for --merge-lora")
     ap.add_argument("--strict", action="store_true", help="Refuse if any candidate tensor is not exact ternary")
     ap.add_argument("--keep-regex", default="", help="Optional regex of tensor names to always keep as source")
     ap.add_argument("--reference-out", default="", help="Optional path to write an F32 reference GGUF for Check 3")
@@ -1465,13 +1819,14 @@ def _add_pack_args(ap: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    # Support both `tritspeed-pack pack --in ...` and `tritspeed-pack --in ...`
-    # so sibling subcommands (e.g. Part C `tritspeed-pack lora`) plug in cleanly.
+    if args_list and args_list[0] == "lora":
+        from .lora import main_lora
+        return main_lora(args_list[1:])
     if args_list and args_list[0] == "pack":
         args_list = args_list[1:]
     ap = argparse.ArgumentParser(
         prog="tritspeed-pack",
-        description="Pack ternary models (float GGUF, ternary GGUF, or body GGUF + plane file) into TritSpeed v2 GGUF.",
+        description="Pack ternary models (float GGUF, ternary GGUF, or body GGUF + plane file) into TritSpeed v2 GGUF, or export body LoRA (`tritspeed-pack lora`).",
     )
     _add_pack_args(ap)
     ns = ap.parse_args(args_list)
@@ -1482,6 +1837,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         layout=ns.layout,
         alignment=ns.alignment,
         allow_scale_rounding=ns.allow_scale_rounding,
+        allow_reweight=ns.allow_reweight,
+        allow_engine_pending=ns.allow_engine_pending,
+        usage_profile=ns.usage_profile or None,
+        merge_lora=ns.merge_lora or None,
+        base_hf=ns.base_hf or None,
         strict=ns.strict,
         keep_regex=ns.keep_regex or None,
         reference_out=ns.reference_out or None,

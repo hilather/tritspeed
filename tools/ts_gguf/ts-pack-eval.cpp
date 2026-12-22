@@ -76,12 +76,14 @@ static int cmd_backends() {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) die("usage: ts-pack-eval backends | run -m MODEL -f PROMPTS.nul [-n 32] [-ngl 0] [-t 4] [-o LOGITS.bin]");
+    if (argc < 2) die("usage: ts-pack-eval backends | run -m MODEL -f PROMPTS.nul [-n 32] [-ngl 0] [-t 4] [-o LOGITS.bin] [--lora ADAPTER.gguf] [--lora-scale 1.0]");
     std::string cmd = argv[1];
     if (cmd == "backends") return cmd_backends();
     if (cmd != "run") die("unknown command");
 
     std::string model_path, prompt_file, logits_out;
+    std::vector<std::string> lora_paths;
+    float lora_scale = 1.0f;
     int n_gen = 32, ngl = 0, n_threads = 4;
     for (int i = 2; i + 1 < argc; i += 2) {
         std::string k = argv[i];
@@ -91,6 +93,8 @@ int main(int argc, char ** argv) {
         else if (k == "-ngl") ngl = atoi(argv[i + 1]);
         else if (k == "-t") n_threads = atoi(argv[i + 1]);
         else if (k == "-o") logits_out = argv[i + 1];
+        else if (k == "--lora") lora_paths.push_back(argv[i + 1]);
+        else if (k == "--lora-scale") lora_scale = strtof(argv[i + 1], nullptr);
         else die("unknown option");
     }
     if (model_path.empty() || prompt_file.empty()) die("-m and -f are required");
@@ -128,6 +132,26 @@ int main(int argc, char ** argv) {
     if (!ctx) {
         llama_model_free(model);
         die("failed to create llama_context");
+    }
+
+    std::vector<llama_adapter_lora *> loras;
+    std::vector<float> lora_scales;
+    for (const auto & lp : lora_paths) {
+        llama_adapter_lora * a = llama_adapter_lora_init(model, lp.c_str());
+        if (!a) {
+            llama_free(ctx);
+            llama_model_free(model);
+            die(("failed to load LoRA adapter: " + lp).c_str());
+        }
+        loras.push_back(a);
+        lora_scales.push_back(lora_scale);
+    }
+    if (!loras.empty()) {
+        if (llama_set_adapters_lora(ctx, loras.data(), loras.size(), lora_scales.data()) != 0) {
+            llama_free(ctx);
+            llama_model_free(model);
+            die("llama_set_adapters_lora failed");
+        }
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);

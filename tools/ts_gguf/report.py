@@ -105,6 +105,9 @@ class PackReport:
             f"  packed bpw : {s.get('packed_bpw', 0.0):.4f} "
             f"(overall {s.get('overall_bpw', 0.0):.4f}, max_scale_rel_err={s.get('max_scale_rel_err', 0.0):.3e})",
         ]
+        reqs = s.get("requires") or []
+        if reqs:
+            lines.append(f"  requires   : {', '.join(reqs)} (engine-pending; requires matching llama.cpp runtime)")
         kept_reasons = s.get("kept_reasons") or {}
         if kept_reasons:
             lines.append("  kept-as-source:")

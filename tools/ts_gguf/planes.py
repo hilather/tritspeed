@@ -224,6 +224,10 @@ class PlaneFileHeader:
     source_revision: str = ""
     rotation: RotationSpec = field(default_factory=RotationSpec)
     recipe: dict[str, Any] = field(default_factory=dict)
+    # Part C optional metadata blocks
+    peel: dict[str, Any] = field(default_factory=dict)          # {"rotated": bool, "1p_only": bool}
+    router_basis: str = "unrotated"                             # "unrotated" (required) or "rotated" (refused)
+    corr: dict[str, Any] = field(default_factory=dict)          # {"scale": float|dict, "basis": "unrotated"|"rotated", "binary": bool}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PlaneFileHeader:
@@ -236,16 +240,26 @@ class PlaneFileHeader:
             source_revision=str(d.get("source_revision", "")),
             rotation=RotationSpec.from_dict(d.get("rotation")),
             recipe=dict(d.get("recipe", {})),
+            peel=dict(d.get("peel", {})),
+            router_basis=str(d.get("router_basis", "unrotated")),
+            corr=dict(d.get("corr", {})),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "version": self.version,
             "source_model_id": self.source_model_id,
             "source_revision": self.source_revision,
             "rotation": self.rotation.to_dict(),
             "recipe": self.recipe,
         }
+        if self.peel:
+            out["peel"] = self.peel
+        if self.router_basis != "unrotated":
+            out["router_basis"] = self.router_basis
+        if self.corr:
+            out["corr"] = self.corr
+        return out
 
 
 class PlaneFile:
@@ -371,6 +385,31 @@ class PlaneFile:
 
     def get_raw_tensor(self, name: str) -> np.ndarray:
         return self._reader.get_tensor(name)
+
+    def get_tensor_info(self, name: str) -> tuple[str, tuple[int, ...]]:
+        return self._reader.get_tensor_info(name)
+
+    def load_keep_mask(self, layer_idx: int) -> np.ndarray:
+        """Load and validate blk.<layer_idx>.keep (uint8 [n_expert] in {0, 1})."""
+        key = self.keep_masks[layer_idx]
+        dt, shp = self._reader.get_tensor_info(key)
+        if dt != "U8" or len(shp) != 1:
+            raise ValueError(f"REFUSE: {key} must be 1D U8, got {dt}{shp}")
+        arr = np.array(self._reader.get_tensor(key), dtype=np.uint8, copy=True)
+        if not np.all((arr == 0) | (arr == 1)):
+            raise ValueError(f"REFUSE: {key} contains values outside {{0, 1}}")
+        return arr
+
+    def load_replacement_tensor(self, gguf_name: str) -> tuple[str, np.ndarray]:
+        """Load `{gguf_name}.replace` (F32 or F16) and validate finiteness."""
+        key = self.replacements[gguf_name]
+        dt, _ = self._reader.get_tensor_info(key)
+        if dt not in ("F32", "F16"):
+            raise ValueError(f"REFUSE: replacement tensor {key!r} must be F32 or F16, got {dt}")
+        arr = np.array(self._reader.get_tensor(key), copy=True)
+        if not np.all(np.isfinite(arr.astype(np.float32))):
+            raise ValueError(f"REFUSE: replacement tensor {key!r} contains NaN or Inf")
+        return dt, arr
 
     def load_weight(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Return (t1_i8, s1_f16, t2_i8_or_None, s2_f16_or_None, planes_u8_or_None)."""
