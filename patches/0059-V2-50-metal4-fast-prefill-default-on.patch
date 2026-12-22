@@ -1,0 +1,90 @@
+From 3b1daeae3fb4d7064b73f805cccd2858cf07e3e6 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:21:53 -0500
+Subject: [PATCH] V2-50: Metal 4 fast prefill on by default
+ (TRITSPEED_METAL4_FAST_PREFILL=0 or TRITSPEED_EXACT_FP32=1 for the bit-exact
+ path)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp      | 23 ++++++++++++++-------
+ ggml/src/ggml-metal/kernels/tritspeed.metal |  4 ++--
+ 2 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 3a50075..2a54e95 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2756,12 +2756,22 @@ static bool ggml_metal_ts_exact_fp32() {
+     return val;
+ }
+ 
++// TRITSPEED_METAL4_FAST_PREFILL: Metal 4 NAX prefill (PTQ NAX + Sparse GQA FA tensor path).
++// Default ON (V2-50); only takes effect on devices with tensor support (has_tensor, Metal 4).
++// Set TRITSPEED_METAL4_FAST_PREFILL=0 (or TRITSPEED_EXACT_FP32=1) for the bit-exact path.
++static bool ggml_metal_ts_fast_prefill() {
++    static const bool val = []() {
++        const char * fast = std::getenv("TRITSPEED_METAL4_FAST_PREFILL");
++        return (fast && fast[0] != '\0') ? (std::atoi(fast) != 0) : true;
++    }();
++    return val;
++}
++
+ static bool ggml_metal_ts_moe_ptq_tensor_flag() {
+     static const bool val = []() {
+         const char * env = std::getenv("TRITSPEED_METAL_PTQ_TENSOR");
+         if (env && env[0] != '\0') return std::atoi(env) != 0;
+-        const char * fast = std::getenv("TRITSPEED_METAL4_FAST_PREFILL");
+-        if (fast && fast[0] != '\0' && std::atoi(fast) != 0) return true;
++        if (ggml_metal_ts_fast_prefill()) return true;
+         const char * prec = std::getenv("TRITSPEED_METAL_PTQ_PREC");
+         if (prec && (std::strcmp(prec, "fp16") == 0 || std::strcmp(prec, "2") == 0)) return true;
+         const char * f16 = std::getenv("TRITSPEED_METAL_PTQ_FP16_PREFILL");
+@@ -3513,7 +3523,7 @@ int ggml_metal_op_ts_moe_3gear(ggml_metal_op_t ctx, int idx) {
+     // =========================================================================
+     // Pure-PTQ (TS_PTQ1_0 + TS_PTQ2_0) Metal 4 Neural Accelerator Prefill & Fast Decode
+     // User switch:
+-    //   TRITSPEED_METAL4_FAST_PREFILL    (default 0): opt-in Metal 4 NAX prefill (PTQ NAX + Sparse GQA FA; disabled by TRITSPEED_EXACT_FP32=1)
++    //   TRITSPEED_METAL4_FAST_PREFILL    (default 1 since V2-50): Metal 4 NAX prefill (PTQ NAX + Sparse GQA FA); =0 or TRITSPEED_EXACT_FP32=1 gives the bit-exact path
+     //   TRITSPEED_METAL_PTQ_PREC         (default fp32; opt-in fp16 [NON-EXACT FP16-input/FP32-accum])
+     // Debug / tuning overrides:
+     //   TRITSPEED_METAL_PTQ_TENSOR, TRITSPEED_METAL_PTQ_MULTIBUCKET, TRITSPEED_METAL_PTQ_NTILE,
+@@ -6051,8 +6061,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_op_concurrency_reset(ctx);
+         }
+ 
+-        // Opt-in Metal 4 GQA-grouped Sparse FlashAttention tensor path (default OFF; non-bit-identical due to half Q/P inputs, matching dense fa_tensor).
+-        // Enable via TRITSPEED_METAL_SPARSE_FA_TENSOR=1 or TRITSPEED_METAL4_FAST_PREFILL=1; disabled by TRITSPEED_EXACT_FP32=1.
++        // Metal 4 GQA-grouped Sparse FlashAttention tensor path (non-bit-identical due to half Q/P inputs, matching dense fa_tensor).
++        // On by default via TRITSPEED_METAL4_FAST_PREFILL (default 1); TRITSPEED_METAL_SPARSE_FA_TENSOR overrides; disabled by TRITSPEED_EXACT_FP32=1.
+         static int s_sparse_fa_tensor = -1;
+         if (s_sparse_fa_tensor < 0) {
+             const char * exact = getenv("TRITSPEED_EXACT_FP32");
+@@ -6063,8 +6073,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+                 if (env && env[0] != '\0') {
+                     s_sparse_fa_tensor = atoi(env);
+                 } else {
+-                    const char * fast = getenv("TRITSPEED_METAL4_FAST_PREFILL");
+-                    s_sparse_fa_tensor = (fast && fast[0] != '\0' && atoi(fast) != 0) ? 1 : 0;
++                    s_sparse_fa_tensor = ggml_metal_ts_fast_prefill() ? 1 : 0;
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-metal/kernels/tritspeed.metal b/ggml/src/ggml-metal/kernels/tritspeed.metal
+index 338145b..a4dd697 100644
+--- a/ggml/src/ggml-metal/kernels/tritspeed.metal
++++ b/ggml/src/ggml-metal/kernels/tritspeed.metal
+@@ -4898,8 +4898,8 @@ kernel void kernel_ts_moe_tq2_down_mm_nb1_n8_f32_tensor(
+ // Pure-PTQ (TS_PTQ1_0 + TS_PTQ2_0) Metal 4 Neural Accelerator Prefill (Apple11/M5+/M6)
+ // FP32-input / FP32-accum matmul2d (M=32, K_SUB=64, N_TILE in {8, 16, 32}).
+ // Note: matmul2d reduction order differs from the SIMT baseline, so this path is
+-// opt-in (TRITSPEED_METAL_PTQ_TENSOR=1 / TRITSPEED_METAL4_FAST_PREFILL=1) and
+-// disabled whenever TRITSPEED_EXACT_FP32=1.
++// on by default on Metal 4 (TRITSPEED_METAL4_FAST_PREFILL, default 1 since V2-50;
++// TRITSPEED_METAL_PTQ_TENSOR overrides) and disabled by =0 or TRITSPEED_EXACT_FP32=1.
+ // Pure-ALU 16-bit q*3 trit unpack (256/256 identical to LUT27, zero constant-cache
+ // stalls, zero TG LUT). Supports I16 & I32 exp_map (args.flags & 8), dual-source
+ // arena, and arbitrary K % 128 == 0.
+-- 
+2.56.0
+
