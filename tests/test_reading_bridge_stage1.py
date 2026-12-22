@@ -16,8 +16,10 @@ Verifies:
      - Condition (iii) `truncate_state_tail` (exact prefix trim + tail tokens returned)
      - Condition (vi) `apply_selective_layer_mask` + `compute_layer_drift` ranking
   5. Full bidirectional Stage 1 harness (`twinplane->one-plane` and `one-plane->twinplane`) across
-     all 6 conditions (i)-(vi), verifying exact KL, agreement, TTFT, state bytes, breakeven math,
-     and Stage 2 gate verdicts in both low-drift (ship copy) and high-drift (unlock Stage 2) regimes.
+     Condition 0 (`cond_0_identity_roundtrip`: `llama.cpp -> TFSTATE1 -> llama.cpp` same-build
+     preflight with fail-closed gate) plus all 6 conditions (i)-(vi), verifying exact KL, agreement,
+     TTFT, state bytes, breakeven math, and Stage 2 gate verdicts in both low-drift (ship copy)
+     and high-drift (unlock Stage 2) regimes.
 """
 from __future__ import annotations
 
@@ -68,7 +70,9 @@ from reading_bridge.reading_bridge_harness import (  # noqa: E402
     compute_transfer_vs_reread_breakeven,
     evaluate_stage2_gate,
     main as harness_main,
+    roundtrip_llama_tfstate1_llama,
     run_bidirectional_stage1,
+    run_condition_0_identity_roundtrip,
 )
 
 
@@ -493,6 +497,101 @@ class TestReadingBridgeStage1Harness(unittest.TestCase):
         )
         self.assertEqual(g2["verdict"], "SHIP_KV_ONLY_OR_DROIDSPEAK")
         self.assertFalse(g2["should_train_stage2"])
+
+    def test_condition_0_identity_roundtrip_end_to_end_and_fail_closed(self) -> None:
+        """Condition 0 (`llama.cpp -> TFSTATE1 -> llama.cpp` on same build A): KL ~ 0, agreement == 1.0, fail-closed."""
+        spec = _tiny_spec()
+        build_a = MockReadingBackend("twinplane", spec, engine_format="llama", expert_perturbation=0.0)
+        items = [
+            ReadingEvalItem(
+                item_id=f"cond0_{i}",
+                passage=" ".join(f"token_{i}_{j}" for j in range(96)),
+                question=f"Identity check question {i}?",
+                thinking_mode="off" if i % 2 == 0 else "high",
+            )
+            for i in range(4)
+        ]
+        cfg = Stage1Config(kl_tokens=64, max_new_tokens=64, identity_max_kl_nats=1e-3)
+
+        # 1. Direct Condition 0 execution on build A (`llama.cpp -> TFSTATE1 -> llama.cpp -> build A`)
+        rep = run_condition_0_identity_roundtrip(build_a, items, cfg)
+        self.assertEqual(rep["condition"], "cond_0_identity_roundtrip")
+        self.assertEqual(rep["build"], "twinplane")
+        self.assertTrue(rep["identity_roundtrip_ok"])
+        self.assertIsNone(rep["warning"])
+        self.assertLess(rep["mean_kl_nats"], 1e-3)
+        self.assertEqual(rep["mean_answer_agreement"], 1.0)
+        self.assertEqual(rep["mean_top1_agreement"], 1.0)
+        self.assertEqual(rep["max_gdn_f32_diff"], 0.0)
+        self.assertTrue(rep["gdn_f32_bit_exact"])
+        self.assertTrue(rep["kv_within_bf16_tol"])
+        self.assertTrue(rep["conv_within_bf16_tol"])
+        self.assertTrue(rep["tensor_roundtrip_ok"])
+        self.assertEqual(len(rep["items"]), 4)
+        for it in rep["items"]:
+            self.assertTrue(it["identity_roundtrip_ok"])
+            self.assertLess(it["kl_first_256"]["mean_kl_nats"], 1e-3)
+            self.assertEqual(it["answer_agreement_vs_i"], 1.0)
+            self.assertEqual(it["roundtrip_diagnostics"]["max_gdn_f32_diff"], 0.0)
+
+        # 2. Direct low-level round-trip helper on an asymmetric state
+        st_asym = _make_random_state(spec, n_tokens=20, seed=77)
+        st_rt, diag = roundtrip_llama_tfstate1_llama(st_asym)
+        self.assertEqual(diag["max_gdn_f32_diff"], 0.0)
+        self.assertTrue(diag["gdn_f32_bit_exact"])
+        self.assertTrue(diag["kv_within_bf16_tol"])
+        self.assertTrue(diag["conv_within_bf16_tol"])
+        self.assertTrue(diag["tensor_roundtrip_ok"])
+        for il in spec.gdn_layers:
+            self.assertTrue(np.array_equal(st_rt.gdn_state[il], st_asym.gdn_state[il]))
+
+        # 3. Integrated Condition 0 preflight in bidirectional harness + standalone CLI subcommand
+        build_b = MockReadingBackend("one-plane", spec, engine_format="tfstate1", expert_perturbation=0.01)
+        bi = run_bidirectional_stage1(build_a, build_b, items[:2], cfg)
+        self.assertTrue(bi["condition_0_preflight"]["identity_roundtrip_ok"])
+        self.assertEqual(bi["condition_0_preflight"]["warnings"], [])
+        self.assertTrue(bi["overall_stage2_gate"]["identity_roundtrip_ok"])
+        self.assertIsNone(bi["overall_stage2_gate"]["warning"])
+        self.assertIn("cond_0_identity_roundtrip", bi["directions"]["twinplane->one-plane"]["summary_by_condition"])
+
+        with tempfile.TemporaryDirectory() as td:
+            out_c0 = Path(td) / "cond0.json"
+            rc = harness_main(["identity-roundtrip", "--backend", "mock", "--max-new-tokens", "32", "--out", str(out_c0)])
+            self.assertEqual(rc, 0)
+            cli_rep = json.loads(out_c0.read_text(encoding="utf-8"))
+            self.assertTrue(cli_rep["identity_roundtrip_ok"])
+            self.assertLess(cli_rep["mean_kl_nats"], 1e-3)
+            self.assertEqual(cli_rep["mean_answer_agreement"], 1.0)
+            self.assertEqual(cli_rep["max_gdn_f32_diff"], 0.0)
+
+        # 4. Fail-closed verification: if Condition 0 fails (e.g. broken converter / high KL), gate MUST block!
+        blocked = evaluate_stage2_gate(
+            {
+                "cond_0_identity_roundtrip": {
+                    "mean_kl_nats": 0.042,
+                    "mean_answer_agreement": 0.75,
+                    "identity_roundtrip_ok": False,
+                },
+                "ii_copy_as_is": {"mean_kl_nats": 0.01, "mean_answer_agreement": 0.99},
+            },
+            cfg,
+        )
+        self.assertEqual(blocked["verdict"], "BLOCKED_IDENTITY_ROUNDTRIP_FAILED")
+        self.assertFalse(blocked["identity_roundtrip_ok"])
+        self.assertFalse(blocked["should_train_stage2"])
+        self.assertIsNotNone(blocked["warning"])
+
+        # End-to-end fail-closed through run_bidirectional_stage1 (tight threshold triggers preflight block)
+        cfg_fail = Stage1Config(kl_tokens=32, max_new_tokens=32, identity_max_kl_nats=0.0)
+        bi_blocked = run_bidirectional_stage1(build_a, build_b, items[:1], cfg_fail)
+        self.assertFalse(bi_blocked["condition_0_preflight"]["identity_roundtrip_ok"])
+        self.assertTrue(len(bi_blocked["condition_0_preflight"]["warnings"]) >= 1)
+        self.assertFalse(bi_blocked["overall_stage2_gate"]["identity_roundtrip_ok"])
+        self.assertFalse(bi_blocked["overall_stage2_gate"]["should_train_stage2"])
+        self.assertEqual(
+            bi_blocked["overall_stage2_gate"]["twinplane_to_oneplane"],
+            "BLOCKED_IDENTITY_ROUNDTRIP_FAILED",
+        )
 
 
 if __name__ == "__main__":
