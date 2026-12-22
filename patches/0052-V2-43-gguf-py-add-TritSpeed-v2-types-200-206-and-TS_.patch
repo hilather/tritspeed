@@ -1,0 +1,194 @@
+From 0030911aa64bc2571244d91b96206c524a3284ae Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:41:30 -0500
+Subject: [PATCH 52/53] V2-43: gguf-py: add TritSpeed v2 types (200-206) and
+ TS_PTQ1_0/TS_PTQ2_0 codecs
+
+---
+ gguf-py/gguf/constants.py   | 14 ++++++
+ gguf-py/gguf/gguf_reader.py |  5 +-
+ gguf-py/gguf/gguf_writer.py |  3 +-
+ gguf-py/gguf/quants.py      | 94 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 0bb95db..65a3d6f 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -7622,6 +7622,13 @@ class GGMLQuantizationType(IntEnum):
+     Q1_0    = 41
+     Q2_0    = 42
+     F8_E4M3 = 43
++    TS_LM9    = 200
++    TS_LM16   = 201
++    TS_TP2_0  = 202
++    TS_PTQ1_0 = 203
++    TS_PTQ2_0 = 204
++    TS_V5_PLE = 205
++    TS_TQ2_0  = 206
+ 
+ 
+ class ExpertGatingFuncType(IntEnum):
+@@ -7874,6 +7881,13 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
+     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
+     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+     GGMLQuantizationType.F8_E4M3: (1, 1),
++    GGMLQuantizationType.TS_LM9:    (256, 106),
++    GGMLQuantizationType.TS_LM16:   (256, 130),
++    GGMLQuantizationType.TS_TP2_0:  (128, 68),
++    GGMLQuantizationType.TS_PTQ1_0: (128, 28),
++    GGMLQuantizationType.TS_PTQ2_0: (128, 56),
++    GGMLQuantizationType.TS_V5_PLE: (128, 0),
++    GGMLQuantizationType.TS_TQ2_0:  (256, 108),
+ }
+ 
+ 
+diff --git a/gguf-py/gguf/gguf_reader.py b/gguf-py/gguf/gguf_reader.py
+index 080204d..87abdbc 100644
+--- a/gguf-py/gguf/gguf_reader.py
++++ b/gguf-py/gguf/gguf_reader.py
+@@ -387,7 +387,10 @@ class GGUFReader:
+             else:
+                 item_count = n_bytes
+                 item_type = np.uint8
+-                np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
++                if type_size > 0:
++                    np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
++                else:
++                    np_dims = (n_bytes,)
+             tensors.append(ReaderTensor(
+                 name = tensor_name,
+                 tensor_type = ggml_type,
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index ba7e4c7..424bbb5 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -21,6 +21,7 @@ from .constants import (
+     GGUF_DEFAULT_ALIGNMENT,
+     GGUF_MAGIC,
+     GGUF_VERSION,
++    GGML_QUANT_SIZES,
+     GGMLQuantizationType,
+     GGUFEndian,
+     GGUFValueType,
+@@ -364,7 +365,7 @@ class GGUFWriter:
+                 raise ValueError("Only F16, F32, F64, I8, I16, I32, I64 tensors are supported for now")
+         else:
+             dtype = raw_dtype
+-            if tensor_dtype == np.uint8:
++            if tensor_dtype == np.uint8 and GGML_QUANT_SIZES[raw_dtype][1] > 0:
+                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+ 
+         # make sure there is at least one tensor before splitting
+diff --git a/gguf-py/gguf/quants.py b/gguf-py/gguf/quants.py
+index c7f97e5..6f6b670 100644
+--- a/gguf-py/gguf/quants.py
++++ b/gguf-py/gguf/quants.py
+@@ -20,6 +20,8 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
+ 
+ def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+     block_size, type_size = GGML_QUANT_SIZES[quant_type]
++    if type_size == 0:
++        raise ValueError(f"Cannot infer logical shape from byte shape for zero-size type {quant_type.name}")
+     if shape[-1] % type_size != 0:
+         raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
+     return (*shape[:-1], shape[-1] // type_size * block_size)
+@@ -1447,3 +1449,95 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
+         qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 32))
+ 
+         return (dl * qs).reshape((n_blocks, -1))
++
++
++class TS_PTQ1_0(__Quant, qtype=GGMLQuantizationType.TS_PTQ1_0):
++    _POW3_ENC = np.array([81, 27, 9, 3, 1], dtype=np.int32)
++    _POW3_DEC = np.array([1, 3, 9, 27, 81], dtype=np.uint8)
++
++    @classmethod
++    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
++        raise NotImplementedError("TS_PTQ1_0 pack-from-float is not used; use pack_from_trits")
++
++    @classmethod
++    def _pack_digits(cls, trits: np.ndarray) -> np.ndarray:
++        # trits: [..., k, m] in {-1, 0, 1}, k in {4, 5}, most significant digit first.
++        k = trits.shape[-2]
++        q = np.sum((trits.astype(np.int32) + 1) * cls._POW3_ENC[:k, None], axis=-2)
++        return ((q * 256 + 242) // 243).astype(np.uint8)
++
++    @classmethod
++    def pack_from_trits(cls, trits: np.ndarray, scales: np.ndarray) -> np.ndarray:
++        """Pack exact balanced trits in {-1, 0, 1} and fp16 scales (1 per 128) into TS_PTQ1_0 bytes.
++
++        trits: shape [..., width] (width % 128 == 0), int8/integer values in {-1, 0, 1}.
++        scales: shape [..., width // 128], float16 (or exact fp16-representable).
++        Returns uint8 array of byte shape [..., width // 128 * 28].
++        """
++        t = np.asarray(trits)
++        if t.shape[-1] % cls.block_size != 0:
++            raise QuantError(f"TS_PTQ1_0 width {t.shape[-1]} is not a multiple of {cls.block_size}")
++        if np.any((t < -1) | (t > 1)):
++            raise QuantError("TS_PTQ1_0 trits must be in {-1, 0, 1}")
++        s = np.asarray(scales, dtype="<f2")
++        expected_s_shape = (*t.shape[:-1], t.shape[-1] // cls.block_size)
++        if s.shape != expected_s_shape:
++            raise QuantError(f"TS_PTQ1_0 scales shape {s.shape} != expected {expected_s_shape}")
++
++        orig_shape = t.shape
++        t2 = t.reshape(-1, cls.block_size)
++        s1 = s.reshape(-1)
++        nb = t2.shape[0]
++
++        out = np.empty((nb, cls.type_size), dtype=np.uint8)
++        out[:, 0:16] = cls._pack_digits(t2[:, 0:80].reshape(nb, 5, 16))
++        out[:, 16:24] = cls._pack_digits(t2[:, 80:120].reshape(nb, 5, 8))
++        out[:, 24:26] = cls._pack_digits(t2[:, 120:128].reshape(nb, 4, 2))
++        out[:, 26:28] = np.ascontiguousarray(s1, dtype="<f2").view(np.uint8).reshape(nb, 2)
++        return out.reshape(quant_shape_to_byte_shape(orig_shape, cls.qtype))
++
++    @classmethod
++    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
++        n_blocks = blocks.shape[0]
++        qs0 = blocks[:, 0:16]
++        qs1 = blocks[:, 16:24]
++        qh = blocks[:, 24:26]
++        d = np.ascontiguousarray(blocks[:, 26:28]).view("<f2").astype(np.float32)
++
++        q0 = (qs0[:, None, :] * cls._POW3_DEC[:5].reshape(1, 5, 1)).astype(np.uint8).reshape(n_blocks, 80)
++        q1 = (qs1[:, None, :] * cls._POW3_DEC[:5].reshape(1, 5, 1)).astype(np.uint8).reshape(n_blocks, 40)
++        q2 = (qh[:, None, :] * cls._POW3_DEC[:4].reshape(1, 4, 1)).astype(np.uint8).reshape(n_blocks, 8)
++        q = np.concatenate([q0, q1, q2], axis=-1)
++        t = ((q.astype(np.uint16) * np.uint16(3)) >> np.uint16(8)).astype(np.int8) - np.int8(1)
++        return t.astype(np.float32) * d
++
++
++class TS_PTQ2_0(__Quant, qtype=GGMLQuantizationType.TS_PTQ2_0):
++    @classmethod
++    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
++        raise NotImplementedError("TS_PTQ2_0 pack-from-float is not used; use pack_from_trits")
++
++    @classmethod
++    def pack_from_trits(
++        cls,
++        trits1: np.ndarray,
++        scales1: np.ndarray,
++        trits2: np.ndarray,
++        scales2: np.ndarray,
++    ) -> np.ndarray:
++        """Pack two balanced-ternary planes and fp16 scales into TS_PTQ2_0 bytes (p1 block then p2 block per 128)."""
++        t1 = np.asarray(trits1)
++        t2 = np.asarray(trits2)
++        if t1.shape != t2.shape:
++            raise QuantError(f"TS_PTQ2_0 plane shape mismatch: {t1.shape} vs {t2.shape}")
++        b1 = TS_PTQ1_0.pack_from_trits(t1, scales1).reshape(-1, TS_PTQ1_0.type_size)
++        b2 = TS_PTQ1_0.pack_from_trits(t2, scales2).reshape(-1, TS_PTQ1_0.type_size)
++        out = np.concatenate([b1, b2], axis=1)
++        return out.reshape(quant_shape_to_byte_shape(t1.shape, cls.qtype))
++
++    @classmethod
++    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
++        p1 = blocks[:, 0:28]
++        p2 = blocks[:, 28:56]
++        # Accumulate plane 1 then plane 2 in float32, matching ggml_ts_dequant_ptq1_0_block(..., false/true)
++        return TS_PTQ1_0.dequantize_blocks(p1) + TS_PTQ1_0.dequantize_blocks(p2)
+-- 
+2.56.0
+
