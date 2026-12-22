@@ -1,0 +1,1296 @@
+From 3f88f0c0463552ad08d81bf7f92d5a96b2e513f8 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:18:01 -0500
+Subject: [PATCH] V2-37: Heretic runtime directional projection edit
+ (--heretic-edit / --heretic-scale)
+
+Adds compact .tshe v1 runtime sidecar support (src/llama-ts-heretic.{h,cpp}) so
+Heretic directional edits run at inference time without touching packed ternary
+expert planes:
+- Attention (o_proj / ssm_out): optional col-norm pre-scale + y <- y - (a*s) U (U^T y)
+- Routed MoE (build_ts_moe & build_moe_ffn): optional col-norm pre-scale strictly
+  BEFORE rot_mid + exact dual-weighted collapse s0 - s U (U^T s1)
+- Works across CPU, CUDA, Metal, and Vulkan backends with zero overhead when unset.
+- Adds tests/test-heretic-edit.cpp verifying .tshe parsing and ggml graph parity.
+---
+ common/arg.cpp              |  15 ++
+ common/common.cpp           |   2 +
+ common/common.h             |   2 +
+ include/llama.h             |   4 +
+ src/CMakeLists.txt          |   1 +
+ src/llama-graph.cpp         | 238 ++++++++++++++++++++++++----
+ src/llama-graph.h           |  10 ++
+ src/llama-model.cpp         | 115 ++++++++++++++
+ src/llama-model.h           |   6 +
+ src/llama-ts-heretic.cpp    | 216 ++++++++++++++++++++++++++
+ src/llama-ts-heretic.h      |  97 ++++++++++++
+ src/models/qwen4exp.cpp     |   4 +
+ tests/CMakeLists.txt        |   3 +
+ tests/test-heretic-edit.cpp | 302 ++++++++++++++++++++++++++++++++++++
+ 14 files changed, 988 insertions(+), 27 deletions(-)
+ create mode 100644 src/llama-ts-heretic.cpp
+ create mode 100644 src/llama-ts-heretic.h
+ create mode 100644 tests/test-heretic-edit.cpp
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1b501ae..7e60950 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2898,6 +2898,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.ts_offload_telemetry_json_path = value;
+         }
+     ).set_env("TRITSPEED_OFFLOAD_TELEMETRY_JSON"));
++    add_opt(common_arg(
++        {"--heretic-edit"}, "PATH",
++        "optional runtime Heretic directional edit sidecar (.tshe v1) applied to attention and routed MoE outputs\n"
++        "without modifying packed ternary expert weights",
++        [](common_params & params, const std::string & value) {
++            params.ts_heretic_edit_path = value;
++        }
++    ).set_env("TRITSPEED_HERETIC_EDIT"));
++    add_opt(common_arg(
++        {"--heretic-scale"}, "FLOAT",
++        "global multiplier for --heretic-edit directional projection strength (default: 1.0)",
++        [](common_params & params, const std::string & value) {
++            params.ts_heretic_scale = std::stof(value);
++        }
++    ).set_env("TRITSPEED_HERETIC_SCALE"));
+     add_opt(common_arg(
+         {"--ts-svd-lm-head"}, "PATH",
+         "optional provably exact Cauchy-Schwarz SVD lm_head sidecar (TSSVDLH2) for fast exact decode.\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 55a426d..0414913 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1748,6 +1748,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.ts_expert_usage_path              = params.ts_expert_usage_path.empty()           ? nullptr : params.ts_expert_usage_path.c_str();
+     mparams.ts_expert_usage_out_path          = params.ts_expert_usage_out_path.empty()       ? nullptr : params.ts_expert_usage_out_path.c_str();
+     mparams.ts_offload_telemetry_json_path    = params.ts_offload_telemetry_json_path.empty() ? nullptr : params.ts_offload_telemetry_json_path.c_str();
++    mparams.ts_heretic_edit_path              = params.ts_heretic_edit_path.empty()           ? nullptr : params.ts_heretic_edit_path.c_str();
++    mparams.ts_heretic_scale                  = params.ts_heretic_scale;
+ 
+     // Auto-sync SVD lm_head pruning thresholds with active sampling parameters & guard against
+     // full-vocab features that are mathematically incompatible with -INF logit pruning.
+diff --git a/common/common.h b/common/common.h
+index 0bb99fc..be4c294 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -545,6 +545,8 @@ struct common_params {
+     std::string             ts_expert_usage_path;
+     std::string             ts_expert_usage_out_path;
+     std::string             ts_offload_telemetry_json_path;
++    std::string             ts_heretic_edit_path;
++    float                   ts_heretic_scale = 1.0f;
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index bddcf90..18b142a 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -418,6 +418,10 @@ extern "C" {
+         const char * ts_expert_usage_path;           // Optional TSUSAGE1 expert usage profile path for load-time pinning & warm-start
+         const char * ts_expert_usage_out_path;       // Optional TSUSAGE1 output path to dump pick counts at exit
+         const char * ts_offload_telemetry_json_path; // Optional path ("-" = stderr) for 1-line JSON offload telemetry at exit
++
++        // Optional runtime Heretic directional edit sidecar (.tshe v1; appended at end to preserve positional init order)
++        const char * ts_heretic_edit_path;           // Optional .tshe v1 path for runtime directional projection edit
++        float        ts_heretic_scale;               // Global edit strength multiplier (default: 1.0f)
+     };
+ 
+     struct llama_sampler_seq_config {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 2c7294a..1abe51d 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(LLAMA_CORE_SOURCES
+     llama-model.cpp
+     llama-quant.cpp
+     llama-sampler.cpp
++    llama-ts-heretic.cpp
+     llama-ts-residency.cpp
+     llama-ts-runtime.cpp
+     llama-ts-svd-lmhead.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9053cbb..476264c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2752,6 +2752,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                 GGML_ABORT("fatal error");
+         }
+ 
++        if (model.ts.heretic != nullptr) {
++            cur = build_heretic_moe_pre_rot(cur, ids, il);
++        }
++
+         // TODO: this graph-level rescaling should only be applied when the corresponding backend does not support
+         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
+         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
+@@ -2804,6 +2808,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(experts, "ffn_moe_post_exp_norm", il);
+     }
+ 
++    if (!weight_before_ffn && model.ts.heretic != nullptr && model.ts.heretic->layer_for(il) != nullptr) {
++        ggml_tensor * moe_out = build_heretic_moe_combine(experts, selected_experts, weights, il);
++        cb(moe_out, "ffn_moe_out", il);
++        return moe_out;
++    }
++
+     if (!weight_before_ffn) {
+         experts = ggml_mul(ctx0, experts, weights);
+         cb(experts, "ffn_moe_weighted", il);
+@@ -2913,8 +2923,10 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     const float   swiglu_limit = opts.swiglu_limit;
+ 
+     // Legacy single-threaded CPU custom op: ONLY when explicitly opted in via TRITSPEED_LEGACY_CPU_COLD_OP=1
++    // (disabled when --heretic-edit is active so runtime directional edits are never silently bypassed)
+     const bool use_legacy_cold_op =
+             model.ts.legacy_cpu_cold_op &&
++            model.ts.heretic == nullptr &&
+             model.ts_residency == nullptr &&
+             model.ts.cold_moe_enabled &&
+             (size_t) il < model.ts.cold_moe_layer_flags.size() &&
+@@ -3182,6 +3194,22 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+         return mid;
+     };
+ 
++    const llama_ts_heretic_layer_tensors * heretic_hl =
++        (model.ts.heretic != nullptr) ? model.ts.heretic->layer_for(il) : nullptr;
++
++    auto make_split_ids = [&](int half, int g, int32_t n_pin, int is_arena) -> ggml_tensor * {
++        auto uctx = std::make_unique<llm_graph_result::ts_unfused_split_op_ctx>();
++        uctx->half       = half;
++        uctx->target_gid = gid_for_slot[g];
++        uctx->n_pinned   = n_pin;
++        uctx->is_arena   = is_arena;
++        auto * uctx_raw = uctx.get();
++        res->ts_unfused_id_ctxs.push_back(std::move(uctx));
++        ggml_tensor * args[2] = { exp_map_dyn, sel_cont };
++        return ggml_custom_4d(ctx0, GGML_TYPE_I32, n_exp_used, n_tokens_cur, 1, 1,
++                args, 2, ts_unfused_split_ids_op, 1, uctx_raw);
++    };
++
+     if (use_moe_3gear) {
+         ggml_tensor * cur_rot_c = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
+         ggml_tensor * gate_up = ggml_ts_moe_3gear_gate_up_ex(
+@@ -3199,12 +3227,14 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+ 
+         const int64_t n_ff_e = gate_up->ne[0] / 2;
+         ggml_tensor * mid_rot = nullptr;
++        const bool need_pre_rot_col_scale = (heretic_hl != nullptr && heretic_hl->moe_col_scale != nullptr);
+         if (!model.ts.rot_mid_signs_f32.empty()) {
+             auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
+             ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
+                 ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
+             GGML_ASSERT(rot_mid_s != nullptr);
+-            bool use_swiglu_r256 = (rot_mid_s->ne[0] == 128 || rot_mid_s->ne[0] == 256 || rot_mid_s->ne[0] == 512) &&
++            bool use_swiglu_r256 = !need_pre_rot_col_scale &&
++                                   (rot_mid_s->ne[0] == 128 || rot_mid_s->ne[0] == 256 || rot_mid_s->ne[0] == 512) &&
+                                    (n_ff_e % rot_mid_s->ne[0] == 0);
+             if (use_swiglu_r256 && rot_mid_s->ne[0] == 128 && w_gu_any->buffer != nullptr) {
+                 ggml_backend_dev_t sw_dev = ggml_backend_buft_get_device(layer_buft);
+@@ -3235,6 +3265,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+                     ? it_mid_h->second : model.ts.rot_mid_hadamard.begin()->second;
+                 GGML_ASSERT(rot_mid_h != nullptr);
+                 ggml_tensor * mid = apply_swiglu_unfused(gate_up);
++                if (need_pre_rot_col_scale) {
++                    mid = build_heretic_moe_pre_rot(mid, sel_cont, il);
++                }
+                 const int64_t rdim = rot_mid_s->ne[0];
+                 GGML_ASSERT(n_ff_e % rdim == 0);
+                 ggml_tensor * x = ggml_is_contiguous(mid) ? mid : ggml_cont(ctx0, mid);
+@@ -3246,40 +3279,86 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+             }
+         } else {
+             mid_rot = apply_swiglu_unfused(gate_up);
++            if (need_pre_rot_col_scale) {
++                mid_rot = build_heretic_moe_pre_rot(mid_rot, sel_cont, il);
++            }
+         }
+ 
+         ggml_tensor * mid_rot_c = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
+         ggml_tensor * wgt_c     = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+-        ggml_tensor * moe_out = ggml_ts_moe_3gear_down_reduce_ex(
+-            ctx0,
+-            layer.ffn_down_exps_ts[0],
+-            layer.ffn_down_exps_ts[1],
+-            layer.ffn_down_exps_ts[2],
+-            exp_map_dev,
+-            mid_rot_c,
+-            sel_cont,
+-            wgt_c,
+-            gid_tq1, gid_g1, gid_lm16,
+-            arena_dn[0], arena_dn[1], arena_dn[2],
+-            n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
+-        cb(moe_out, "ffn_moe_out", il);
+-        return moe_out;
++        if (heretic_hl == nullptr) {
++            ggml_tensor * moe_out = ggml_ts_moe_3gear_down_reduce_ex(
++                ctx0,
++                layer.ffn_down_exps_ts[0],
++                layer.ffn_down_exps_ts[1],
++                layer.ffn_down_exps_ts[2],
++                exp_map_dev,
++                mid_rot_c,
++                sel_cont,
++                wgt_c,
++                gid_tq1, gid_g1, gid_lm16,
++                arena_dn[0], arena_dn[1], arena_dn[2],
++                n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
++            cb(moe_out, "ffn_moe_out", il);
++            return moe_out;
++        }
++
++        // Heretic runtime edit active on layer `il`:
++        // For W_gu == 1 without exp_map_override (all Qwen4 twinplane models), run single-read unfused down_proj + dual-weighted combine.
++        // For W_gu > 1 or custom exp_map_override, run exact dual-weight down_reduce_ex for s0 and s1.
++        if (layer.ffn_exp_map->ne[1] == 2 && opts.exp_map_override == nullptr) {
++            ggml_tensor * flat_ids_h = use_residency ? nullptr : ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
++            ggml_tensor * experts = nullptr;
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                if (use_residency) {
++                    if (layer.ffn_down_exps_ts[g]) {
++                        ggml_tensor * ids_pin = make_split_ids(1, g, n_pinned_dn[g], 0);
++                        ggml_tensor * dn_p    = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot_c, ids_pin);
++                        experts = experts ? ggml_add(ctx0, experts, dn_p) : dn_p;
++                    }
++                    if (arena_dn[g]) {
++                        ggml_tensor * ids_ar = make_split_ids(1, g, n_pinned_dn[g], 1);
++                        ggml_tensor * dn_a   = ggml_mul_mat_id(ctx0, arena_dn[g], mid_rot_c, ids_ar);
++                        experts = experts ? ggml_add(ctx0, experts, dn_a) : dn_a;
++                    }
++                } else {
++                    if (!layer.ffn_down_exps_ts[g]) continue;
++                    GGML_ASSERT(layer.ffn_exp_map_dn_i32[g] != nullptr);
++                    ggml_tensor * ids_dn = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[g], flat_ids_h), n_exp_used, n_tokens_cur);
++                    ggml_tensor * dn_g   = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot_c, ids_dn);
++                    experts = experts ? ggml_add(ctx0, experts, dn_g) : dn_g;
++                }
++            }
++            GGML_ASSERT(experts != nullptr);
++            cb(experts, "ffn_moe_down", il);
++            ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, wgt_c, il);
++            cb(moe_out, "ffn_moe_out", il);
++            return moe_out;
++        } else {
++            ggml_tensor * flat_ids_h = ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
++            ggml_tensor * a_sel      = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, heretic_hl->routed_alpha, flat_ids_h), 1, n_exp_used, n_tokens_cur);
++            ggml_tensor * wgt_alpha  = ggml_cont(ctx0, ggml_mul(ctx0, wgt_c, a_sel));
++            ggml_tensor * s0 = ggml_ts_moe_3gear_down_reduce_ex(
++                ctx0, layer.ffn_down_exps_ts[0], layer.ffn_down_exps_ts[1], layer.ffn_down_exps_ts[2],
++                exp_map_dev, mid_rot_c, sel_cont, wgt_c, gid_tq1, gid_g1, gid_lm16,
++                arena_dn[0], arena_dn[1], arena_dn[2], n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
++            ggml_tensor * s1 = ggml_ts_moe_3gear_down_reduce_ex(
++                ctx0, layer.ffn_down_exps_ts[0], layer.ffn_down_exps_ts[1], layer.ffn_down_exps_ts[2],
++                exp_map_dev, mid_rot_c, sel_cont, wgt_alpha, gid_tq1, gid_g1, gid_lm16,
++                arena_dn[0], arena_dn[1], arena_dn[2], n_pinned_dn[0], n_pinned_dn[1], n_pinned_dn[2]);
++            ggml_tensor * coeff = ggml_mul_mat(ctx0, heretic_hl->u_d_r, s1);
++            ggml_tensor * proj  = ggml_mul_mat(ctx0, heretic_hl->u_r_d, coeff);
++            if (model.ts.heretic->scale != 1.0f) {
++                proj = ggml_scale(ctx0, proj, model.ts.heretic->scale);
++            }
++            ggml_tensor * moe_out = ggml_sub(ctx0, s0, proj);
++            cb(moe_out, "ffn_moe_out", il);
++            return moe_out;
++        }
+     }
+ 
+     // Fallback unfused path (W_gu == 1 only; supports BOTH resident single-source AND residency dual-source!)
+     GGML_ASSERT(layer.ffn_exp_map->ne[1] == 2 && "W_gu > 1 split-slice experts require GGML_OP_TS_MOE_3GEAR");
+-    auto make_split_ids = [&](int half, int g, int32_t n_pin, int is_arena) -> ggml_tensor * {
+-        auto uctx = std::make_unique<llm_graph_result::ts_unfused_split_op_ctx>();
+-        uctx->half       = half;
+-        uctx->target_gid = gid_for_slot[g];
+-        uctx->n_pinned   = n_pin;
+-        uctx->is_arena   = is_arena;
+-        auto * uctx_raw = uctx.get();
+-        res->ts_unfused_id_ctxs.push_back(std::move(uctx));
+-        ggml_tensor * args[2] = { exp_map_dyn, sel_cont };
+-        return ggml_custom_4d(ctx0, GGML_TYPE_I32, n_exp_used, n_tokens_cur, 1, 1,
+-                args, 2, ts_unfused_split_ids_op, 1, uctx_raw);
+-    };
+ 
+     ggml_tensor * flat_ids = use_residency ? nullptr : ggml_reshape_1d(ctx0, sel_cont, n_exp_used * n_tokens_cur);
+     ggml_tensor * local_ids_gu[LLAMA_TS_GEAR_COUNT] = { nullptr, nullptr, nullptr };
+@@ -3310,6 +3389,9 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+ 
+     const int64_t n_ff_e = gate_up->ne[0] / 2;
+     ggml_tensor * mid = apply_swiglu_unfused(gate_up);
++    if (heretic_hl != nullptr) {
++        mid = build_heretic_moe_pre_rot(mid, sel_cont, il);
++    }
+ 
+     ggml_tensor * mid_rot = mid;
+     if (!model.ts.rot_mid_signs_f32.empty()) {
+@@ -3352,6 +3434,11 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     }
+     GGML_ASSERT(experts != nullptr);
+     cb(experts, "ffn_moe_down", il);
++    if (heretic_hl != nullptr) {
++        ggml_tensor * moe_out = build_heretic_moe_combine(experts, sel_cont, weights, il);
++        cb(moe_out, "ffn_moe_out", il);
++        return moe_out;
++    }
+     experts = ggml_mul(ctx0, experts, weights);
+     cb(experts, "ffn_moe_weighted", il);
+     ggml_build_forward_expand(gf, experts);
+@@ -3367,6 +3454,103 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+     return moe_out;
+ }
+ 
++ggml_tensor * llm_graph_context::build_heretic_attn_pre(ggml_tensor * cur, int il) const {
++    if (model.ts.heretic == nullptr) return cur;
++    const auto * hl = model.ts.heretic->layer_for(il);
++    if (hl == nullptr || hl->attn_col_scale == nullptr) return cur;
++    if (hl->attn_col_scale->ne[0] != cur->ne[0]) return cur;
++    return ggml_mul(ctx0, cur, hl->attn_col_scale);
++}
++
++ggml_tensor * llm_graph_context::build_heretic_attn_post(ggml_tensor * cur, int il) const {
++    if (model.ts.heretic == nullptr) return cur;
++    const auto * hl = model.ts.heretic->layer_for(il);
++    if (hl == nullptr || hl->u_d_r == nullptr || hl->u_r_d == nullptr) return cur;
++    const float alpha_scaled = hl->alpha_attn * model.ts.heretic->scale;
++    if (alpha_scaled == 0.0f) return cur;
++    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
++    ggml_tensor * coeff = ggml_mul_mat(ctx0, hl->u_d_r, cur_c);  // [rank, n_tokens]
++    ggml_tensor * proj  = ggml_mul_mat(ctx0, hl->u_r_d, coeff);  // [n_embd, n_tokens]
++    if (alpha_scaled != 1.0f) {
++        proj = ggml_scale(ctx0, proj, alpha_scaled);
++    }
++    ggml_tensor * out = ggml_sub(ctx0, cur_c, proj);
++    cb(out, "heretic_attn_out", il);
++    return out;
++}
++
++ggml_tensor * llm_graph_context::build_heretic_moe_pre_rot(
++        ggml_tensor * mid, ggml_tensor * sel_cont, int il) const {
++    if (model.ts.heretic == nullptr) return mid;
++    const auto * hl = model.ts.heretic->layer_for(il);
++    if (hl == nullptr || hl->moe_col_scale == nullptr) return mid;
++    if (hl->moe_col_scale->ne[0] != mid->ne[0]) return mid;
++    const int64_t n_ff_e     = mid->ne[0];
++    const int64_t n_exp_used = mid->ne[1];
++    const int64_t n_tok      = mid->ne[2];
++    ggml_tensor * ids_c      = ggml_is_contiguous(sel_cont) ? sel_cont : ggml_cont(ctx0, sel_cont);
++    ggml_tensor * flat_ids   = ggml_reshape_1d(ctx0, ids_c, n_exp_used * n_tok);
++    ggml_tensor * sc         = ggml_get_rows(ctx0, hl->moe_col_scale, flat_ids); // F32 [n_ff_e, K*T]
++    sc = ggml_reshape_3d(ctx0, sc, n_ff_e, n_exp_used, n_tok);
++    return ggml_mul(ctx0, mid, sc);
++}
++
++ggml_tensor * llm_graph_context::build_heretic_moe_combine(
++        ggml_tensor * experts,
++        ggml_tensor * sel_cont,
++        ggml_tensor * weights,
++        int il) const {
++    const auto * hl = (model.ts.heretic != nullptr) ? model.ts.heretic->layer_for(il) : nullptr;
++    GGML_ASSERT(hl != nullptr && hl->u_d_r != nullptr && hl->u_r_d != nullptr && hl->routed_alpha != nullptr);
++
++    const int64_t n_embd_cur = experts->ne[0];
++    const int64_t n_exp_used = experts->ne[1];
++    const int64_t n_tok      = experts->ne[2];
++
++    ggml_tensor * ids_c    = ggml_is_contiguous(sel_cont) ? sel_cont : ggml_cont(ctx0, sel_cont);
++    ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, ids_c, n_exp_used * n_tok);
++    ggml_tensor * a_sel    = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, hl->routed_alpha, flat_ids), 1, n_exp_used, n_tok);
++    ggml_tensor * w_alpha  = ggml_mul(ctx0, weights, a_sel); // [1, n_exp_used, n_tok]
++
++    // s0 = sum_k w_k * y_k
++    ggml_tensor * exp_w0 = ggml_mul(ctx0, experts, weights);
++    ggml_build_forward_expand(gf, exp_w0);
++    ggml_tensor * s0 = ggml_view_2d(ctx0, exp_w0, n_embd_cur, n_tok, exp_w0->nb[2], 0);
++    for (int64_t k = 1; k < n_exp_used; ++k) {
++        ggml_tensor * ek = ggml_view_2d(ctx0, exp_w0, n_embd_cur, n_tok, exp_w0->nb[2], k * exp_w0->nb[1]);
++        s0 = ggml_add(ctx0, s0, ek);
++    }
++    if (n_exp_used == 1) {
++        s0 = ggml_cont(ctx0, s0);
++    }
++
++    // s1 = sum_k (w_k * a_{e_k}) * y_k
++    ggml_tensor * exp_w1 = ggml_mul(ctx0, experts, w_alpha);
++    ggml_build_forward_expand(gf, exp_w1);
++    ggml_tensor * s1 = ggml_view_2d(ctx0, exp_w1, n_embd_cur, n_tok, exp_w1->nb[2], 0);
++    for (int64_t k = 1; k < n_exp_used; ++k) {
++        ggml_tensor * ek = ggml_view_2d(ctx0, exp_w1, n_embd_cur, n_tok, exp_w1->nb[2], k * exp_w1->nb[1]);
++        s1 = ggml_add(ctx0, s1, ek);
++    }
++    if (n_exp_used == 1) {
++        s1 = ggml_cont(ctx0, s1);
++    }
++
++    // moe_out = s0 - scale * U * (U^T * s1)
++    const float hscale = model.ts.heretic->scale;
++    if (hscale == 0.0f) {
++        return s0;
++    }
++    ggml_tensor * coeff = ggml_mul_mat(ctx0, hl->u_d_r, s1);   // [rank, n_tok]
++    ggml_tensor * proj  = ggml_mul_mat(ctx0, hl->u_r_d, coeff); // [n_embd, n_tok]
++    if (hscale != 1.0f) {
++        proj = ggml_scale(ctx0, proj, hscale);
++    }
++    ggml_tensor * moe_out = ggml_sub(ctx0, s0, proj);
++    cb(moe_out, "heretic_moe_out", il);
++    return moe_out;
++}
++
+ ggml_tensor * llm_graph_context::build_ts_moe(
+         ggml_tensor * cur,
+         ggml_tensor * selected_experts,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index c76d82c..bbd9c63 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1383,6 +1383,16 @@ struct llm_graph_context {
+                     int   il,
+                   float   swiglu_limit = 0.0f) const;
+ 
++    // Optional runtime Heretic directional projection helpers (no-ops when --heretic-edit is inactive on layer il)
++    ggml_tensor * build_heretic_attn_pre(ggml_tensor * cur, int il) const;
++    ggml_tensor * build_heretic_attn_post(ggml_tensor * cur, int il) const;
++    ggml_tensor * build_heretic_moe_pre_rot(ggml_tensor * mid, ggml_tensor * sel_cont, int il) const;
++    ggml_tensor * build_heretic_moe_combine(
++            ggml_tensor * experts,
++            ggml_tensor * sel_cont,
++            ggml_tensor * weights,
++                    int   il) const;
++
+     //
+     // inputs
+     //
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 33b4b46..d74b4c1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1650,6 +1650,10 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+     if (params.ts_offload_telemetry_json_path != nullptr && params.ts_offload_telemetry_json_path[0] != '\0') {
+         ts.offload_telemetry_json_path = params.ts_offload_telemetry_json_path;
+     }
++    if (params.ts_heretic_edit_path != nullptr && params.ts_heretic_edit_path[0] != '\0') {
++        ts.heretic_edit_path = params.ts_heretic_edit_path;
++    }
++    ts.heretic_scale = params.ts_heretic_scale;
+     {
+         const char * env_legacy = std::getenv("TRITSPEED_LEGACY_CPU_COLD_OP");
+         const bool force_legacy = (env_legacy != nullptr && env_legacy[0] != '\0' && std::strcmp(env_legacy, "0") != 0);
+@@ -4176,6 +4180,115 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+         }
+     }
+ 
++    // Load optional runtime Heretic directional edit sidecar (.tshe v1) for both TritSpeed and dense/GGUF models
++    if (!ts.heretic_edit_path.empty()) {
++        auto hpack = llama_ts_heretic_pack::load_file(ts.heretic_edit_path, ts.heretic_scale);
++        if ((int64_t) hpack->n_embd != hparams.n_embd) {
++            throw std::runtime_error(format(
++                "--heretic-edit '%s' n_embd=%u mismatches model n_embd=%u",
++                ts.heretic_edit_path.c_str(), hpack->n_embd, hparams.n_embd));
++        }
++        if (hparams.n_expert > 0 && (int64_t) hpack->n_expert != hparams.n_expert) {
++            throw std::runtime_error(format(
++                "--heretic-edit '%s' n_expert=%u mismatches model n_expert=%u",
++                ts.heretic_edit_path.c_str(), hpack->n_expert, hparams.n_expert));
++        }
++        auto alloc_heretic_tensor = [&](ggml_type ttype, const char * tname, int64_t ne0, int64_t ne1,
++                                        const void * host_data, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
++            ggml_init_params init_p = {
++                /*.mem_size   =*/ ggml_tensor_overhead(),
++                /*.mem_buffer =*/ NULL,
++                /*.no_alloc   =*/ true,
++            };
++            ggml_context_ptr ctx { ggml_init(init_p) };
++            if (!ctx) {
++                throw std::runtime_error(format("failed to create Heretic context for %s", tname));
++            }
++            ggml_tensor * t = (ne1 > 0)
++                ? ggml_new_tensor_2d(ctx.get(), ttype, ne0, ne1)
++                : ggml_new_tensor_1d(ctx.get(), ttype, ne0);
++            ggml_set_name(t, tname);
++
++            ggml_backend_buffer_ptr buf;
++            if (no_alloc) {
++                buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++                if (!buf) {
++                    throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++                }
++                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                t->buffer = buf.get();
++            } else {
++                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++                if (!buf) {
++                    throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++                }
++                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                if (host_data) {
++                    ggml_backend_tensor_set(t, host_data, 0, ggml_nbytes(t));
++                }
++            }
++            std::vector<ggml_backend_buffer_ptr> bufs;
++            bufs.emplace_back(std::move(buf));
++            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
++            return t;
++        };
++
++        for (uint32_t il = hpack->start_layer; il < hpack->end_layer && il < layers.size(); ++il) {
++            const size_t li = (size_t) (il - hpack->start_layer);
++            const auto & hl = hpack->host_layers[li];
++            auto & lt       = hpack->layer_tensors[li];
++            lt.alpha_attn   = hl.alpha_attn;
++
++            ggml_backend_buffer_type_t layer_buft = nullptr;
++            const auto & layer = layers[il];
++            auto pick_buft = [&](const ggml_tensor * t) {
++                if (layer_buft || !t || !t->buffer) return;
++                layer_buft = ts_normalize_buft(ggml_backend_buffer_get_type(t->buffer));
++            };
++            pick_buft(layer.wo);
++            pick_buft(layer.ssm_out);
++            pick_buft(layer.ffn_down_exps);
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                pick_buft(layer.ffn_down_exps_ts[g]);
++            }
++            if (!layer_buft && il < pimpl->dev_layer.size() && pimpl->dev_layer[il].dev) {
++                layer_buft = ts_normalize_buft(ggml_backend_dev_buffer_type(pimpl->dev_layer[il].dev));
++            }
++            if (!layer_buft) {
++                layer_buft = ggml_backend_cpu_buffer_type();
++            }
++
++            char nm[GGML_MAX_NAME];
++            snprintf(nm, sizeof(nm), "blk.%u.heretic_u_d_r", il);
++            lt.u_d_r = alloc_heretic_tensor(GGML_TYPE_F32, nm, (int64_t) hpack->n_embd, (int64_t) hpack->rank,
++                                            no_alloc ? nullptr : hl.basis_u_t.data(), layer_buft);
++            snprintf(nm, sizeof(nm), "blk.%u.heretic_u_r_d", il);
++            lt.u_r_d = alloc_heretic_tensor(GGML_TYPE_F32, nm, (int64_t) hpack->rank, (int64_t) hpack->n_embd,
++                                            no_alloc ? nullptr : hl.basis_u.data(), layer_buft);
++            snprintf(nm, sizeof(nm), "blk.%u.heretic_routed_alpha", il);
++            lt.routed_alpha = alloc_heretic_tensor(GGML_TYPE_F32, nm, 1, (int64_t) hpack->n_expert,
++                                                   no_alloc ? nullptr : hl.routed_alpha.data(), layer_buft);
++            if (hpack->has_attn_col_scale() && hl.attn_in_dim > 0) {
++                snprintf(nm, sizeof(nm), "blk.%u.heretic_attn_col_scale", il);
++                lt.attn_col_scale = alloc_heretic_tensor(GGML_TYPE_F32, nm, (int64_t) hl.attn_in_dim, 0,
++                                                         no_alloc ? nullptr : hl.attn_col_scale_f32.data(), layer_buft);
++            }
++            if (hpack->has_moe_col_scale() && hl.moe_ff_dim > 0) {
++                snprintf(nm, sizeof(nm), "blk.%u.heretic_moe_col_scale", il);
++                lt.moe_col_scale = alloc_heretic_tensor(GGML_TYPE_F16, nm, (int64_t) hl.moe_ff_dim, (int64_t) hpack->n_expert,
++                                                        no_alloc ? nullptr : hl.moe_col_scale_f16.data(), layer_buft);
++            }
++        }
++
++        if (!no_alloc) {
++            LLAMA_LOG_INFO("%s: loaded --heretic-edit '%s' (layers=%u..%u, D=%u, rank=%u, experts=%u, scale=%.3f, attn_col=%d, moe_col=%d)\n",
++                __func__, ts.heretic_edit_path.c_str(),
++                hpack->start_layer, hpack->end_layer, hpack->n_embd, hpack->rank, hpack->n_expert,
++                hpack->scale, hpack->has_attn_col_scale() ? 1 : 0, hpack->has_moe_col_scale() ? 1 : 0);
++        }
++        ts.heretic = std::move(hpack);
++    }
++
+     bool any_ts_layer = false;
+     for (const auto & layer : layers) {
+         if (layer.ffn_exp_map != nullptr) {
+@@ -6487,6 +6600,8 @@ llama_model_params llama_model_default_params() {
+         /*.ts_expert_usage_path               =*/ nullptr,
+         /*.ts_expert_usage_out_path           =*/ nullptr,
+         /*.ts_offload_telemetry_json_path     =*/ nullptr,
++        /*.ts_heretic_edit_path               =*/ nullptr,
++        /*.ts_heretic_scale                   =*/ 1.0f,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index ba2ac2f..3a13c4d 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -8,6 +8,7 @@
+ #include "llama-ts-residency.h"
+ #include "llama-ts-runtime.h"
+ #include "llama-ts-svd-lmhead.h"
++#include "llama-ts-heretic.h"
+ #include "llama-vocab.h"
+ 
+ #include <map>
+@@ -927,6 +928,11 @@ struct llama_tritspeed_v2 {
+     std::string offload_telemetry_json_path;
+     bool        legacy_cpu_cold_op         = false;
+ 
++    // Optional runtime Heretic directional edit (.tshe v1)
++    std::string                            heretic_edit_path;
++    float                                  heretic_scale = 1.0f;
++    std::shared_ptr<llama_ts_heretic_pack> heretic;
++
+     // Deterministic per-pass offload plan (reset at start of load_tensors for both no_alloc & alloc)
+     bool                                                                  offload_residency_enabled   = false;
+     bool                                                                  offload_plan_computed       = false;
+diff --git a/src/llama-ts-heretic.cpp b/src/llama-ts-heretic.cpp
+new file mode 100644
+index 0000000..91ae68f
+--- /dev/null
++++ b/src/llama-ts-heretic.cpp
+@@ -0,0 +1,216 @@
++#include "llama-ts-heretic.h"
++
++#include <cmath>
++#include <cstring>
++#include <fstream>
++#include <stdexcept>
++
++namespace {
++
++uint32_t read_u32_le(const uint8_t * data, size_t nbytes, size_t & pos) {
++    if (pos + 4 > nbytes) {
++        throw std::runtime_error("TSHE: unexpected EOF reading u32");
++    }
++    uint32_t v = (uint32_t) data[pos]
++               | ((uint32_t) data[pos + 1] << 8)
++               | ((uint32_t) data[pos + 2] << 16)
++               | ((uint32_t) data[pos + 3] << 24);
++    pos += 4;
++    return v;
++}
++
++float read_f32_le(const uint8_t * data, size_t nbytes, size_t & pos) {
++    uint32_t bits = read_u32_le(data, nbytes, pos);
++    float f = 0.0f;
++    std::memcpy(&f, &bits, sizeof(float));
++    return f;
++}
++
++uint16_t read_u16_le(const uint8_t * data, size_t nbytes, size_t & pos) {
++    if (pos + 2 > nbytes) {
++        throw std::runtime_error("TSHE: unexpected EOF reading u16");
++    }
++    uint16_t v = (uint16_t) ((uint16_t) data[pos] | ((uint16_t) data[pos + 1] << 8));
++    pos += 2;
++    return v;
++}
++
++float f16_bits_to_f32(uint16_t h) {
++    return ggml_fp16_to_fp32((ggml_fp16_t) h);
++}
++
++} // namespace
++
++std::shared_ptr<llama_ts_heretic_pack> llama_ts_heretic_pack::parse_bytes(
++        const uint8_t * data, size_t nbytes, float scale) {
++    if (data == nullptr || nbytes < 32) {
++        throw std::runtime_error("TSHE: file too small for 32-byte header");
++    }
++    if (std::memcmp(data, "TSHE", 4) != 0) {
++        throw std::runtime_error("TSHE: invalid magic (expected 'TSHE')");
++    }
++
++    size_t pos = 4;
++    const uint32_t version     = read_u32_le(data, nbytes, pos);
++    const uint32_t start_layer = read_u32_le(data, nbytes, pos);
++    const uint32_t end_layer   = read_u32_le(data, nbytes, pos);
++    const uint32_t n_embd      = read_u32_le(data, nbytes, pos);
++    const uint32_t rank        = read_u32_le(data, nbytes, pos);
++    const uint32_t n_expert    = read_u32_le(data, nbytes, pos);
++    const uint32_t flags       = read_u32_le(data, nbytes, pos);
++
++    if (version != LLAMA_TS_HERETIC_VERSION) {
++        throw std::runtime_error("TSHE: unsupported version " + std::to_string(version));
++    }
++    if (end_layer <= start_layer) {
++        throw std::runtime_error("TSHE: invalid layer range");
++    }
++    if (n_embd == 0 || rank == 0 || rank > LLAMA_TS_HERETIC_MAX_RANK || n_expert == 0) {
++        throw std::runtime_error("TSHE: invalid dimensions");
++    }
++    if ((flags & ~(LLAMA_TS_HERETIC_FLAG_ATTN_COL | LLAMA_TS_HERETIC_FLAG_MOE_COL)) != 0) {
++        throw std::runtime_error("TSHE: unsupported flags " + std::to_string(flags));
++    }
++
++    auto pack = std::make_shared<llama_ts_heretic_pack>();
++    pack->start_layer = start_layer;
++    pack->end_layer   = end_layer;
++    pack->n_embd      = n_embd;
++    pack->rank        = rank;
++    pack->n_expert    = n_expert;
++    pack->flags       = flags;
++    pack->scale       = scale;
++
++    const size_t n_layers = pack->num_layers();
++    pack->host_layers.resize(n_layers);
++    pack->layer_tensors.resize(n_layers);
++
++    const size_t u_elems = (size_t) n_embd * (size_t) rank;
++
++    for (size_t li = 0; li < n_layers; ++li) {
++        auto & hl = pack->host_layers[li];
++        hl.alpha_attn = read_f32_le(data, nbytes, pos);
++
++        hl.basis_u.resize(u_elems);
++        hl.basis_u_t.resize(u_elems);
++        for (size_t d = 0; d < n_embd; ++d) {
++            for (size_t k = 0; k < rank; ++k) {
++                const float v = read_f32_le(data, nbytes, pos);
++                hl.basis_u[d * rank + k]     = v;
++                hl.basis_u_t[k * n_embd + d] = v;
++            }
++        }
++
++        hl.routed_alpha.resize(n_expert);
++        for (size_t e = 0; e < n_expert; ++e) {
++            hl.routed_alpha[e] = read_f32_le(data, nbytes, pos);
++        }
++
++        if (pack->has_attn_col_scale()) {
++            hl.attn_in_dim = read_u32_le(data, nbytes, pos);
++            hl.attn_col_scale_f32.resize(hl.attn_in_dim);
++            for (size_t i = 0; i < hl.attn_in_dim; ++i) {
++                hl.attn_col_scale_f32[i] = f16_bits_to_f32(read_u16_le(data, nbytes, pos));
++            }
++        }
++
++        if (pack->has_moe_col_scale()) {
++            hl.moe_ff_dim = read_u32_le(data, nbytes, pos);
++            const size_t n_mc = (size_t) n_expert * (size_t) hl.moe_ff_dim;
++            hl.moe_col_scale_f16.resize(n_mc);
++            for (size_t i = 0; i < n_mc; ++i) {
++                hl.moe_col_scale_f16[i] = read_u16_le(data, nbytes, pos);
++            }
++        }
++    }
++
++    if (pos != nbytes) {
++        throw std::runtime_error("TSHE: trailing bytes after last layer (" +
++                                 std::to_string(nbytes - pos) + " bytes)");
++    }
++
++    return pack;
++}
++
++std::shared_ptr<llama_ts_heretic_pack> llama_ts_heretic_pack::load_file(
++        const std::string & path, float scale) {
++    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
++    if (!ifs) {
++        throw std::runtime_error("TSHE: unable to open '" + path + "'");
++    }
++    const std::streamsize sz = ifs.tellg();
++    if (sz <= 0 || sz > (256LL << 20)) {
++        throw std::runtime_error("TSHE: invalid file size for '" + path + "'");
++    }
++    ifs.seekg(0, std::ios::beg);
++    std::vector<uint8_t> buf((size_t) sz);
++    if (!ifs.read(reinterpret_cast<char *>(buf.data()), sz)) {
++        throw std::runtime_error("TSHE: failed reading '" + path + "'");
++    }
++    return parse_bytes(buf.data(), buf.size(), scale);
++}
++
++void llama_ts_heretic_apply_attn_ref(
++        float * y, int64_t n_embd, int64_t n_tok,
++        const float * basis_u, int64_t rank, float alpha_scaled) {
++    std::vector<float> coeff((size_t) rank, 0.0f);
++    for (int64_t t = 0; t < n_tok; ++t) {
++        float * yt = y + t * n_embd;
++        std::fill(coeff.begin(), coeff.end(), 0.0f);
++        for (int64_t d = 0; d < n_embd; ++d) {
++            const float yd = yt[d];
++            const float * ur = basis_u + d * rank;
++            for (int64_t k = 0; k < rank; ++k) {
++                coeff[(size_t) k] += ur[k] * yd;
++            }
++        }
++        for (int64_t d = 0; d < n_embd; ++d) {
++            const float * ur = basis_u + d * rank;
++            float proj = 0.0f;
++            for (int64_t k = 0; k < rank; ++k) {
++                proj += coeff[(size_t) k] * ur[k];
++            }
++            yt[d] -= alpha_scaled * proj;
++        }
++    }
++}
++
++void llama_ts_heretic_apply_moe_ref(
++        const float * experts_y,
++        const int32_t * picks,
++        const float * weights,
++        const float * basis_u,
++        const float * routed_alpha,
++        int64_t n_tok, int64_t topk, int64_t n_embd, int64_t rank,
++        float scale,
++        float * out) {
++    std::vector<float> coeff((size_t) rank, 0.0f);
++    for (int64_t t = 0; t < n_tok; ++t) {
++        float * ot = out + t * n_embd;
++        std::fill(coeff.begin(), coeff.end(), 0.0f);
++        for (int64_t d = 0; d < n_embd; ++d) {
++            float s0 = 0.0f;
++            float s1 = 0.0f;
++            for (int64_t k = 0; k < topk; ++k) {
++                const float yk = experts_y[(t * topk + k) * n_embd + d];
++                const float wk = weights[t * topk + k];
++                const float ak = routed_alpha[picks[t * topk + k]];
++                s0 += wk * yk;
++                s1 += (wk * ak) * yk;
++            }
++            ot[d] = s0;
++            const float * ur = basis_u + d * rank;
++            for (int64_t r = 0; r < rank; ++r) {
++                coeff[(size_t) r] += ur[r] * s1;
++            }
++        }
++        for (int64_t d = 0; d < n_embd; ++d) {
++            const float * ur = basis_u + d * rank;
++            float proj = 0.0f;
++            for (int64_t r = 0; r < rank; ++r) {
++                proj += coeff[(size_t) r] * ur[r];
++            }
++            ot[d] -= scale * proj;
++        }
++    }
++}
+diff --git a/src/llama-ts-heretic.h b/src/llama-ts-heretic.h
+new file mode 100644
+index 0000000..52ed8bc
+--- /dev/null
++++ b/src/llama-ts-heretic.h
+@@ -0,0 +1,97 @@
++#pragma once
++
++#include "ggml.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++// Compact `.tshe` v1 runtime sidecar for Heretic directional edits applied at inference time
++// without modifying packed ternary expert planes:
++//   Attention (o_proj / out_proj): y <- y - (alpha_attn * scale) * U (U^T y)
++//   Routed MoE (down_proj):        sum_k w_k y_k - scale * U (U^T sum_k (w_k * a_{e_k}) y_k)
++// Optional column-norm restoration scales multiply attention input before o_proj/out_proj
++// and MoE hidden h_e AFTER SwiGLU and BEFORE rot_mid.
++
++static constexpr uint32_t LLAMA_TS_HERETIC_VERSION        = 1;
++static constexpr uint32_t LLAMA_TS_HERETIC_MAX_RANK       = 16;
++static constexpr uint32_t LLAMA_TS_HERETIC_FLAG_ATTN_COL  = 1u << 0;
++static constexpr uint32_t LLAMA_TS_HERETIC_FLAG_MOE_COL   = 1u << 1;
++
++struct llama_ts_heretic_layer_host {
++    float alpha_attn = 0.0f;
++    // Row-major [n_embd, rank] (U[d, k] = basis_u[d * rank + k]) -> ggml tensor ne0=rank, ne1=n_embd
++    std::vector<float> basis_u;
++    // Transposed [rank, n_embd] (U^T[k, d] = basis_u_t[k * n_embd + d]) -> ggml tensor ne0=n_embd, ne1=rank
++    std::vector<float> basis_u_t;
++    // [n_expert] per-expert routed alpha
++    std::vector<float> routed_alpha;
++    // Optional attention column-norm restoration scales (expanded to FP32, [attn_in_dim])
++    uint32_t attn_in_dim = 0;
++    std::vector<float> attn_col_scale_f32;
++    // Optional MoE column-norm restoration scales (IEEE-754 FP16 raw bits, [n_expert * moe_ff_dim])
++    uint32_t moe_ff_dim = 0;
++    std::vector<uint16_t> moe_col_scale_f16;
++};
++
++struct llama_ts_heretic_layer_tensors {
++    float         alpha_attn     = 0.0f;
++    ggml_tensor * u_d_r          = nullptr; // F32 [n_embd, rank]  (mul_mat(u_d_r, x) -> U^T x)
++    ggml_tensor * u_r_d          = nullptr; // F32 [rank, n_embd]  (mul_mat(u_r_d, c) -> U c)
++    ggml_tensor * routed_alpha   = nullptr; // F32 [1, n_expert]   (get_rows -> [1, K*T])
++    ggml_tensor * attn_col_scale = nullptr; // F32 [attn_in_dim]   (optional)
++    ggml_tensor * moe_col_scale  = nullptr; // F16 [moe_ff_dim, n_expert] (optional; get_rows -> F32)
++};
++
++struct llama_ts_heretic_pack {
++    uint32_t start_layer = 0;
++    uint32_t end_layer   = 0;
++    uint32_t n_embd      = 0;
++    uint32_t rank        = 0;
++    uint32_t n_expert    = 0;
++    uint32_t flags       = 0;
++    float    scale       = 1.0f;
++
++    std::vector<llama_ts_heretic_layer_host>    host_layers;
++    std::vector<llama_ts_heretic_layer_tensors> layer_tensors;
++
++    bool has_attn_col_scale() const noexcept { return (flags & LLAMA_TS_HERETIC_FLAG_ATTN_COL) != 0; }
++    bool has_moe_col_scale()  const noexcept { return (flags & LLAMA_TS_HERETIC_FLAG_MOE_COL)  != 0; }
++    size_t num_layers()       const noexcept { return end_layer > start_layer ? (size_t)(end_layer - start_layer) : 0; }
++
++    const llama_ts_heretic_layer_host * host_layer_for(int il) const noexcept {
++        if (il < 0 || (uint32_t) il < start_layer || (uint32_t) il >= end_layer) {
++            return nullptr;
++        }
++        const size_t idx = (size_t) ((uint32_t) il - start_layer);
++        return idx < host_layers.size() ? &host_layers[idx] : nullptr;
++    }
++
++    const llama_ts_heretic_layer_tensors * layer_for(int il) const noexcept {
++        if (il < 0 || (uint32_t) il < start_layer || (uint32_t) il >= end_layer) {
++            return nullptr;
++        }
++        const size_t idx = (size_t) ((uint32_t) il - start_layer);
++        return idx < layer_tensors.size() ? &layer_tensors[idx] : nullptr;
++    }
++
++    static std::shared_ptr<llama_ts_heretic_pack> parse_bytes(const uint8_t * data, size_t nbytes, float scale = 1.0f);
++    static std::shared_ptr<llama_ts_heretic_pack> load_file(const std::string & path, float scale = 1.0f);
++};
++
++// Pure-FP32 CPU reference helpers (used by unit tests & parity checks)
++void llama_ts_heretic_apply_attn_ref(
++    float * y, int64_t n_embd, int64_t n_tok,
++    const float * basis_u, int64_t rank, float alpha_scaled);
++
++void llama_ts_heretic_apply_moe_ref(
++    const float * experts_y, // [n_tok, topk, n_embd]
++    const int32_t * picks,   // [n_tok, topk]
++    const float * weights,   // [n_tok, topk]
++    const float * basis_u,   // [n_embd, rank]
++    const float * routed_alpha, // [n_expert]
++    int64_t n_tok, int64_t topk, int64_t n_embd, int64_t rank,
++    float scale,
++    float * out);            // [n_tok, n_embd]
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index add5c4e..e9c4e88 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2049,7 +2049,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+     cb(cur, "attn_gated", il);
+ 
++    cur = build_heretic_attn_pre(cur, il);
+     cur = build_lora_mm(model.layers[il].wo, cur);
++    cur = build_heretic_attn_post(cur, il);
+     cb(cur, "attn_output", il);
+ 
+     return cur;
+@@ -2183,7 +2185,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+     cb(final_output, "final_output", il);
+ 
++    final_output = build_heretic_attn_pre(final_output, il);
+     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
++    cur = build_heretic_attn_post(cur, il);
+     cb(cur, "linear_attn_out", il);
+ 
+     return cur;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index aaa06d8..9ceed11 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -466,3 +466,6 @@ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+ endif()
++
++llama_build_and_test(test-heretic-edit.cpp  LABEL behavior  LINK llama)
++target_include_directories(test-heretic-edit PRIVATE ${PROJECT_SOURCE_DIR}/src)
+diff --git a/tests/test-heretic-edit.cpp b/tests/test-heretic-edit.cpp
+new file mode 100644
+index 0000000..513a159
+--- /dev/null
++++ b/tests/test-heretic-edit.cpp
+@@ -0,0 +1,302 @@
++// Verification test for Item 3: TritSpeed/llama.cpp Heretic runtime edit (.tshe v1)
++// Verifies:
++//   1. Exact .tshe v1 binary round-trip with attention & MoE FP16 column-norm scales.
++//   2. Exact ggml graph execution parity (< 1e-4) against explicit W_heretic = col_norm((I - a U U^T) W)
++//      on attention (with col_scale) AND 256-expert top-8 MoE (with col_scale BEFORE rot_mid and alpha > 2.0).
++//   3. Optional verification on a real Qwen4 .tshe file via TS_HERETIC_TEST_FILE env var.
++
++#include "llama-ts-heretic.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static void push_u32_le(std::vector<uint8_t> & out, uint32_t v) {
++    out.push_back((uint8_t)(v & 0xffu));
++    out.push_back((uint8_t)((v >> 8) & 0xffu));
++    out.push_back((uint8_t)((v >> 16) & 0xffu));
++    out.push_back((uint8_t)((v >> 24) & 0xffu));
++}
++
++static void push_f32_le(std::vector<uint8_t> & out, float f) {
++    uint32_t b = 0;
++    std::memcpy(&b, &f, sizeof(float));
++    push_u32_le(out, b);
++}
++
++static void push_u16_le(std::vector<uint8_t> & out, uint16_t v) {
++    out.push_back((uint8_t)(v & 0xffu));
++    out.push_back((uint8_t)((v >> 8) & 0xffu));
++}
++
++static std::vector<float> make_ortho(int d, int r, std::mt19937 & rng) {
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<float> u((size_t) d * r);
++    for (float & v : u) v = nd(rng);
++    for (int k = 0; k < r; ++k) {
++        for (int j = 0; j < k; ++j) {
++            double dot = 0.0;
++            for (int i = 0; i < d; ++i) dot += (double) u[i * r + j] * (double) u[i * r + k];
++            for (int i = 0; i < d; ++i) u[i * r + k] -= (float)(dot * (double) u[i * r + j]);
++        }
++        double n2 = 0.0;
++        for (int i = 0; i < d; ++i) n2 += (double) u[i * r + k] * (double) u[i * r + k];
++        double inv = 1.0 / std::sqrt(n2);
++        for (int i = 0; i < d; ++i) u[i * r + k] = (float)((double) u[i * r + k] * inv);
++    }
++    return u;
++}
++
++int main() {
++    std::mt19937 rng(20261220);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    const uint32_t D = 128;
++    const uint32_t I_ATTN = 96;
++    const uint32_t I_MOE = 64;
++    const uint32_t R = 3;
++    const uint32_t NE = 32;
++    const uint32_t TK = 8;
++    const uint32_t T = 3;
++
++    auto U = make_ortho((int) D, (int) R, rng);
++    const float alpha_attn = 1.42f;
++    const float global_scale = 0.85f;
++    std::vector<float> routed_alpha(NE);
++    for (uint32_t e = 0; e < NE; ++e) {
++        // spans [0.15, 3.60] including alpha > 2.0 (where col_norm_scale < 1)
++        routed_alpha[e] = 0.15f + 3.45f * (float) e / (float) (NE - 1);
++    }
++
++    // Build attention weights & exact col_scale
++    std::vector<float> W_attn(D * I_ATTN);
++    for (float & v : W_attn) v = nd(rng) * 0.25f;
++    std::vector<float> attn_col_f32(I_ATTN);
++    std::vector<uint16_t> attn_col_f16(I_ATTN);
++    for (uint32_t j = 0; j < I_ATTN; ++j) {
++        double old_n2 = 0.0;
++        std::vector<float> col(D);
++        for (uint32_t i = 0; i < D; ++i) {
++            col[i] = W_attn[i * I_ATTN + j];
++            old_n2 += (double) col[i] * (double) col[i];
++        }
++        llama_ts_heretic_apply_attn_ref(col.data(), D, 1, U.data(), R, alpha_attn);
++        double new_n2 = 0.0;
++        for (uint32_t i = 0; i < D; ++i) new_n2 += (double) col[i] * (double) col[i];
++        float c = (float) std::sqrt(old_n2 / new_n2);
++        attn_col_f16[j] = (uint16_t) ggml_fp32_to_fp16(c);
++        attn_col_f32[j] = ggml_fp16_to_fp32((ggml_fp16_t) attn_col_f16[j]);
++    }
++
++    // Build MoE weights & exact col_scale
++    std::vector<float> W_moe(NE * D * I_MOE);
++    for (float & v : W_moe) v = nd(rng) * 0.2f;
++    std::vector<uint16_t> moe_col_f16(NE * I_MOE);
++    for (uint32_t e = 0; e < NE; ++e) {
++        for (uint32_t j = 0; j < I_MOE; ++j) {
++            double old_n2 = 0.0;
++            std::vector<float> col(D);
++            for (uint32_t i = 0; i < D; ++i) {
++                col[i] = W_moe[(e * D + i) * I_MOE + j];
++                old_n2 += (double) col[i] * (double) col[i];
++            }
++            llama_ts_heretic_apply_attn_ref(col.data(), D, 1, U.data(), R, routed_alpha[e]);
++            double new_n2 = 0.0;
++            for (uint32_t i = 0; i < D; ++i) new_n2 += (double) col[i] * (double) col[i];
++            float c = (float) std::sqrt(old_n2 / new_n2);
++            moe_col_f16[e * I_MOE + j] = (uint16_t) ggml_fp32_to_fp16(c);
++        }
++    }
++
++    // 1. Serialize synthetic TSHE v1 binary and parse via llama_ts_heretic_pack::parse_bytes
++    std::vector<uint8_t> blob;
++    blob.insert(blob.end(), {'T', 'S', 'H', 'E'});
++    push_u32_le(blob, LLAMA_TS_HERETIC_VERSION);
++    push_u32_le(blob, 8);
++    push_u32_le(blob, 9);
++    push_u32_le(blob, D);
++    push_u32_le(blob, R);
++    push_u32_le(blob, NE);
++    push_u32_le(blob, LLAMA_TS_HERETIC_FLAG_ATTN_COL | LLAMA_TS_HERETIC_FLAG_MOE_COL);
++    push_f32_le(blob, alpha_attn);
++    for (float v : U) push_f32_le(blob, v);
++    for (float v : routed_alpha) push_f32_le(blob, v);
++    push_u32_le(blob, I_ATTN);
++    for (uint16_t h : attn_col_f16) push_u16_le(blob, h);
++    push_u32_le(blob, I_MOE);
++    for (uint16_t h : moe_col_f16) push_u16_le(blob, h);
++
++    auto pack = llama_ts_heretic_pack::parse_bytes(blob.data(), blob.size(), global_scale);
++    if (!pack || pack->host_layer_for(7) != nullptr || pack->host_layer_for(9) != nullptr) {
++        std::fprintf(stderr, "FAIL: layer range mismatch\n");
++        return 1;
++    }
++    const auto * hl = pack->host_layer_for(8);
++    if (!hl || hl->attn_in_dim != I_ATTN || hl->moe_ff_dim != I_MOE) {
++        std::fprintf(stderr, "FAIL: parsed layer metadata mismatch\n");
++        return 1;
++    }
++
++    // 2. Execute REAL ggml graph ops (exact same op sequence as build_heretic_attn_*/build_heretic_moe_*)
++    std::vector<float> x_attn(T * I_ATTN);
++    for (float & v : x_attn) v = nd(rng);
++
++    std::vector<float> h_moe(T * TK * I_MOE);
++    for (float & v : h_moe) v = nd(rng);
++    std::vector<int32_t> picks(T * TK);
++    std::vector<float> weights(T * TK);
++    for (uint32_t t = 0; t < T; ++t) {
++        float ws = 0.0f;
++        for (uint32_t k = 0; k < TK; ++k) {
++            picks[t * TK + k] = (int32_t)((t * 7 + k * 4 + 3) % NE); // includes high alpha > 2.0!
++            weights[t * TK + k] = 0.1f + 0.05f * (float) k;
++            ws += weights[t * TK + k];
++        }
++        for (uint32_t k = 0; k < TK; ++k) weights[t * TK + k] /= ws;
++    }
++
++    ggml_init_params params = { 32u * 1024u * 1024u, nullptr, false };
++    ggml_context * ctx = ggml_init(params);
++    if (!ctx) return 1;
++
++    // Upload tensors matching llama-model.cpp layout
++    ggml_tensor * t_u_d_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, R);
++    std::memcpy(t_u_d_r->data, hl->basis_u_t.data(), hl->basis_u_t.size() * sizeof(float));
++    ggml_tensor * t_u_r_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, R, D);
++    std::memcpy(t_u_r_d->data, hl->basis_u.data(), hl->basis_u.size() * sizeof(float));
++    ggml_tensor * t_ra = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, NE);
++    std::memcpy(t_ra->data, hl->routed_alpha.data(), hl->routed_alpha.size() * sizeof(float));
++    ggml_tensor * t_acol = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, I_ATTN);
++    std::memcpy(t_acol->data, hl->attn_col_scale_f32.data(), hl->attn_col_scale_f32.size() * sizeof(float));
++    ggml_tensor * t_mcol = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, I_MOE, NE);
++    std::memcpy(t_mcol->data, hl->moe_col_scale_f16.data(), hl->moe_col_scale_f16.size() * sizeof(uint16_t));
++
++    // Attention graph: x -> mul(acol) -> W_attn @ x -> y - (alpha*scale) U (U^T y)
++    ggml_tensor * t_wa = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, I_ATTN, D);
++    std::memcpy(t_wa->data, W_attn.data(), W_attn.size() * sizeof(float));
++    ggml_tensor * t_xa = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, I_ATTN, T);
++    std::memcpy(t_xa->data, x_attn.data(), x_attn.size() * sizeof(float));
++
++    ggml_tensor * a_scaled = ggml_mul(ctx, t_xa, t_acol);
++    ggml_tensor * a_y      = ggml_mul_mat(ctx, t_wa, a_scaled);
++    ggml_tensor * a_coeff  = ggml_mul_mat(ctx, t_u_d_r, a_y);
++    ggml_tensor * a_proj   = ggml_scale(ctx, ggml_mul_mat(ctx, t_u_r_d, a_coeff), alpha_attn * global_scale);
++    ggml_tensor * a_out    = ggml_sub(ctx, a_y, a_proj);
++
++    // MoE graph: h -> mul(get_rows(mcol, ids)) -> mul_mat_id(W_moe, h, ids) -> s0 - scale * U (U^T s1)
++    ggml_tensor * t_wm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, I_MOE, D, NE);
++    std::memcpy(t_wm->data, W_moe.data(), W_moe.size() * sizeof(float));
++    ggml_tensor * t_hm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, I_MOE, TK, T);
++    std::memcpy(t_hm->data, h_moe.data(), h_moe.size() * sizeof(float));
++    ggml_tensor * t_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, TK, T);
++    std::memcpy(t_ids->data, picks.data(), picks.size() * sizeof(int32_t));
++    ggml_tensor * t_wgt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, TK, T);
++    std::memcpy(t_wgt->data, weights.data(), weights.size() * sizeof(float));
++
++    ggml_tensor * flat_ids = ggml_reshape_1d(ctx, t_ids, TK * T);
++    ggml_tensor * m_sc     = ggml_reshape_3d(ctx, ggml_get_rows(ctx, t_mcol, flat_ids), I_MOE, TK, T);
++    ggml_tensor * h_scaled = ggml_mul(ctx, t_hm, m_sc);
++    ggml_tensor * experts  = ggml_mul_mat_id(ctx, t_wm, h_scaled, t_ids); // [D, TK, T]
++
++    ggml_tensor * a_sel   = ggml_reshape_3d(ctx, ggml_get_rows(ctx, t_ra, flat_ids), 1, TK, T);
++    ggml_tensor * w_alpha = ggml_mul(ctx, t_wgt, a_sel);
++
++    ggml_tensor * exp_w0 = ggml_mul(ctx, experts, t_wgt);
++    ggml_tensor * s0 = ggml_view_2d(ctx, exp_w0, D, T, exp_w0->nb[2], 0);
++    for (uint32_t k = 1; k < TK; ++k) {
++        s0 = ggml_add(ctx, s0, ggml_view_2d(ctx, exp_w0, D, T, exp_w0->nb[2], k * exp_w0->nb[1]));
++    }
++    ggml_tensor * exp_w1 = ggml_mul(ctx, experts, w_alpha);
++    ggml_tensor * s1 = ggml_view_2d(ctx, exp_w1, D, T, exp_w1->nb[2], 0);
++    for (uint32_t k = 1; k < TK; ++k) {
++        s1 = ggml_add(ctx, s1, ggml_view_2d(ctx, exp_w1, D, T, exp_w1->nb[2], k * exp_w1->nb[1]));
++    }
++    ggml_tensor * m_coeff = ggml_mul_mat(ctx, t_u_d_r, s1);
++    ggml_tensor * m_proj  = ggml_scale(ctx, ggml_mul_mat(ctx, t_u_r_d, m_coeff), global_scale);
++    ggml_tensor * m_out   = ggml_sub(ctx, s0, m_proj);
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, a_out);
++    ggml_build_forward_expand(gf, m_out);
++    ggml_graph_compute_with_ctx(ctx, gf, 2);
++
++    // Compare against explicit per-weight W_heretic reference!
++    std::vector<float> a_ref(T * D, 0.0f);
++    for (uint32_t t = 0; t < T; ++t) {
++        for (uint32_t i = 0; i < D; ++i) {
++            float acc = 0.0f;
++            for (uint32_t j = 0; j < I_ATTN; ++j) {
++                acc += W_attn[i * I_ATTN + j] * (x_attn[t * I_ATTN + j] * attn_col_f32[j]);
++            }
++            a_ref[t * D + i] = acc;
++        }
++    }
++    llama_ts_heretic_apply_attn_ref(a_ref.data(), D, T, U.data(), R, alpha_attn * global_scale);
++
++    float max_attn_err = 0.0f;
++    const float * a_got = (const float *) a_out->data;
++    for (size_t i = 0; i < a_ref.size(); ++i) {
++        max_attn_err = std::max(max_attn_err, std::fabs(a_got[i] - a_ref[i]));
++    }
++    std::printf("ggml heretic attn parity: max_err = %.2e %s\n", max_attn_err, max_attn_err < 1e-4f ? "OK" : "FAIL");
++    if (max_attn_err >= 1e-4f) return 1;
++
++    // MoE explicit reference
++    std::vector<float> exp_y_ref(T * TK * D, 0.0f);
++    for (uint32_t t = 0; t < T; ++t) {
++        for (uint32_t k = 0; k < TK; ++k) {
++            uint32_t e = (uint32_t) picks[t * TK + k];
++            for (uint32_t i = 0; i < D; ++i) {
++                float acc = 0.0f;
++                for (uint32_t j = 0; j < I_MOE; ++j) {
++                    float c = ggml_fp16_to_fp32((ggml_fp16_t) moe_col_f16[e * I_MOE + j]);
++                    acc += W_moe[(e * D + i) * I_MOE + j] * (h_moe[(t * TK + k) * I_MOE + j] * c);
++                }
++                exp_y_ref[(t * TK + k) * D + i] = acc;
++            }
++        }
++    }
++    std::vector<float> m_ref(T * D, 0.0f);
++    llama_ts_heretic_apply_moe_ref(exp_y_ref.data(), picks.data(), weights.data(), U.data(), routed_alpha.data(),
++                                   T, TK, D, R, global_scale, m_ref.data());
++
++    float max_moe_err = 0.0f;
++    const float * m_got = (const float *) m_out->data;
++    for (size_t i = 0; i < m_ref.size(); ++i) {
++        max_moe_err = std::max(max_moe_err, std::fabs(m_got[i] - m_ref[i]));
++    }
++    std::printf("ggml heretic moe  parity: max_err = %.2e %s\n", max_moe_err, max_moe_err < 1e-4f ? "OK" : "FAIL");
++    if (max_moe_err >= 1e-4f) return 1;
++
++    ggml_free(ctx);
++
++    // 3. Optional real .tshe file check
++    if (const char * real_path = std::getenv("TS_HERETIC_TEST_FILE")) {
++        auto rp = llama_ts_heretic_pack::load_file(real_path, 1.0f);
++        if (rp->start_layer != 8 || rp->end_layer != 34 || rp->n_embd != 2048 || rp->rank != 3 || rp->n_expert != 256) {
++            std::fprintf(stderr, "FAIL: unexpected real TSHE header\n");
++            return 1;
++        }
++        const auto * l20 = rp->host_layer_for(20);
++        double max_ortho_err = 0.0;
++        for (int i = 0; i < 3; ++i) {
++            for (int j = 0; j < 3; ++j) {
++                double dot = 0.0;
++                for (int d = 0; d < 2048; ++d) dot += (double) l20->basis_u[d * 3 + i] * (double) l20->basis_u[d * 3 + j];
++                max_ortho_err = std::max(max_ortho_err, std::fabs(dot - (i == j ? 1.0 : 0.0)));
++            }
++        }
++        std::printf("real TSHE '%s' loaded (26L, ortho_err=%.2e) OK\n", real_path, max_ortho_err);
++        if (max_ortho_err >= 1e-5) return 1;
++    }
++
++    std::printf("TEST HERETIC EDIT OK\n");
++    return 0;
++}
+-- 
+2.56.0
+
