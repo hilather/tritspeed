@@ -1,0 +1,1998 @@
+From 0200dfc7801ad408cf512f1422c394145839a5c5 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:14:24 -0500
+Subject: [PATCH 11/12] llama: wire TritSpeed v2 mixed-gear MoE, explicit sign
+ FWHT, FP32 DeltaNet lock, and ternary PLE into qwen4exp
+
+---
+ common/arg.cpp                 |    7 +
+ common/common.cpp              |    1 +
+ common/common.h                |    1 +
+ include/llama.h                |    3 +
+ src/llama-arch.cpp             |   10 +
+ src/llama-arch.h               |    6 +
+ src/llama-memory-recurrent.cpp |    7 +
+ src/llama-model-loader.cpp     |    9 +-
+ src/llama-model.cpp            |  548 +++++++++++++++++
+ src/llama-model.h              |   61 ++
+ src/models/qwen4exp.cpp        | 1053 +++++++++++++++++++++++++++++++-
+ 11 files changed, 1685 insertions(+), 21 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 3d49391..814ed77 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2710,6 +2710,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             else { throw std::invalid_argument("invalid value"); }
+         }
+     ).set_env("LLAMA_ARG_LAZY_MODE"));
++    add_opt(common_arg(
++        {"--ts-ple-tsv5"}, "PATH",
++        "optional external TSV5PLE2 ternary PLE table file for Qwen4 (overrides per_layer_token_embd)",
++        [](common_params & params, const std::string & value) {
++            params.ts_ple_tsv5_path = value;
++        }
++    ).set_env("TRITSPEED_PLE_TSV5"));
+     add_opt(common_arg(
+         {"--numa"}, "TYPE",
+         "attempt optimizations that help on some NUMA systems\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 89361c9..f18c2f6 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1723,6 +1723,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+ 
+     mparams.progress_callback           = params.load_progress_callback;
+     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
++    mparams.ts_ple_tsv5_path            = params.ts_ple_tsv5_path.empty() ? nullptr : params.ts_ple_tsv5_path.c_str();
+     mparams.no_alloc                    = params.no_alloc;
+     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+ 
+diff --git a/common/common.h b/common/common.h
+index 7e2741c..c2fb7c7 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -513,6 +513,7 @@ struct common_params {
+     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
+ 
+     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
++    std::string ts_ple_tsv5_path;                          // optional external TSV5PLE2 ternary PLE table path
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index 8c7d3bd..beffcbe 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,9 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // optional external TSV5PLE2 ternary PLE table file path (NULL to use GGUF tensor)
++        const char * ts_ple_tsv5_path;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..f3382fc 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -971,6 +971,11 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
+     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
+     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
++    { LLM_TENSOR_FFN_EXP_MAP,                            "blk.%d.ffn_exp_map" },
++    { LLM_TENSOR_TS_ROT_IN_SIGNS,                        "tritspeed.rot_in_signs" },
++    { LLM_TENSOR_TS_ROT_MID_SIGNS,                       "tritspeed.rot_mid_signs" },
++    { LLM_TENSOR_TS_PLE_ROT_BASIS,                       "tritspeed.ple_rot_basis" },
++    { LLM_TENSOR_TS_PLE_ROT_SIGNS,                       "tritspeed.ple_rot_signs" },
+ };
+ 
+ // declare information about the model weight tensors:
+@@ -1415,6 +1420,11 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_EXP_MAP,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_TS_ROT_IN_SIGNS,            {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_TS_ROT_MID_SIGNS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_TS_PLE_ROT_BASIS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_TS_PLE_ROT_SIGNS,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+ };
+ 
+ LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..6b5e97f 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -974,6 +974,12 @@ enum llm_tensor {
+     LLM_TENSOR_ATTN_V_GATE,
+     LLM_TENSOR_ATTN_V_EXPS,
+     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
++    // TritSpeed v2 tensors
++    LLM_TENSOR_FFN_EXP_MAP,
++    LLM_TENSOR_TS_ROT_IN_SIGNS,
++    LLM_TENSOR_TS_ROT_MID_SIGNS,
++    LLM_TENSOR_TS_PLE_ROT_BASIS,
++    LLM_TENSOR_TS_PLE_ROT_SIGNS,
+ };
+ 
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index d30fb6b..e6a63d9 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -30,6 +30,13 @@ llama_memory_recurrent::llama_memory_recurrent(
+     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+     const int32_t n_layer = hparams.n_layer();
+ 
++    // Strict FP32 DeltaNet recurrent & conv1d state lock for qwen4exp (even under -ctk/-ctv q8_0/q4_0)
++    if (model.arch == LLM_ARCH_QWEN4EXP && (type_r != GGML_TYPE_F32 || type_s != GGML_TYPE_F32)) {
++        throw std::runtime_error(format(
++            "qwen4exp DeltaNet recurrent/conv1d state must stay strictly F32 (got R=%s, S=%s)",
++            ggml_type_name(type_r), ggml_type_name(type_s)));
++    }
++
+     head = 0;
+     size = mem_size;
+     used = 0;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..64313a6 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -865,8 +865,13 @@ llama_model_loader::llama_model_loader(
+             case GGML_TYPE_IQ3_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ3_S;   break;
+             case GGML_TYPE_NVFP4:   ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
+             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
+-            case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
+-            case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
++            case GGML_TYPE_Q2_0:      ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
++            case GGML_TYPE_F8_E4M3:   ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
++            case GGML_TYPE_TS_LM9:
++            case GGML_TYPE_TS_LM16:
++            case GGML_TYPE_TS_TP2_0:
++            case GGML_TYPE_TS_PTQ1_0:
++            case GGML_TYPE_TS_PTQ2_0: ftype = LLAMA_FTYPE_MOSTLY_TQ1_0;   break;
+             default:
+                 {
+                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 38fe6c8..42c7628 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -28,6 +28,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cerrno>
++#include <cinttypes>
+ #include <cfloat>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -1576,6 +1577,9 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+         this->params.tensor_split = pimpl->tensor_split_owned.data();
+     }
+     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
++    if (params.ts_ple_tsv5_path != nullptr && params.ts_ple_tsv5_path[0] != '\0') {
++        ts.ple_tsv5_path = params.ts_ple_tsv5_path;
++    }
+ }
+ 
+ llama_model::~llama_model() {
+@@ -1618,6 +1622,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+     }
+ 
+     load_hparams_hadamard(ml);
++    load_hparams_tritspeed(ml);
+ 
+     // get general kv
+     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
+@@ -2160,6 +2165,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     if (ml.no_alloc) {
+         load_tensors_hadamard(/*no_alloc =*/ true);
++        load_tensors_tritspeed(/*no_alloc =*/ true);
+         load_tensors_x1_draft_head(ml);
+         return true;
+     }
+@@ -2191,6 +2197,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     load_tensors_hadamard();
++    load_tensors_tritspeed();
+ 
+     load_tensors_x1_draft_head(ml);
+ 
+@@ -2913,6 +2920,546 @@ void llama_model_base::load_tensors_hadamard(bool no_alloc) {
+             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+ }
+ 
++// =========================================================================
++// TritSpeed v2 Metadata, Sign Verification, Hadamard Replication & Exp Map
++// =========================================================================
++
++static std::string ts_sha256_hex(const uint8_t * data, size_t len) {
++    static const uint32_t k[64] = {
++        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
++    };
++    uint32_t h[8] = {
++        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
++    };
++    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
++    auto compress = [&](const uint8_t blk[64]) {
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = ((uint32_t) blk[4*i] << 24) | ((uint32_t) blk[4*i + 1] << 16) |
++                   ((uint32_t) blk[4*i + 2] << 8) | (uint32_t) blk[4*i + 3];
++        }
++        for (int i = 16; i < 64; ++i) {
++            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
++        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
++        for (int i = 0; i < 64; ++i) {
++            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++            uint32_t ch = (e & f) ^ ((~e) & g);
++            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
++            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++            uint32_t t2 = S0 + maj;
++            hh = g; g = f; f = e; e = d + t1;
++            d = c; c = b; b = a; a = t1 + t2;
++        }
++        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
++        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++    };
++
++    size_t pos = 0;
++    while (pos + 64 <= len) {
++        compress(data + pos);
++        pos += 64;
++    }
++    uint8_t tail[128];
++    memset(tail, 0, sizeof(tail));
++    const size_t rem = len - pos;
++    if (rem > 0) {
++        memcpy(tail, data + pos, rem);
++    }
++    tail[rem] = 0x80u;
++    const size_t pad_len = (rem < 56) ? 64 : 128;
++    const uint64_t bit_len = (uint64_t) len * 8u;
++    for (int i = 0; i < 8; ++i) {
++        tail[pad_len - 1 - i] = (uint8_t)((bit_len >> (8 * i)) & 0xFFu);
++    }
++    compress(tail);
++    if (pad_len == 128) {
++        compress(tail + 64);
++    }
++
++    char hex[65];
++    for (int i = 0; i < 8; ++i) {
++        snprintf(hex + i * 8, 9, "%08x", h[i]);
++    }
++    hex[64] = '\0';
++    return std::string(hex);
++}
++
++static bool ts_iequals(const std::string & a, const std::string & b) {
++    if (a.size() != b.size()) return false;
++    for (size_t i = 0; i < a.size(); ++i) {
++        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] - 'A' + 'a') : a[i];
++        char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] - 'A' + 'a') : b[i];
++        if (ca != cb) return false;
++    }
++    return true;
++}
++
++static void ts_parse_exp_map_gear_ids(const std::string & json, int8_t gear_id_to_slot[8]) {
++    for (int i = 0; i < 8; ++i) gear_id_to_slot[i] = -1;
++    const char * p = json.c_str();
++    auto skip_ws = [&]() { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; };
++    skip_ws();
++    if (*p != '{') {
++        throw std::runtime_error("tritspeed.exp_map_gear_ids: expected JSON object");
++    }
++    ++p;
++    skip_ws();
++    if (*p == '}') {
++        ++p;
++    } else {
++        for (;;) {
++            if (*p != '"') throw std::runtime_error("tritspeed.exp_map_gear_ids: expected gear name string");
++            ++p;
++            std::string gname;
++            while (*p != '\0' && *p != '"') gname.push_back(*p++);
++            if (*p != '"') throw std::runtime_error("tritspeed.exp_map_gear_ids: unterminated string");
++            ++p;
++            skip_ws();
++            if (*p != ':') throw std::runtime_error("tritspeed.exp_map_gear_ids: expected ':'");
++            ++p;
++            skip_ws();
++            if (*p < '0' || *p > '9') throw std::runtime_error("tritspeed.exp_map_gear_ids: expected integer id");
++            int gid = 0;
++            while (*p >= '0' && *p <= '9') {
++                if (gid > 100) {
++                    throw std::runtime_error("tritspeed.exp_map_gear_ids: gear id integer overflow");
++                }
++                gid = gid * 10 + (*p - '0');
++                ++p;
++            }
++            if (gid < 0 || gid >= 8) {
++                throw std::runtime_error(format("tritspeed.exp_map_gear_ids: gear id %d out of [0, 7]", gid));
++            }
++            if (gname == "tq1_0" || gname == "t1p") {
++                gear_id_to_slot[gid] = LLAMA_TS_GEAR_TQ1_0;
++            } else if (gname == "lm9" || gname == "ts_lm9") {
++                gear_id_to_slot[gid] = LLAMA_TS_GEAR_LM9;
++            } else if (gname == "lm16" || gname == "ts_lm16") {
++                gear_id_to_slot[gid] = LLAMA_TS_GEAR_LM16;
++            } else {
++                throw std::runtime_error(format("tritspeed.exp_map_gear_ids: unknown gear name '%s'", gname.c_str()));
++            }
++            skip_ws();
++            if (*p == ',') {
++                ++p;
++                skip_ws();
++                if (*p == '}') {
++                    throw std::runtime_error("tritspeed.exp_map_gear_ids: trailing comma in JSON object");
++                }
++            } else if (*p == '}') {
++                ++p;
++                break;
++            } else {
++                throw std::runtime_error("tritspeed.exp_map_gear_ids: expected ',' or '}'");
++            }
++        }
++    }
++    skip_ws();
++    if (*p != '\0') {
++        throw std::runtime_error("tritspeed.exp_map_gear_ids: unexpected trailing data after '}'");
++    }
++}
++
++void llama_model_base::load_hparams_tritspeed(llama_model_loader & ml) {
++    const gguf_context * ctx = ml.metadata;
++
++    auto get_str_opt = [&](const char * key, std::string & out) -> bool {
++        const int idx = gguf_find_key(ctx, key);
++        if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_STRING) return false;
++        out = gguf_get_val_str(ctx, idx);
++        return true;
++    };
++    auto get_u32_opt = [&](const char * key, uint32_t & out) -> bool {
++        const int idx = gguf_find_key(ctx, key);
++        if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_UINT32) return false;
++        out = gguf_get_val_u32(ctx, idx);
++        return true;
++    };
++
++    get_u32_opt("tritspeed.format_version", ts.format_version);
++    get_str_opt("tritspeed.layout",         ts.layout);
++    get_str_opt("tritspeed.rot_mode",       ts.rot_mode);
++    get_u32_opt("tritspeed.rot_in_dim",     ts.rot_in_dim);
++    get_u32_opt("tritspeed.rot_mid_dim",    ts.rot_mid_dim);
++    if (!get_str_opt("tritspeed.rot_in_sha256", ts.rot_in_sha256)) {
++        get_str_opt("tritspeed.rot_in_signs.sha256", ts.rot_in_sha256);
++    }
++    if (!get_str_opt("tritspeed.rot_mid_sha256", ts.rot_mid_sha256)) {
++        get_str_opt("tritspeed.rot_mid_signs.sha256", ts.rot_mid_sha256);
++    }
++    get_str_opt("tritspeed.ple_format",     ts.ple_format);
++    get_str_opt("tritspeed.ple_rot_mode",   ts.ple_rot_mode);
++    get_str_opt("tritspeed.ple_rot_sha256", ts.ple_rot_sha256);
++
++    std::string gear_ids_json;
++    if (get_str_opt("tritspeed.exp_map_gear_ids", gear_ids_json)) {
++        ts_parse_exp_map_gear_ids(gear_ids_json, ts.gear_id_to_slot);
++    }
++
++    if (ts.ple_tsv5_path.empty()) {
++        if (const char * env_tsv5 = getenv("TRITSPEED_PLE_TSV5")) {
++            if (env_tsv5[0] != '\0') {
++                ts.ple_tsv5_path = env_tsv5;
++            }
++        }
++    }
++
++    const int cb9_idx  = gguf_find_key(ctx, "tritspeed.codebook.lm9");
++    const int cb16_idx = gguf_find_key(ctx, "tritspeed.codebook.lm16");
++
++    if (ts.layout == "split_gear_fused" || ts.format_version >= 2) {
++        ts.active = true;
++    }
++
++    // Only touch global TritSpeed codebooks when loading a TritSpeed model or explicit codebook keys,
++    // so loading a stock draft model never wipes a loaded TritSpeed target model's custom codebooks.
++    if (ts.active || cb9_idx >= 0 || cb16_idx >= 0) {
++        ggml_ts_reset_codebooks();
++        if (cb9_idx >= 0 && gguf_get_kv_type(ctx, cb9_idx) == GGUF_TYPE_ARRAY &&
++            gguf_get_arr_type(ctx, cb9_idx) == GGUF_TYPE_FLOAT32) {
++            const size_t n = gguf_get_arr_n(ctx, cb9_idx);
++            if (n != 9) {
++                throw std::runtime_error(format("tritspeed.codebook.lm9 must have 9 entries, got %zu", n));
++            }
++            const float * data = (const float *) gguf_get_arr_data(ctx, cb9_idx);
++            for (int i = 0; i < 9; ++i) {
++                if (!std::isfinite(data[i])) {
++                    throw std::runtime_error("tritspeed.codebook.lm9 contains non-finite value");
++                }
++                ts.cb_lm9[i] = data[i];
++            }
++            ts.has_cb_lm9 = true;
++            ggml_ts_set_codebook_lm9(ts.cb_lm9);
++        }
++
++        if (cb16_idx >= 0 && gguf_get_kv_type(ctx, cb16_idx) == GGUF_TYPE_ARRAY &&
++            gguf_get_arr_type(ctx, cb16_idx) == GGUF_TYPE_FLOAT32) {
++            const size_t n = gguf_get_arr_n(ctx, cb16_idx);
++            if (n != 16) {
++                throw std::runtime_error(format("tritspeed.codebook.lm16 must have 16 entries, got %zu", n));
++            }
++            const float * data = (const float *) gguf_get_arr_data(ctx, cb16_idx);
++            for (int i = 0; i < 16; ++i) {
++                if (!std::isfinite(data[i])) {
++                    throw std::runtime_error("tritspeed.codebook.lm16 contains non-finite value");
++                }
++                ts.cb_lm16[i] = data[i];
++            }
++            ts.has_cb_lm16 = true;
++            ggml_ts_set_codebook_lm16(ts.cb_lm16);
++        }
++    }
++
++    if (ts.active) {
++        LLAMA_LOG_INFO("%s: TritSpeed v%u detected (layout=%s, rot_mode=%s, rot_in=%u, rot_mid=%u, ple=%s/%s)\n",
++            __func__, ts.format_version,
++            ts.layout.empty() ? "none" : ts.layout.c_str(),
++            ts.rot_mode.empty() ? "none" : ts.rot_mode.c_str(),
++            ts.rot_in_dim, ts.rot_mid_dim,
++            ts.ple_format.empty() ? "stock" : ts.ple_format.c_str(),
++            ts.ple_rot_mode.empty() ? "none" : ts.ple_rot_mode.c_str());
++    }
++}
++
++static ggml_backend_buffer_type_t ts_normalize_buft(ggml_backend_buffer_type_t buft) {
++    if (!buft) return ggml_backend_cpu_buffer_type();
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            return ggml_backend_dev_buffer_type(dev);
++        }
++    }
++    return buft;
++}
++
++void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
++    // Enforce metadata-declared rotation / PLE rotation tensors (no silent skip!)
++    const bool want_rot_in =
++        (!ts.rot_mode.empty() && ts.rot_mode != "none") ||
++        !ts.rot_in_sha256.empty() ||
++        ts.rot_in_dim > 0;
++    const bool want_rot_mid =
++        (!ts.rot_mode.empty() && ts.rot_mode != "none" && ts.rot_mode != "in_only") ||
++        !ts.rot_mid_sha256.empty() ||
++        ts.rot_mid_dim > 0;
++    if (want_rot_in && !ts.rot_in_signs_i8) {
++        throw std::runtime_error(
++            "TritSpeed metadata declares input rotation (rot_mode/rot_in_dim/rot_in_sha256), "
++            "but tensor 'tritspeed.rot_in_signs' is missing");
++    }
++    if (want_rot_mid && !ts.rot_mid_signs_i8) {
++        throw std::runtime_error(
++            "TritSpeed metadata declares mid rotation (rot_mode/rot_mid_dim/rot_mid_sha256), "
++            "but tensor 'tritspeed.rot_mid_signs' is missing");
++    }
++    if (ts.ple_tsv5_path.empty() && hparams.ple_n_heads > 0) {
++        if ((ts.ple_rot_mode == "eigen" || ts.ple_rot_mode == "eigen128") && !ts.ple_rot_basis) {
++            throw std::runtime_error(
++                "TritSpeed metadata declares ple_rot_mode='eigen', but tensor 'tritspeed.ple_rot_basis' is missing");
++        }
++        if ((ts.ple_rot_mode == "signed_hadamard" || ts.ple_rot_mode == "h128") && !ts.ple_rot_signs_i8) {
++            throw std::runtime_error(
++                "TritSpeed metadata declares ple_rot_mode='signed_hadamard', but tensor 'tritspeed.ple_rot_signs' is missing");
++        }
++    }
++
++    bool any_ts_layer = false;
++    for (const auto & layer : layers) {
++        if (layer.ffn_exp_map != nullptr) {
++            any_ts_layer = true;
++            break;
++        }
++    }
++    if (!any_ts_layer && !ts.rot_in_signs_i8 && !ts.rot_mid_signs_i8 && !ts.ple_rot_signs_i8) {
++        return;
++    }
++
++    auto alloc_typed_tensor = [&](ggml_type ttype, const char * tname, int64_t ne0, int64_t ne1,
++                                  const void * host_data, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
++        ggml_init_params init_p = {
++            /*.mem_size   =*/ ggml_tensor_overhead(),
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(init_p) };
++        if (!ctx) {
++            throw std::runtime_error(format("failed to create TritSpeed context for %s", tname));
++        }
++        ggml_tensor * t = (ne1 > 0)
++            ? ggml_new_tensor_2d(ctx.get(), ttype, ne0, ne1)
++            : ggml_new_tensor_1d(ctx.get(), ttype, ne0);
++        ggml_set_name(t, tname);
++
++        ggml_backend_buffer_ptr buf;
++        if (no_alloc) {
++            buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++            if (!buf) {
++                throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++            }
++            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            t->buffer = buf.get();
++        } else {
++            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++            if (!buf) {
++                throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++            }
++            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            if (host_data) {
++                ggml_backend_tensor_set(t, host_data, 0, ggml_nbytes(t));
++            }
++        }
++        std::vector<ggml_backend_buffer_ptr> bufs;
++        bufs.emplace_back(std::move(buf));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
++        return t;
++    };
++
++    auto build_hadamard_host = [](uint32_t dim) -> std::vector<float> {
++        std::vector<float> data((size_t) dim * dim);
++        const float scale = 1.0f / sqrtf((float) dim);
++        for (uint32_t r = 0; r < dim; ++r) {
++            for (uint32_t c = 0; c < dim; ++c) {
++                uint32_t par = r & c;
++                par ^= par >> 16; par ^= par >> 8; par ^= par >> 4; par ^= par >> 2; par ^= par >> 1;
++                data[(size_t) r * dim + c] = (par & 1u) ? -scale : scale;
++            }
++        }
++        return data;
++    };
++
++    auto read_and_verify_signs = [&](ggml_tensor * t_i8, const char * label, const std::string & expect_sha) -> std::vector<float> {
++        if (!t_i8) return {};
++        if (t_i8->type != GGML_TYPE_I8) {
++            throw std::runtime_error(format("%s must be I8, got %s", label, ggml_type_name(t_i8->type)));
++        }
++        const int64_t n = ggml_nelements(t_i8);
++        if (n <= 0 || (n & (n - 1)) != 0) {
++            throw std::runtime_error(format("%s length %" PRId64 " must be a power of 2", label, n));
++        }
++        std::vector<float> out((size_t) n, 1.0f);
++        if (!no_alloc) {
++            std::vector<int8_t> raw((size_t) n);
++            ggml_backend_tensor_get(t_i8, raw.data(), 0, (size_t) n);
++            for (int64_t i = 0; i < n; ++i) {
++                if (raw[i] != -1 && raw[i] != 1) {
++                    throw std::runtime_error(format("%s[%lld] = %d is not +/-1", label, (long long) i, (int) raw[i]));
++                }
++                out[i] = (float) raw[i];
++            }
++            const std::string digest = ts_sha256_hex((const uint8_t *) raw.data(), (size_t) n);
++            if (!expect_sha.empty() && !ts_iequals(digest, expect_sha)) {
++                throw std::runtime_error(format("%s SHA-256 mismatch: got %s, expected %s",
++                    label, digest.c_str(), expect_sha.c_str()));
++            }
++            LLAMA_LOG_INFO("%s: verified %s (I8[%" PRId64 "], sha256=%s)\n", __func__, label, n, digest.c_str());
++        }
++        return out;
++    };
++
++    std::vector<float> rot_in_f32  = read_and_verify_signs(ts.rot_in_signs_i8,  "tritspeed.rot_in_signs",  ts.rot_in_sha256);
++    std::vector<float> rot_mid_f32 = read_and_verify_signs(ts.rot_mid_signs_i8, "tritspeed.rot_mid_signs", ts.rot_mid_sha256);
++    if (!rot_in_f32.empty() && ts.rot_in_dim > 0 && rot_in_f32.size() != (size_t) ts.rot_in_dim) {
++        throw std::runtime_error(format("tritspeed.rot_in_signs length %zu != tritspeed.rot_in_dim %u",
++            rot_in_f32.size(), ts.rot_in_dim));
++    }
++    if (!rot_mid_f32.empty() && ts.rot_mid_dim > 0 && rot_mid_f32.size() != (size_t) ts.rot_mid_dim) {
++        throw std::runtime_error(format("tritspeed.rot_mid_signs length %zu != tritspeed.rot_mid_dim %u",
++            rot_mid_f32.size(), ts.rot_mid_dim));
++    }
++
++    // Collect all unique active layer buffer types (multi-GPU -sm layer replication)
++    std::set<ggml_backend_buffer_type_t> active_bufts;
++    for (const auto & layer : layers) {
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (layer.ffn_gate_up_exps_ts[g] && layer.ffn_gate_up_exps_ts[g]->buffer) {
++                active_bufts.insert(ts_normalize_buft(ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer)));
++            }
++            if (layer.ffn_down_exps_ts[g] && layer.ffn_down_exps_ts[g]->buffer) {
++                active_bufts.insert(ts_normalize_buft(ggml_backend_buffer_get_type(layer.ffn_down_exps_ts[g]->buffer)));
++            }
++        }
++    }
++    if (active_bufts.empty()) {
++        active_bufts.insert(ggml_backend_cpu_buffer_type());
++    }
++
++    if (!rot_in_f32.empty()) {
++        const uint32_t dim = (uint32_t) rot_in_f32.size();
++        ts.rot_in_dim = dim;
++        std::vector<float> hmat = no_alloc ? std::vector<float>{} : build_hadamard_host(dim);
++        for (auto buft : active_bufts) {
++            ts.rot_in_signs_f32[buft] = alloc_typed_tensor(GGML_TYPE_F32, "ts.rot_in_signs_f32", dim, 0, no_alloc ? nullptr : rot_in_f32.data(), buft);
++            ts.rot_in_hadamard[buft]  = alloc_typed_tensor(GGML_TYPE_F32, "ts.rot_in_hadamard",  dim, dim, no_alloc ? nullptr : hmat.data(), buft);
++        }
++    }
++    if (!rot_mid_f32.empty()) {
++        const uint32_t dim = (uint32_t) rot_mid_f32.size();
++        ts.rot_mid_dim = dim;
++        std::vector<float> hmat = no_alloc ? std::vector<float>{} : build_hadamard_host(dim);
++        for (auto buft : active_bufts) {
++            ts.rot_mid_signs_f32[buft] = alloc_typed_tensor(GGML_TYPE_F32, "ts.rot_mid_signs_f32", dim, 0, no_alloc ? nullptr : rot_mid_f32.data(), buft);
++            ts.rot_mid_hadamard[buft]  = alloc_typed_tensor(GGML_TYPE_F32, "ts.rot_mid_hadamard",  dim, dim, no_alloc ? nullptr : hmat.data(), buft);
++        }
++    }
++
++    // Build per-layer per-gear I32 [1, n_expert] routing lookup tables from ffn_exp_map
++    // Storing directly as I32 lets ggml_get_rows return I32 with zero F32->I32 ggml_cast ops per token.
++    for (size_t il = 0; il < layers.size(); ++il) {
++        auto & layer = layers[il];
++        if (!layer.ffn_exp_map) continue;
++        if (layer.ffn_exp_map->type != GGML_TYPE_I16 || layer.ffn_exp_map->ne[1] != 2) {
++            throw std::runtime_error(format("blk.%zu.ffn_exp_map must be I16 [n_expert, 2]", il));
++        }
++        const int64_t n_exp = layer.ffn_exp_map->ne[0];
++        std::vector<int16_t> raw_map((size_t)(2 * n_exp), 0);
++        if (!no_alloc) {
++            ggml_backend_tensor_get(layer.ffn_exp_map, raw_map.data(), 0, raw_map.size() * sizeof(int16_t));
++        }
++
++        bool same_gu_dn = true;
++        if (!no_alloc) {
++            for (int64_t e = 0; e < n_exp; ++e) {
++                if (raw_map[e] != raw_map[n_exp + e]) {
++                    same_gu_dn = false;
++                    break;
++                }
++            }
++        }
++        layer.ffn_exp_map_same_gu_dn = same_gu_dn;
++
++        // Validate every expert entry maps cleanly to a loaded gear tensor
++        if (!no_alloc) {
++            for (int row = 0; row < 2; ++row) {
++                for (int64_t e = 0; e < n_exp; ++e) {
++                    const int16_t code = raw_map[row * n_exp + e];
++                    if (code < 0) {
++                        throw std::runtime_error(format("blk.%zu.ffn_exp_map[%d, %" PRId64 "] = %d is negative", il, row, e, (int) code));
++                    }
++                    const int gid = (code >> 12) & 0x7;
++                    const int loc = code & 0xFFF;
++                    const int slot = ts.gear_id_to_slot[gid];
++                    ggml_tensor * tgt = (slot >= 0 && slot < LLAMA_TS_GEAR_COUNT)
++                        ? (row == 0 ? layer.ffn_gate_up_exps_ts[slot] : layer.ffn_down_exps_ts[slot])
++                        : nullptr;
++                    if (!tgt || loc >= tgt->ne[2]) {
++                        throw std::runtime_error(format(
++                            "blk.%zu.ffn_exp_map[%d, %" PRId64 "] -> (gid=%d, slot=%d, loc=%d) out of range",
++                            il, row, e, gid, slot, loc));
++                    }
++                }
++            }
++        }
++
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (!layer.ffn_gate_up_exps_ts[g] && !layer.ffn_down_exps_ts[g]) continue;
++            std::vector<int32_t> gu_i32((size_t) n_exp, -1);
++            std::vector<int32_t> dn_i32((size_t) n_exp, -1);
++            if (!no_alloc) {
++                for (int64_t e = 0; e < n_exp; ++e) {
++                    const int16_t c0 = raw_map[e];
++                    if (ts.gear_id_to_slot[(c0 >> 12) & 0x7] == g) {
++                        gu_i32[e] = (int32_t)(c0 & 0xFFF);
++                    }
++                    const int16_t c1 = raw_map[n_exp + e];
++                    if (ts.gear_id_to_slot[(c1 >> 12) & 0x7] == g) {
++                        dn_i32[e] = (int32_t)(c1 & 0xFFF);
++                    }
++                }
++            }
++            char nm[GGML_MAX_NAME];
++            if (layer.ffn_gate_up_exps_ts[g]) {
++                auto buft_gu = ts_normalize_buft(layer.ffn_gate_up_exps_ts[g]->buffer
++                    ? ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer)
++                    : ggml_backend_cpu_buffer_type());
++                snprintf(nm, sizeof(nm), "blk.%zu.ts_exp_map_gu.%d", il, g);
++                layer.ffn_exp_map_gu_i32[g] = alloc_typed_tensor(GGML_TYPE_I32, nm, 1, n_exp, no_alloc ? nullptr : gu_i32.data(), buft_gu);
++            }
++            if (layer.ffn_down_exps_ts[g]) {
++                auto buft_dn = ts_normalize_buft(layer.ffn_down_exps_ts[g]->buffer
++                    ? ggml_backend_buffer_get_type(layer.ffn_down_exps_ts[g]->buffer)
++                    : ggml_backend_cpu_buffer_type());
++                auto buft_gu = (layer.ffn_gate_up_exps_ts[g] && layer.ffn_gate_up_exps_ts[g]->buffer)
++                    ? ts_normalize_buft(ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer))
++                    : nullptr;
++                if (same_gu_dn && layer.ffn_exp_map_gu_i32[g] && buft_dn == buft_gu) {
++                    layer.ffn_exp_map_dn_i32[g] = layer.ffn_exp_map_gu_i32[g];
++                } else {
++                    snprintf(nm, sizeof(nm), "blk.%zu.ts_exp_map_dn.%d", il, g);
++                    layer.ffn_exp_map_dn_i32[g] = alloc_typed_tensor(GGML_TYPE_I32, nm, 1, n_exp, no_alloc ? nullptr : dn_i32.data(), buft_dn);
++                }
++            }
++        }
++    }
++
++    // Optional PLE H128 rotation signs
++    if (ts.ple_rot_signs_i8) {
++        std::vector<float> ple_f32 = read_and_verify_signs(ts.ple_rot_signs_i8, "tritspeed.ple_rot_signs", ts.ple_rot_sha256);
++        const uint32_t dim = (uint32_t) ple_f32.size();
++        auto ple_buft = ts_normalize_buft(
++            (per_layer_tok_embd && per_layer_tok_embd->buffer)
++                ? ggml_backend_buffer_get_type(per_layer_tok_embd->buffer)
++                : ggml_backend_cpu_buffer_type());
++        std::vector<float> hmat = no_alloc ? std::vector<float>{} : build_hadamard_host(dim);
++        ts.ple_rot_signs_f32 = alloc_typed_tensor(GGML_TYPE_F32, "ts.ple_rot_signs_f32", dim, 0,   no_alloc ? nullptr : ple_f32.data(), ple_buft);
++        ts.ple_rot_hadamard  = alloc_typed_tensor(GGML_TYPE_F32, "ts.ple_rot_hadamard",  dim, dim, no_alloc ? nullptr : hmat.data(),    ple_buft);
++    }
++
++    LLAMA_LOG_INFO("%s: initialized TritSpeed v2 runtime across %zu active buffer type(s)\n",
++        __func__, active_bufts.size());
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+@@ -4099,6 +4646,7 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.ts_ple_tsv5_path            =*/ nullptr,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 605f8da..de220db 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -374,6 +374,14 @@ struct llama_layer {
+     struct ggml_tensor * ffn_up_exps_b     = nullptr;
+     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
+ 
++    // TritSpeed v2 split_gear_fused MoE expert tensors (0=tq1_0, 1=lm9, 2=lm16)
++    struct ggml_tensor * ffn_gate_up_exps_ts[3] = { nullptr, nullptr, nullptr };
++    struct ggml_tensor * ffn_down_exps_ts[3]    = { nullptr, nullptr, nullptr };
++    struct ggml_tensor * ffn_exp_map            = nullptr; // I16 [n_expert, 2]
++    struct ggml_tensor * ffn_exp_map_gu_i32[3]  = { nullptr, nullptr, nullptr }; // I32 [1, n_expert]
++    struct ggml_tensor * ffn_exp_map_dn_i32[3]  = { nullptr, nullptr, nullptr }; // I32 [1, n_expert]
++    bool                 ffn_exp_map_same_gu_dn = true;
++
+     // ff MoE latent proj
+     struct ggml_tensor * ffn_latent_down = nullptr;
+     struct ggml_tensor * ffn_latent_up   = nullptr;
+@@ -808,6 +816,53 @@ struct llama_x1_draft_head {
+     bool has(int32_t tok) const { return tok >= 0 && (size_t) tok < member.size() && member[(size_t) tok] != 0; }
+ };
+ 
++enum llama_ts_gear {
++    LLAMA_TS_GEAR_TQ1_0 = 0,
++    LLAMA_TS_GEAR_LM9   = 1,
++    LLAMA_TS_GEAR_LM16  = 2,
++    LLAMA_TS_GEAR_COUNT = 3,
++};
++
++struct llama_tritspeed_v2 {
++    bool        active         = false;
++    uint32_t    format_version = 0;
++    std::string layout;
++    std::string rot_mode;
++    uint32_t    rot_in_dim     = 0;
++    uint32_t    rot_mid_dim    = 0;
++    std::string rot_in_sha256;
++    std::string rot_mid_sha256;
++
++    // 3-bit gear_id from ffn_exp_map -> llama_ts_gear (default: 0=tq1_0, 1=lm9, 2=lm16)
++    int8_t gear_id_to_slot[8] = { 0, 1, 2, -1, -1, -1, -1, -1 };
++
++    bool  has_cb_lm9   = false;
++    bool  has_cb_lm16  = false;
++    float cb_lm9[9]    = {};
++    float cb_lm16[16]  = {};
++
++    struct ggml_tensor * rot_in_signs_i8  = nullptr;
++    struct ggml_tensor * rot_mid_signs_i8 = nullptr;
++
++    // Replicated per active backend buffer type for -sm layer multi-GPU support
++    std::unordered_map<ggml_backend_buffer_type_t, struct ggml_tensor *> rot_in_signs_f32;
++    std::unordered_map<ggml_backend_buffer_type_t, struct ggml_tensor *> rot_mid_signs_f32;
++    std::unordered_map<ggml_backend_buffer_type_t, struct ggml_tensor *> rot_in_hadamard;
++    std::unordered_map<ggml_backend_buffer_type_t, struct ggml_tensor *> rot_mid_hadamard;
++
++    // Ternary PLE rotation & optional external TSV5PLE2 reader
++    std::string          ple_format;
++    std::string          ple_rot_mode;
++    std::string          ple_rot_sha256;
++    struct ggml_tensor * ple_rot_basis     = nullptr; // F32 [ple_hd, ple_hd]
++    struct ggml_tensor * ple_rot_signs_i8  = nullptr; // I8  [ple_hd]
++    struct ggml_tensor * ple_rot_signs_f32 = nullptr; // F32 [ple_hd]
++    struct ggml_tensor * ple_rot_hadamard  = nullptr; // F32 [ple_hd, ple_hd]
++
++    std::string           ple_tsv5_path;
++    std::shared_ptr<void> ple_tsv5_reader;
++};
++
+ struct llama_rope_params {
+     int32_t n_rot      = 0; // 0 if the layer has no RoPE
+     int32_t n_offs     = 0; // first rotated dim in a cached K head
+@@ -839,6 +894,8 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    llama_tritspeed_v2 ts;
++
+     llama_x1_draft_head x1_dh;
+ 
+     llama_weight_scales w_scales;
+@@ -1162,6 +1219,10 @@ struct llama_model_base : public llama_model {
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard(bool no_alloc = false);
+ 
++    // helpers: TritSpeed v2 metadata, sign verification, Hadamard replication & exp_map tables
++    void load_hparams_tritspeed(llama_model_loader & ml);
++    void load_tensors_tritspeed(bool no_alloc = false);
++
+     // helper: build optional vocab-shortlisted MTP draft head (X1_DRAFT_VOCAB)
+     void load_tensors_x1_draft_head(llama_model_loader & ml);
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 74086d9..2335ae4 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -5,6 +5,727 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++
++#if defined(_WIN32)
++#    ifndef WIN32_LEAN_AND_MEAN
++#        define WIN32_LEAN_AND_MEAN
++#    endif
++#    include <windows.h>
++#else
++#    include <fcntl.h>
++#    include <sys/mman.h>
++#    include <sys/stat.h>
++#    include <unistd.h>
++#endif
++
++// =========================================================================
++// TritSpeed v2 TSV5PLE2 External Ternary PLE Reader (optional --ts-ple-tsv5)
++// Matches frozen 128-byte `ts_tsv5_ple2_header_t` in `tritspeed_common.h`
++// =========================================================================
++
++namespace {
++
++static uint32_t ts_crc32c_update(uint32_t crc, const uint8_t * data, size_t len) {
++    static uint32_t tbl[256];
++    static std::once_flag init_flag;
++    std::call_once(init_flag, []() {
++        for (uint32_t i = 0; i < 256; ++i) {
++            uint32_t c = i;
++            for (int b = 0; b < 8; ++b) {
++                c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
++            }
++            tbl[i] = c;
++        }
++    });
++    uint32_t c = ~crc;
++    for (size_t i = 0; i < len; ++i) {
++        c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
++    }
++    return ~c;
++}
++
++static size_t ts_tsv5_plane_bytes(int width) {
++    if (width % 128 == 0) return (size_t)(width / 128) * 26u;
++    return (size_t)((width + 4) / 5);
++}
++
++static void ts_tsv5_unpack_plane_recip(const uint8_t * raw, int width, int8_t * out) {
++    static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
++    if (width % 128 == 0) {
++        const int nb = width / 128;
++        for (int b = 0; b < nb; ++b) {
++            const uint8_t * src = raw + b * 26;
++            int8_t * dst = out + b * 128;
++            for (int n = 0; n < 5; ++n) {
++                for (int m = 0; m < 16; ++m) {
++                    const uint8_t q = (uint8_t)(src[m] * pow3[n]);
++                    dst[n * 16 + m] = (int8_t)((int)(((uint16_t) q * 3u) >> 8) - 1);
++                }
++                for (int m = 0; m < 8; ++m) {
++                    const uint8_t q = (uint8_t)(src[16 + m] * pow3[n]);
++                    dst[80 + n * 8 + m] = (int8_t)((int)(((uint16_t) q * 3u) >> 8) - 1);
++                }
++                if (n < 4) {
++                    for (int m = 0; m < 2; ++m) {
++                        const uint8_t q = (uint8_t)(src[24 + m] * pow3[n]);
++                        dst[120 + n * 2 + m] = (int8_t)((int)(((uint16_t) q * 3u) >> 8) - 1);
++                    }
++                }
++            }
++        }
++        return;
++    }
++    const int n_full = width / 5;
++    const int rem = width % 5;
++    for (int i = 0; i < n_full; ++i) {
++        for (int n = 0; n < 5; ++n) {
++            const uint8_t q = (uint8_t)(raw[i] * pow3[n]);
++            out[i * 5 + n] = (int8_t)((int)(((uint16_t) q * 3u) >> 8) - 1);
++        }
++    }
++    if (rem > 0) {
++        for (int n = 0; n < rem; ++n) {
++            const uint8_t q = (uint8_t)(raw[n_full] * pow3[n]);
++            out[n_full * 5 + n] = (int8_t)((int)(((uint16_t) q * 3u) >> 8) - 1);
++        }
++    }
++}
++
++struct ts_ple_tsv5_reader {
++    static constexpr uint32_t MAX_HDIM        = 1024;
++    static constexpr uint32_t MAX_TIERS       = 16;
++    static constexpr uint32_t FLAG_HAS_L2     = (1u << 0);
++    static constexpr uint32_t FLAG_HAS_EIGEN  = (1u << 1);
++    static constexpr uint32_t FLAG_RECIP_TRIT = (1u << 2);
++
++    struct band_def { int lo, hi, gs; };
++    struct tier_band { int planes, gs, bytes; };
++    struct tier_info {
++        int row_bytes = 0;
++        std::vector<tier_band> bands;
++        std::vector<float> scale_lut;
++    };
++    struct l2_band { int lo, hi, width, gs, planes, bytes; };
++
++    uint64_t n_rows            = 0;
++    uint32_t hdim              = 0;
++    uint32_t n_tiers           = 0;
++    uint32_t n_bands           = 0;
++    uint32_t checkpoint_stride = 64;
++    uint64_t n_ckpts           = 0;
++    uint32_t l2_n_rows         = 0;
++    uint64_t ckpt_base_offset  = 0;
++    uint64_t off_tm            = 0;
++    uint64_t off_ckpt          = 0;
++    uint64_t off_pay           = 0;
++    uint64_t len_pay           = 0;
++    uint64_t off_l2_ids        = 0;
++    uint64_t off_l2_pay        = 0;
++    int      l2_row_bytes      = 0;
++    bool     has_eigen         = false;
++
++    const uint8_t * mapped_data = nullptr;
++    size_t          mapped_size = 0;
++#if defined(_WIN32)
++    HANDLE          win_file    = INVALID_HANDLE_VALUE;
++    HANDLE          win_map     = nullptr;
++#else
++    int             posix_fd    = -1;
++#endif
++
++    std::vector<band_def>  bands;
++    std::vector<tier_info> tiers;
++    std::vector<l2_band>   l2_bands;
++    std::vector<float>     q_ple; // [hdim, hdim] when has_eigen == true
++
++    ts_ple_tsv5_reader() = default;
++    ts_ple_tsv5_reader(const ts_ple_tsv5_reader &) = delete;
++    ts_ple_tsv5_reader & operator=(const ts_ple_tsv5_reader &) = delete;
++    ~ts_ple_tsv5_reader() { unmap(); }
++
++    void unmap() {
++#if defined(_WIN32)
++        if (mapped_data) {
++            UnmapViewOfFile(mapped_data);
++            mapped_data = nullptr;
++        }
++        if (win_map) {
++            CloseHandle(win_map);
++            win_map = nullptr;
++        }
++        if (win_file != INVALID_HANDLE_VALUE) {
++            CloseHandle(win_file);
++            win_file = INVALID_HANDLE_VALUE;
++        }
++#else
++        if (mapped_data) {
++            munmap(const_cast<uint8_t *>(mapped_data), mapped_size);
++            mapped_data = nullptr;
++        }
++        if (posix_fd >= 0) {
++            close(posix_fd);
++            posix_fd = -1;
++        }
++#endif
++        mapped_size = 0;
++    }
++
++    void map_readonly(const std::string & path) {
++        unmap();
++#if defined(_WIN32)
++        win_file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (win_file == INVALID_HANDLE_VALUE) {
++            throw std::runtime_error(format("TSV5PLE2: failed to open '%s'", path.c_str()));
++        }
++        LARGE_INTEGER li = {};
++        if (!GetFileSizeEx(win_file, &li) || li.QuadPart < 128) {
++            unmap();
++            throw std::runtime_error(format("TSV5PLE2: file '%s' shorter than 128-byte header", path.c_str()));
++        }
++        win_map = CreateFileMappingA(win_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
++        if (!win_map) {
++            unmap();
++            throw std::runtime_error(format("TSV5PLE2: CreateFileMapping failed for '%s'", path.c_str()));
++        }
++        void * view = MapViewOfFile(win_map, FILE_MAP_READ, 0, 0, 0);
++        if (!view) {
++            unmap();
++            throw std::runtime_error(format("TSV5PLE2: MapViewOfFile failed for '%s'", path.c_str()));
++        }
++        mapped_data = (const uint8_t *) view;
++        mapped_size = (size_t) li.QuadPart;
++#else
++        posix_fd = open(path.c_str(), O_RDONLY);
++        if (posix_fd < 0) {
++            throw std::runtime_error(format("TSV5PLE2: failed to open '%s'", path.c_str()));
++        }
++        struct stat st = {};
++        if (fstat(posix_fd, &st) != 0 || st.st_size < 128) {
++            unmap();
++            throw std::runtime_error(format("TSV5PLE2: file '%s' shorter than 128-byte header", path.c_str()));
++        }
++        void * view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, posix_fd, 0);
++        if (view == MAP_FAILED) {
++            unmap();
++            throw std::runtime_error(format("TSV5PLE2: mmap failed for '%s'", path.c_str()));
++        }
++        mapped_data = (const uint8_t *) view;
++        mapped_size = (size_t) st.st_size;
++#endif
++    }
++
++    static void check_range(uint64_t off, uint64_t len, uint64_t total, const char * what) {
++        if (off > total || len > total - off) {
++            throw std::runtime_error(format("TSV5PLE2: section '%s' [%" PRIu64 " + %" PRIu64 "] exceeds file size %" PRIu64,
++                what, off, len, total));
++        }
++    }
++
++    static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char * what) {
++        if (a != 0 && b > UINT64_MAX / a) {
++            throw std::runtime_error(format("TSV5PLE2: integer overflow computing size for '%s'", what));
++        }
++        return a * b;
++    }
++
++    static void load_from_file(const std::string & path, int64_t expected_hdim, int64_t min_rows, ts_ple_tsv5_reader & out) {
++        out.map_readonly(path);
++        const uint8_t * b = out.mapped_data;
++        const uint64_t fsize = (uint64_t) out.mapped_size;
++
++        if (memcmp(b, "TSV5PLE2", 8) != 0) {
++            throw std::runtime_error("TSV5PLE2: bad magic (expected 'TSV5PLE2')");
++        }
++        auto rd32 = [&](size_t off) -> uint32_t { uint32_t v; memcpy(&v, b + off, 4); return v; };
++        auto rd64 = [&](size_t off) -> uint64_t { uint64_t v; memcpy(&v, b + off, 8); return v; };
++
++        const uint32_t version  = rd32(8);
++        const uint32_t flags    = rd32(12);
++        out.n_rows              = rd64(16);
++        out.hdim                = rd32(24);
++        out.n_tiers             = rd32(28);
++        out.n_bands             = rd32(32);
++        out.checkpoint_stride   = rd32(36);
++        out.l2_n_rows           = rd32(44);
++        const uint64_t off_plan = rd64(48);
++        const uint32_t len_plan = rd32(56);
++        const uint64_t off_q    = rd64(64);
++        out.off_tm              = rd64(72);
++        out.off_ckpt            = rd64(80);
++        out.off_pay             = rd64(88);
++        out.len_pay             = rd64(96);
++        out.off_l2_ids          = rd64(104);
++        out.off_l2_pay          = rd64(112);
++        const uint32_t hdr_crc  = rd32(120);
++        const uint32_t body_crc = rd32(124);
++
++        if (version != 2) {
++            throw std::runtime_error(format("TSV5PLE2: unsupported version %u", version));
++        }
++        if ((flags & FLAG_RECIP_TRIT) == 0) {
++            throw std::runtime_error("TSV5PLE2: missing reciprocal-trit flag (bit 2)");
++        }
++        if (ts_crc32c_update(0, b, 120) != hdr_crc) {
++            throw std::runtime_error("TSV5PLE2: header CRC32C mismatch");
++        }
++        if (ts_crc32c_update(0, b + 128, out.mapped_size - 128) != body_crc) {
++            throw std::runtime_error("TSV5PLE2: body CRC32C mismatch");
++        }
++        if (out.hdim < 1 || out.hdim > MAX_HDIM) {
++            throw std::runtime_error(format("TSV5PLE2: hdim=%u outside [1, %u]", out.hdim, MAX_HDIM));
++        }
++        if (out.n_tiers < 1 || out.n_tiers > MAX_TIERS) {
++            throw std::runtime_error(format("TSV5PLE2: n_tiers=%u outside [1, %u]", out.n_tiers, MAX_TIERS));
++        }
++        if (out.checkpoint_stride == 0) {
++            throw std::runtime_error("TSV5PLE2: checkpoint_stride must be > 0");
++        }
++        if (out.n_rows == 0) {
++            throw std::runtime_error("TSV5PLE2: n_rows must be > 0");
++        }
++        if ((int64_t) out.hdim != expected_hdim || (int64_t) out.n_rows < min_rows) {
++            throw std::runtime_error(format("TSV5PLE2: shape mismatch (hdim=%u vs %" PRId64 ", n_rows=%" PRIu64 " < %" PRId64 ")",
++                out.hdim, expected_hdim, out.n_rows, min_rows));
++        }
++
++        // Overflow-safe bounds validation on every header section
++        check_range(off_plan, (uint64_t) len_plan, fsize, "plan");
++        const uint64_t tm_bytes = (out.n_rows / 2u) + (out.n_rows & 1u);
++        check_range(out.off_tm, tm_bytes, fsize, "tier_map");
++        out.n_ckpts = ((out.n_rows - 1u) / (uint64_t) out.checkpoint_stride) + 1u;
++        check_range(out.off_ckpt, checked_mul_u64(out.n_ckpts, 8u, "checkpoints"), fsize, "checkpoints");
++        check_range(out.off_pay, out.len_pay, fsize, "l1_payload");
++
++        out.has_eigen = (flags & FLAG_HAS_EIGEN) != 0;
++        if (out.has_eigen) {
++            const uint64_t q_bytes = checked_mul_u64((uint64_t) out.hdim * out.hdim, sizeof(float), "q_ple");
++            if (off_q < 128) {
++                throw std::runtime_error("TSV5PLE2: HAS_EIGEN flag set but off_q < 128");
++            }
++            check_range(off_q, q_bytes, fsize, "q_ple");
++            out.q_ple.resize((size_t) out.hdim * out.hdim);
++            memcpy(out.q_ple.data(), b + off_q, (size_t) q_bytes);
++        } else {
++            out.q_ple.clear();
++        }
++
++        if (out.l2_n_rows > 0) {
++            check_range(out.off_l2_ids, checked_mul_u64((uint64_t) out.l2_n_rows, 4u, "l2_ids"), fsize, "l2_ids");
++            uint32_t prev_id = 0;
++            for (uint32_t i = 0; i < out.l2_n_rows; ++i) {
++                uint32_t id = 0;
++                memcpy(&id, b + out.off_l2_ids + (size_t) i * 4u, 4);
++                if ((uint64_t) id >= out.n_rows) {
++                    throw std::runtime_error(format("TSV5PLE2: l2_ids[%u]=%u >= n_rows=%" PRIu64, i, id, out.n_rows));
++                }
++                if (i > 0 && id <= prev_id) {
++                    throw std::runtime_error(format("TSV5PLE2: l2_ids not strictly sorted at index %u (%u <= %u)", i, id, prev_id));
++                }
++                prev_id = id;
++            }
++        }
++
++        // Parse compact plan JSON written by export_qwen4_tritspeed_gguf.py
++        const std::string plan((const char *)(b + off_plan), len_plan);
++        const char * p = plan.c_str();
++        auto skip_ws = [&]() { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; };
++        auto parse_str = [&](std::string & s) {
++            skip_ws(); if (*p != '"') throw std::runtime_error("TSV5PLE2 plan: expected string");
++            ++p; s.clear();
++            while (*p && *p != '"') s.push_back(*p++);
++            if (*p != '"') throw std::runtime_error("TSV5PLE2 plan: unterminated string");
++            ++p;
++        };
++        auto parse_num = [&]() -> double {
++            skip_ws();
++            char * end = nullptr;
++            double v = strtod(p, &end);
++            if (end == p || !std::isfinite(v)) throw std::runtime_error("TSV5PLE2 plan: expected finite number");
++            p = end;
++            return v;
++        };
++        auto expect = [&](char c) {
++            skip_ws();
++            if (*p != c) throw std::runtime_error(format("TSV5PLE2 plan: expected '%c'", c));
++            ++p;
++        };
++
++        out.tiers.assign(out.n_tiers, tier_info{});
++        std::vector<bool> seen_tier(out.n_tiers, false);
++        expect('{');
++        skip_ws();
++        while (*p && *p != '}') {
++            std::string key;
++            parse_str(key);
++            expect(':');
++            skip_ws();
++            if (key == "bands") {
++                expect('[');
++                skip_ws();
++                while (*p != ']') {
++                    expect('[');
++                    int lo = (int) parse_num(); expect(',');
++                    int hi = (int) parse_num(); expect(',');
++                    int gs = (int) parse_num(); expect(']');
++                    if (lo < 0 || hi <= lo || hi > (int) out.hdim || gs <= 0 || ((hi - lo) % gs) != 0) {
++                        throw std::runtime_error(format("TSV5PLE2 plan: invalid band [%d, %d, %d] for hdim=%u", lo, hi, gs, out.hdim));
++                    }
++                    out.bands.push_back({ lo, hi, gs });
++                    skip_ws();
++                    if (*p == ',') ++p;
++                    skip_ws();
++                }
++                expect(']');
++            } else if (key == "checkpoint_base_offset") {
++                double v = parse_num();
++                if (v < 0.0) throw std::runtime_error("TSV5PLE2 plan: negative checkpoint_base_offset");
++                out.ckpt_base_offset = (uint64_t) v;
++            } else if (key == "tiers") {
++                expect('{');
++                skip_ws();
++                while (*p != '}') {
++                    std::string tkey;
++                    parse_str(tkey);
++                    int tid = atoi(tkey.c_str());
++                    expect(':');
++                    expect('{');
++                    skip_ws();
++                    tier_info ti;
++                    while (*p != '}') {
++                        std::string fk;
++                        parse_str(fk);
++                        expect(':');
++                        if (fk == "row_bytes") {
++                            ti.row_bytes = (int) parse_num();
++                        } else if (fk == "bands") {
++                            expect('[');
++                            skip_ws();
++                            while (*p != ']') {
++                                expect('{');
++                                skip_ws();
++                                tier_band tb { 0, 0, 0 };
++                                while (*p != '}') {
++                                    std::string bk; parse_str(bk); expect(':');
++                                    int v = (int) parse_num();
++                                    if (bk == "planes") tb.planes = v;
++                                    else if (bk == "gs") tb.gs = v;
++                                    else if (bk == "bytes") tb.bytes = v;
++                                    skip_ws(); if (*p == ',') ++p; skip_ws();
++                                }
++                                expect('}');
++                                ti.bands.push_back(tb);
++                                skip_ws(); if (*p == ',') ++p; skip_ws();
++                            }
++                            expect(']');
++                        } else if (fk == "scale_lut") {
++                            expect('[');
++                            skip_ws();
++                            while (*p != ']') {
++                                ti.scale_lut.push_back((float) parse_num());
++                                skip_ws(); if (*p == ',') ++p; skip_ws();
++                            }
++                            expect(']');
++                        } else {
++                            parse_num();
++                        }
++                        skip_ws(); if (*p == ',') ++p; skip_ws();
++                    }
++                    expect('}');
++                    if (tid < 0 || tid >= (int) out.n_tiers) {
++                        throw std::runtime_error(format("TSV5PLE2 plan: tier id %d out of [0, %u)", tid, out.n_tiers));
++                    }
++                    out.tiers[tid] = std::move(ti);
++                    seen_tier[tid] = true;
++                    skip_ws(); if (*p == ',') ++p; skip_ws();
++                }
++                expect('}');
++            } else if (key == "l2") {
++                if (strncmp(p, "null", 4) == 0) {
++                    p += 4;
++                } else {
++                    expect('{');
++                    skip_ws();
++                    while (*p != '}') {
++                        std::string fk; parse_str(fk); expect(':');
++                        if (fk == "row_bytes") {
++                            out.l2_row_bytes = (int) parse_num();
++                        } else if (fk == "bands") {
++                            expect('[');
++                            skip_ws();
++                            while (*p != ']') {
++                                expect('{');
++                                skip_ws();
++                                l2_band lb { 0, 0, 0, 0, 0, 0 };
++                                while (*p != '}') {
++                                    std::string bk; parse_str(bk); expect(':');
++                                    int v = (int) parse_num();
++                                    if (bk == "lo") lb.lo = v;
++                                    else if (bk == "hi") lb.hi = v;
++                                    else if (bk == "width") lb.width = v;
++                                    else if (bk == "gs") lb.gs = v;
++                                    else if (bk == "planes") lb.planes = v;
++                                    else if (bk == "bytes") lb.bytes = v;
++                                    skip_ws(); if (*p == ',') ++p; skip_ws();
++                                }
++                                expect('}');
++                                if (lb.lo < 0 || lb.hi <= lb.lo || lb.hi > (int) out.hdim ||
++                                    lb.width != (lb.hi - lb.lo) || lb.gs <= 0 || (lb.width % lb.gs) != 0 || lb.planes < 0) {
++                                    throw std::runtime_error("TSV5PLE2 plan: invalid L2 band descriptor");
++                                }
++                                out.l2_bands.push_back(lb);
++                                skip_ws(); if (*p == ',') ++p; skip_ws();
++                            }
++                            expect(']');
++                        } else {
++                            parse_num();
++                        }
++                        skip_ws(); if (*p == ',') ++p; skip_ws();
++                    }
++                    expect('}');
++                }
++            } else {
++                parse_num();
++            }
++            skip_ws();
++            if (*p == ',') ++p;
++            skip_ws();
++        }
++        expect('}');
++
++        // Post-parse structural invariant validation
++        for (uint32_t tid = 0; tid < out.n_tiers; ++tid) {
++            if (!seen_tier[tid]) {
++                throw std::runtime_error(format("TSV5PLE2 plan: missing tier %u definition", tid));
++            }
++            const auto & ti = out.tiers[tid];
++            if (ti.row_bytes < 0) {
++                throw std::runtime_error(format("TSV5PLE2 plan: tier %u has negative row_bytes=%d", tid, ti.row_bytes));
++            }
++            if (ti.bands.size() != out.bands.size()) {
++                throw std::runtime_error(format("TSV5PLE2 plan: tier %u bands.size()=%zu != %zu", tid, ti.bands.size(), out.bands.size()));
++            }
++            size_t calc_bytes = 0;
++            for (size_t bi = 0; bi < out.bands.size(); ++bi) {
++                const int pl = ti.bands[bi].planes;
++                if (pl < 0) {
++                    throw std::runtime_error(format("TSV5PLE2 plan: tier %u band %zu has negative planes=%d", tid, bi, pl));
++                }
++                if (pl > 0) {
++                    if (ti.scale_lut.empty()) {
++                        throw std::runtime_error(format("TSV5PLE2 plan: tier %u has active bands but empty scale_lut", tid));
++                    }
++                    const int w  = out.bands[bi].hi - out.bands[bi].lo;
++                    const int ng = w / out.bands[bi].gs;
++                    calc_bytes += (size_t) ng + (size_t) pl * ts_tsv5_plane_bytes(w);
++                }
++            }
++            if (calc_bytes > (size_t) ti.row_bytes) {
++                throw std::runtime_error(format("TSV5PLE2 plan: tier %u band payload (%zu B) exceeds row_bytes (%d B)",
++                    tid, calc_bytes, ti.row_bytes));
++            }
++        }
++
++        if (out.l2_row_bytes < 0) {
++            throw std::runtime_error(format("TSV5PLE2 plan: negative l2_row_bytes=%d", out.l2_row_bytes));
++        }
++        if (out.l2_n_rows > 0) {
++            size_t calc_l2 = 0;
++            for (const auto & bm : out.l2_bands) {
++                const int ng = bm.width / bm.gs;
++                calc_l2 += (size_t)(2 * ng) + (size_t) bm.planes * ts_tsv5_plane_bytes(bm.width);
++            }
++            if (calc_l2 > (size_t) out.l2_row_bytes) {
++                throw std::runtime_error(format("TSV5PLE2 plan: L2 band payload (%zu B) exceeds l2_row_bytes (%d B)",
++                    calc_l2, out.l2_row_bytes));
++            }
++            check_range(out.off_l2_pay, checked_mul_u64((uint64_t) out.l2_n_rows, (uint64_t) out.l2_row_bytes, "l2_payload"), fsize, "l2_payload");
++        }
++
++        // Validate every checkpoint offset >= ckpt_base_offset and within len_pay
++        for (uint64_t blk = 0; blk < out.n_ckpts; ++blk) {
++            uint64_t ck = 0;
++            memcpy(&ck, b + out.off_ckpt + (size_t) blk * 8u, 8);
++            if (ck < out.ckpt_base_offset || (ck - out.ckpt_base_offset) > out.len_pay) {
++                throw std::runtime_error(format("TSV5PLE2: checkpoint[%" PRIu64 "]=%" PRIu64 " out of range [%" PRIu64 ", %" PRIu64 "]",
++                    blk, ck, out.ckpt_base_offset, out.ckpt_base_offset + out.len_pay));
++            }
++        }
++
++        LLAMA_LOG_INFO("%s: mmap-loaded TSV5PLE2 '%s' (n_rows=%" PRIu64 ", hdim=%u, tiers=%u, l2=%u, eigen=%d, CRC32C OK)\n",
++            __func__, path.c_str(), out.n_rows, out.hdim, out.n_tiers, out.l2_n_rows, (int) out.has_eigen);
++    }
++
++    uint8_t tier_of(uint64_t row) const {
++        if (row >= n_rows) {
++            throw std::runtime_error(format("TSV5PLE2: row %" PRIu64 " >= n_rows %" PRIu64, row, n_rows));
++        }
++        const uint8_t byte = mapped_data[off_tm + (row >> 1)];
++        const uint8_t t = (row & 1u) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
++        if (t >= n_tiers) {
++            throw std::runtime_error(format("TSV5PLE2: row %" PRIu64 " has tier %u >= n_tiers %u", row, (unsigned) t, n_tiers));
++        }
++        return t;
++    }
++
++    uint64_t read_ckpt(uint64_t blk) const {
++        if (blk >= n_ckpts) {
++            throw std::runtime_error(format("TSV5PLE2: checkpoint block %" PRIu64 " >= n_ckpts %" PRIu64, blk, n_ckpts));
++        }
++        uint64_t v = 0;
++        memcpy(&v, mapped_data + off_ckpt + (size_t) blk * 8u, 8);
++        return v;
++    }
++
++    uint32_t read_l2_id(uint32_t idx) const {
++        uint32_t v = 0;
++        memcpy(&v, mapped_data + off_l2_ids + (size_t) idx * 4u, 4);
++        return v;
++    }
++
++    void decode_row(uint64_t row, float * dst_out) const {
++        if (row >= n_rows) {
++            throw std::runtime_error(format("TSV5PLE2: decode_row %" PRIu64 " out of range (n_rows=%" PRIu64 ")", row, n_rows));
++        }
++        const uint64_t blk = row / checkpoint_stride;
++        const uint64_t r0  = blk * checkpoint_stride;
++        uint64_t rel_off   = read_ckpt(blk) - ckpt_base_offset;
++        for (uint64_t r = r0; r < row; ++r) {
++            const uint64_t rb = (uint64_t) tiers[tier_of(r)].row_bytes;
++            if (rb > len_pay - rel_off) {
++                throw std::runtime_error("TSV5PLE2: L1 row offset exceeds payload bounds");
++            }
++            rel_off += rb;
++        }
++
++        const uint8_t t = tier_of(row);
++        const auto & ti = tiers[t];
++        if ((uint64_t) ti.row_bytes > len_pay - rel_off) {
++            throw std::runtime_error("TSV5PLE2: L1 target row exceeds payload bounds");
++        }
++
++        // Stack-allocated scratch buffers (hdim <= MAX_HDIM = 1024 validated on load -> zero heap allocs)
++        float   y_eig[MAX_HDIM];
++        int8_t  trit_buf[MAX_HDIM];
++        int32_t q_acc[MAX_HDIM];
++        std::fill(y_eig, y_eig + hdim, 0.0f);
++
++        const uint8_t * base = mapped_data;
++        uint64_t cur = off_pay + rel_off;
++        const uint64_t cur_end = off_pay + len_pay;
++
++        for (size_t bi = 0; bi < bands.size(); ++bi) {
++            const int pl = ti.bands[bi].planes;
++            if (pl <= 0) continue;
++            const int lo = bands[bi].lo;
++            const int hi = bands[bi].hi;
++            const int gs = bands[bi].gs;
++            const int w  = hi - lo;
++            const int ng = w / gs;
++            const uint64_t pb = (uint64_t) ts_tsv5_plane_bytes(w);
++            const uint64_t need = (uint64_t) ng + (uint64_t) pl * pb;
++            if (need > cur_end - cur || cur + need > (uint64_t) mapped_size) {
++                throw std::runtime_error("TSV5PLE2: L1 band read out of bounds");
++            }
++            const uint8_t * s_idx = base + cur;
++            cur += (uint64_t) ng;
++
++            std::fill(q_acc, q_acc + w, 0);
++            int mul = 1;
++            for (int kp = 0; kp < pl; ++kp) {
++                ts_tsv5_unpack_plane_recip(base + cur, w, trit_buf);
++                cur += pb;
++                for (int j = 0; j < w; ++j) {
++                    q_acc[j] += (int32_t) trit_buf[j] * mul;
++                }
++                mul *= 3;
++            }
++            const size_t lut_n = ti.scale_lut.size();
++            for (int g = 0; g < ng; ++g) {
++                if ((size_t) s_idx[g] >= lut_n) {
++                    throw std::runtime_error("TSV5PLE2: scale LUT index out of bounds");
++                }
++                const float sc = ti.scale_lut[s_idx[g]];
++                for (int j = 0; j < gs; ++j) {
++                    y_eig[lo + g * gs + j] = (float) q_acc[g * gs + j] * sc;
++                }
++            }
++        }
++
++        if (l2_n_rows > 0 && row <= UINT32_MAX) {
++            const uint32_t row32 = (uint32_t) row;
++            uint32_t lo_i = 0, hi_i = l2_n_rows;
++            while (lo_i < hi_i) {
++                const uint32_t mid = lo_i + (hi_i - lo_i) / 2u;
++                if (read_l2_id(mid) < row32) {
++                    lo_i = mid + 1u;
++                } else {
++                    hi_i = mid;
++                }
++            }
++            if (lo_i < l2_n_rows && read_l2_id(lo_i) == row32) {
++                uint64_t lcur = off_l2_pay + (uint64_t) lo_i * (uint64_t) l2_row_bytes;
++                for (const auto & bm : l2_bands) {
++                    const int ng = bm.width / bm.gs;
++                    const uint64_t pb = (uint64_t) ts_tsv5_plane_bytes(bm.width);
++                    const uint64_t need = (uint64_t)(2 * ng) + (uint64_t) bm.planes * pb;
++                    if (need > (uint64_t) mapped_size - lcur) {
++                        throw std::runtime_error("TSV5PLE2: L2 band read out of bounds");
++                    }
++                    const uint64_t s16_off = lcur;
++                    lcur += (uint64_t)(2 * ng);
++                    std::fill(q_acc, q_acc + bm.width, 0);
++                    int mul = 1;
++                    for (int kp = 0; kp < bm.planes; ++kp) {
++                        ts_tsv5_unpack_plane_recip(base + lcur, bm.width, trit_buf);
++                        lcur += pb;
++                        for (int j = 0; j < bm.width; ++j) {
++                            q_acc[j] += (int32_t) trit_buf[j] * mul;
++                        }
++                        mul *= 3;
++                    }
++                    for (int g = 0; g < ng; ++g) {
++                        ggml_fp16_t s16_val = 0;
++                        memcpy(&s16_val, base + s16_off + (size_t) g * 2u, 2);
++                        const float sc = ggml_fp16_to_fp32(s16_val);
++                        for (int j = 0; j < bm.gs; ++j) {
++                            y_eig[bm.lo + g * bm.gs + j] += (float) q_acc[g * bm.gs + j] * sc;
++                        }
++                    }
++                }
++            }
++        }
++
++        if (has_eigen) {
++            // Project back from eigenbasis: dst = y_eig @ Q_ple^T
++            for (uint32_t i = 0; i < hdim; ++i) {
++                const float * qrow = q_ple.data() + (size_t) i * hdim;
++                float acc = 0.0f;
++                for (uint32_t j = 0; j < hdim; ++j) {
++                    acc += y_eig[j] * qrow[j];
++                }
++                dst_out[i] = acc;
++            }
++        } else {
++            memcpy(dst_out, y_eig, (size_t) hdim * sizeof(float));
++        }
++    }
++};
++
++static ggml_backend_buffer_type_t qwen4_ts_norm_buft(ggml_backend_buffer_type_t buft) {
++    if (!buft) return ggml_backend_cpu_buffer_type();
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            return ggml_backend_dev_buffer_type(dev);
++        }
++    }
++    return buft;
++}
++
++} // namespace
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -196,6 +917,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+     }
+ 
++    // Optional TritSpeed v2 explicit I8 rotation signs & PLE rotation tensors (in Shard 1)
++    if (const auto * w_in = ml.get_weight(tn(LLM_TENSOR_TS_ROT_IN_SIGNS).str().c_str())) {
++        ts.rot_in_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_IN_SIGNS), { w_in->tensor->ne[0] }, 0);
++    }
++    if (const auto * w_mid = ml.get_weight(tn(LLM_TENSOR_TS_ROT_MID_SIGNS).str().c_str())) {
++        ts.rot_mid_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_ROT_MID_SIGNS), { w_mid->tensor->ne[0] }, 0);
++    }
++
+     // flat [ple_head_dim, n_rows] gather target
+     if (hparams.ple_n_heads > 0) {
+         // the head ranges are what the gather indexes, so they set the minimum row count
+@@ -204,6 +933,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             ple_rows = std::max(ple_rows, (int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+         }
+ 
++        // Optional external TSV5PLE2 ternary PLE table (--ts-ple-tsv5 / TRITSPEED_PLE_TSV5)
++        if (!ts.ple_tsv5_path.empty() && !ml.no_alloc) {
++            auto reader = std::make_shared<ts_ple_tsv5_reader>();
++            ts_ple_tsv5_reader::load_from_file(ts.ple_tsv5_path, hparams.ple_head_dim, ple_rows, *reader);
++            ts.ple_tsv5_reader = std::move(reader);
++        }
++
+         // the converter pads the table; a model synthesised from metadata has no tensor to ask
+         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+@@ -214,13 +950,25 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             ple_rows = ple_w->tensor->ne[1];
+         }
+ 
++        const bool use_tsv5 = !ts.ple_tsv5_path.empty();
++        const int ple_flags = TENSOR_READ_LAZY | (use_tsv5 ? (TENSOR_SKIP | TENSOR_NOT_REQUIRED) : 0);
+         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
++                                           { hparams.ple_head_dim, ple_rows }, ple_flags);
+         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
+-        per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
++        const int ple_opt_flags = TENSOR_NOT_REQUIRED | (use_tsv5 ? TENSOR_SKIP : 0);
++        per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, ple_opt_flags);
+         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+             throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+         }
++
++        // Optional ternary PLE rotation basis F32[ple_hd, ple_hd] or H128 signs I8[ple_hd] (in Shard 1)
++        ts.ple_rot_basis = create_tensor(tn(LLM_TENSOR_TS_PLE_ROT_BASIS),
++                                         { hparams.ple_head_dim, hparams.ple_head_dim }, ple_opt_flags);
++        if (ts.ple_rot_basis && ts.ple_rot_basis->type != GGML_TYPE_F32) {
++            throw std::runtime_error(format("%s must be F32", ts.ple_rot_basis->name));
++        }
++        ts.ple_rot_signs_i8 = create_tensor(tn(LLM_TENSOR_TS_PLE_ROT_SIGNS),
++                                            { hparams.ple_head_dim }, ple_opt_flags);
+     }
+ 
+     auto load_block = [&](int il, int flags) {
+@@ -306,8 +1054,39 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++
++        const std::string exp_map_name = tn(LLM_TENSOR_FFN_EXP_MAP, il).str();
++        if (ml.get_weight(exp_map_name.c_str()) != nullptr) {
++            // TritSpeed v2 split_gear_fused routed experts (TQ1_0 / TS_LM9 / TS_LM16)
++            static const char * const k_gear_sufs[LLAMA_TS_GEAR_COUNT] = { "tq1_0", "lm9", "lm16" };
++            layer.ffn_exp_map = create_tensor(tn(LLM_TENSOR_FFN_EXP_MAP, il), { n_expert, 2 }, flags);
++            int64_t total_gu = 0;
++            int64_t total_dn = 0;
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                const auto tn_gu = tn(LLM_TENSOR_FFN_GATE_UP_EXPS, k_gear_sufs[g], il);
++                const auto tn_dn = tn(LLM_TENSOR_FFN_DOWN_EXPS,    k_gear_sufs[g], il);
++                if (const auto * w_gu = ml.get_weight(tn_gu.str().c_str())) {
++                    const int64_t ne_g = w_gu->tensor->ne[2];
++                    layer.ffn_gate_up_exps_ts[g] = create_tensor(tn_gu, { n_embd, 2 * n_ff_exp, ne_g }, flags);
++                    total_gu += ne_g;
++                }
++                if (const auto * w_dn = ml.get_weight(tn_dn.str().c_str())) {
++                    const int64_t ne_g = w_dn->tensor->ne[2];
++                    layer.ffn_down_exps_ts[g] = create_tensor(tn_dn, { n_ff_exp, n_embd, ne_g }, flags);
++                    total_dn += ne_g;
++                }
++            }
++            if (!(flags & TENSOR_SKIP)) {
++                if (total_gu != n_expert || total_dn != n_expert) {
++                    throw std::runtime_error(format(
++                        "blk.%d split_gear_fused expert count mismatch: gate_up=%" PRId64 ", down=%" PRId64 ", expected %" PRId64,
++                        il, total_gu, total_dn, n_expert));
++                }
++            }
++        } else {
++            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
++            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++        }
+ 
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+@@ -1179,6 +1958,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+ 
+     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
++    GGML_ASSERT(conv_states_all->type == GGML_TYPE_F32 && "qwen4exp DeltaNet conv1d state must stay strictly F32");
++    GGML_ASSERT(ssm_states_all->type  == GGML_TYPE_F32 && "qwen4exp DeltaNet recurrent state must stay strictly F32");
+ 
+     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
+     const int64_t conv_kernel_size = conv_kernel->ne[0];
+@@ -1265,19 +2046,153 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
++    ggml_tensor * moe_out = nullptr;
++    if (model.layers[il].ffn_exp_map != nullptr) {
++        const auto & layer = model.layers[il];
++        const int64_t n_tokens_cur = cur->ne[1];
++
++        // 1. Router logits & top-K selection on UNROTATED input `cur`
++        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
++        cb(logits, "ffn_moe_logits", il);
++
++        ggml_tensor * probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
++        cb(probs, "ffn_moe_probs", il);
++
++        ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, probs, n_expert_used); // [n_expert_used, n_tokens]
++        cb(selected_experts, "ffn_moe_topk", il);
++
++        ggml_tensor * probs_3d = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens_cur);
++        ggml_tensor * weights = ggml_get_rows(ctx0, probs_3d, selected_experts); // [1, n_expert_used, n_tokens]
++        cb(weights, "ffn_moe_weights", il);
++
++        // Normalize top-K weights (exact match to build_moe_ffn norm_w=true)
++        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens_cur);
++        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
++        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
++        weights = ggml_div(ctx0, weights, weights_sum);
++        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
++        if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
++            weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
++        }
++        cb(weights, "ffn_moe_weights_norm", il);
++        ggml_build_forward_expand(gf, weights);
++
++        // Resolve layer's active backend buffer type for replicated rotation signs/Hadamard
++        ggml_backend_buffer_type_t layer_buft = ggml_backend_cpu_buffer_type();
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (layer.ffn_gate_up_exps_ts[g] && layer.ffn_gate_up_exps_ts[g]->buffer) {
++                layer_buft = qwen4_ts_norm_buft(ggml_backend_buffer_get_type(layer.ffn_gate_up_exps_ts[g]->buffer));
++                break;
++            }
++        }
++
++        // 2. Apply R_in (e.g. R2048) ONCE per layer: SIGN FLIP FIRST, strictly FP32 FWHT
++        ggml_tensor * cur_rot = cur;
++        if (!model.ts.rot_in_signs_f32.empty()) {
++            auto it_in_s = model.ts.rot_in_signs_f32.find(layer_buft);
++            auto it_in_h = model.ts.rot_in_hadamard.find(layer_buft);
++            ggml_tensor * rot_in_s = (it_in_s != model.ts.rot_in_signs_f32.end())
++                ? it_in_s->second : model.ts.rot_in_signs_f32.begin()->second;
++            ggml_tensor * rot_in_h = (it_in_h != model.ts.rot_in_hadamard.end())
++                ? it_in_h->second : model.ts.rot_in_hadamard.begin()->second;
++            GGML_ASSERT(rot_in_s != nullptr && rot_in_h != nullptr);
++            const int64_t rdim = rot_in_s->ne[0];
++            GGML_ASSERT(n_embd % rdim == 0);
++            ggml_tensor * x = ggml_is_contiguous(cur_rot) ? cur_rot : ggml_cont(ctx0, cur_rot);
++            x = ggml_reshape_2d(ctx0, x, rdim, (n_embd / rdim) * n_tokens_cur);
++            x = ggml_mul(ctx0, x, rot_in_s);                 // sign flip FIRST (FP32)
++            x = llama_mul_mat_hadamard(ctx0, x, rot_in_h);   // FWHT_d / sqrt(d) (FP32)
++            cur_rot = ggml_reshape_2d(ctx0, x, n_embd, n_tokens_cur);
++            cb(cur_rot, "ffn_moe_rot_in", il);
++        }
++        cur_rot = ggml_reshape_3d(ctx0, cur_rot, n_embd, 1, n_tokens_cur);
++
++        // Flatten selected_experts once for per-gear map lookup
++        ggml_tensor * sel_cont = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
++        ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, sel_cont, n_expert_used * n_tokens_cur);
++
++        // 3. Mixed-gear gate_up dispatch (-1 sentinel skips non-matching slots with 0 FLOPs & exact 0.0f)
++        //    ffn_exp_map_gu_i32 is I32 [1, n_expert] so ggml_get_rows natively returns I32 (zero ggml_cast ops!)
++        ggml_tensor * local_ids_gu[LLAMA_TS_GEAR_COUNT] = { nullptr, nullptr, nullptr };
++        ggml_tensor * gate_up = nullptr;
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (!layer.ffn_gate_up_exps_ts[g]) continue;
++            GGML_ASSERT(layer.ffn_exp_map_gu_i32[g] != nullptr);
++            ggml_tensor * mapped = ggml_get_rows(ctx0, layer.ffn_exp_map_gu_i32[g], flat_ids); // I32 [1, K*T]
++            local_ids_gu[g] = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens_cur);
++            ggml_tensor * gu_g = ggml_mul_mat_id(ctx0, layer.ffn_gate_up_exps_ts[g], cur_rot, local_ids_gu[g]);
++            gate_up = gate_up ? ggml_add(ctx0, gate_up, gu_g) : gu_g;
++        }
++        GGML_ASSERT(gate_up != nullptr);
++        cb(gate_up, "ffn_moe_gate_up", il);
++
++        // 4. Contiguous half-split gate [0..I-1] and up [I..2I-1] -> SwiGLU
++        const int64_t n_ff_e = gate_up->ne[0] / 2;
++        ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
++        ggml_tensor * up   = ggml_view_3d(ctx0, gate_up, n_ff_e, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff_e * gate_up->nb[0]);
++        ggml_tensor * mid  = ggml_swiglu_split(ctx0, gate, up); // [I, K, n_tokens]
++        cb(mid, "ffn_moe_swiglu", il);
++
++        // 5. Apply R_mid (e.g. R256) on SwiGLU intermediate: SIGN FLIP FIRST, strictly FP32 FWHT
++        ggml_tensor * mid_rot = mid;
++        if (!model.ts.rot_mid_signs_f32.empty()) {
++            auto it_mid_s = model.ts.rot_mid_signs_f32.find(layer_buft);
++            auto it_mid_h = model.ts.rot_mid_hadamard.find(layer_buft);
++            ggml_tensor * rot_mid_s = (it_mid_s != model.ts.rot_mid_signs_f32.end())
++                ? it_mid_s->second : model.ts.rot_mid_signs_f32.begin()->second;
++            ggml_tensor * rot_mid_h = (it_mid_h != model.ts.rot_mid_hadamard.end())
++                ? it_mid_h->second : model.ts.rot_mid_hadamard.begin()->second;
++            GGML_ASSERT(rot_mid_s != nullptr && rot_mid_h != nullptr);
++            const int64_t rdim = rot_mid_s->ne[0];
++            GGML_ASSERT(n_ff_e % rdim == 0);
++            ggml_tensor * x = ggml_is_contiguous(mid_rot) ? mid_rot : ggml_cont(ctx0, mid_rot);
++            x = ggml_reshape_2d(ctx0, x, rdim, (n_ff_e / rdim) * n_expert_used * n_tokens_cur);
++            x = ggml_mul(ctx0, x, rot_mid_s);                 // sign flip FIRST (FP32)
++            x = llama_mul_mat_hadamard(ctx0, x, rot_mid_h);   // FWHT_d / sqrt(d) (FP32)
++            mid_rot = ggml_reshape_3d(ctx0, x, n_ff_e, n_expert_used, n_tokens_cur);
++            cb(mid_rot, "ffn_moe_rot_mid", il);
++        }
++
++        // 6. Mixed-gear down projection
++        ggml_tensor * experts = nullptr;
++        for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++            if (!layer.ffn_down_exps_ts[g]) continue;
++            GGML_ASSERT(layer.ffn_exp_map_dn_i32[g] != nullptr);
++            ggml_tensor * ids_dn = (layer.ffn_exp_map_same_gu_dn && layer.ffn_exp_map_dn_i32[g] == layer.ffn_exp_map_gu_i32[g] && local_ids_gu[g])
++                ? local_ids_gu[g]
++                : ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, layer.ffn_exp_map_dn_i32[g], flat_ids), n_expert_used, n_tokens_cur);
++            ggml_tensor * dn_g = ggml_mul_mat_id(ctx0, layer.ffn_down_exps_ts[g], mid_rot, ids_dn);
++            experts = experts ? ggml_add(ctx0, experts, dn_g) : dn_g;
++        }
++        GGML_ASSERT(experts != nullptr);
++        cb(experts, "ffn_moe_down", il);
++
++        // 7. Apply router weights & strict deterministic slot-order k = 0..K-1 combine (0.000000 variance)
++        experts = ggml_mul(ctx0, experts, weights);
++        cb(experts, "ffn_moe_weighted", il);
++        ggml_build_forward_expand(gf, experts);
++
++        moe_out = ggml_view_2d(ctx0, experts, n_embd, n_tokens_cur, experts->nb[2], 0);
++        for (int64_t k = 1; k < n_expert_used; ++k) {
++            ggml_tensor * ek = ggml_view_2d(ctx0, experts, n_embd, n_tokens_cur, experts->nb[2], k * experts->nb[1]);
++            moe_out = ggml_add(ctx0, moe_out, ek);
++        }
++        cb(moe_out, "ffn_moe_out", il);
++    } else {
++        moe_out =
++            build_moe_ffn(cur,
++                model.layers[il].ffn_gate_inp,
++                model.layers[il].ffn_up_exps,
++                model.layers[il].ffn_gate_exps,
++                model.layers[il].ffn_down_exps,
++                nullptr,
++                n_expert, n_expert_used,
++                LLM_FFN_SILU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++                nullptr, model.layers[il].ffn_gate_up_exps);
++        cb(moe_out, "ffn_moe_out", il);
++    }
+ 
+     // shared experts, as in the Qwen3Next reference
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+@@ -1410,6 +2325,81 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+ }
+ 
++// External TSV5PLE2 ternary PLE graph input (computes n-gram hashes & decodes rows directly to F32)
++namespace {
++class llm_graph_input_qwen4exp_ple_tsv5 : public llm_graph_input_i {
++public:
++    llm_graph_input_qwen4exp_ple_tsv5(
++        const llama_model & model,
++        const llama_kv_cache_context * mctx,
++        std::shared_ptr<ts_ple_tsv5_reader> reader)
++        : model(model), mctx(mctx), reader(std::move(reader)) {}
++    virtual ~llm_graph_input_qwen4exp_ple_tsv5() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        const auto & hparams = model.hparams;
++        const llama_token img_tok = hparams.ple_image_token_id != 0
++            ? (llama_token) hparams.ple_image_token_id
++            : (llama_token) hparams.ple_eos_token_id;
++        auto tok_of = [&](int64_t k) -> llama_token {
++            const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[k]);
++            return is_embd ? img_tok : ubatch->token[k];
++        };
++
++        const int64_t n_tokens = ubatch->n_tokens;
++        const int64_t n_gram   = hparams.ple_ngram_size;
++        const int64_t n_heads  = hparams.ple_n_heads;
++        const int64_t per_gram = hparams.ple_heads_per_ngram;
++        const int64_t eos      = hparams.ple_eos_token_id;
++        const int64_t n_prev   = n_gram - 1;
++        const int64_t hd       = hparams.ple_head_dim;
++
++        GGML_ASSERT(mctx != nullptr);
++        GGML_ASSERT(reader != nullptr);
++        for (int64_t i = 0; i < n_tokens; ++i) {
++            GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
++        }
++        mctx->get_prev_tokens(*ubatch, n_prev, prev);
++
++        std::vector<float> out((size_t)(hd * n_heads * n_tokens));
++        for (int64_t i = 0; i < n_tokens; ++i) {
++            std::vector<int64_t> ctx(n_gram);
++            ctx[0] = tok_of(i);
++            bool cut = false;
++            for (int64_t s = 1; s < n_gram; ++s) {
++                const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i * n_prev + (n_prev - s)];
++                cut = cut || t < 0 || t == eos;
++                ctx[s] = cut ? eos : t;
++            }
++            for (int64_t n = 2; n <= n_gram; ++n) {
++                uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
++                for (int64_t j = 1; j < n; ++j) {
++                    mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
++                }
++                const int64_t base = (n - 2) * per_gram;
++                for (int64_t g = 0; g < per_gram; ++g) {
++                    const int64_t h_i = base + g;
++                    const uint64_t row_id = mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i];
++                    reader->decode_row(row_id, out.data() + (size_t)((i * n_heads + h_i) * hd));
++                }
++            }
++        }
++        ggml_backend_tensor_set(embd_out, out.data(), 0, out.size() * sizeof(float));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
++        return embd_out->ne[1] == params.ubatch.n_tokens;
++    }
++
++    ggml_tensor * embd_out = nullptr; // F32 [ple_head_dim * ple_n_heads, n_tokens]
++    const llama_model & model;
++    const llama_kv_cache_context * mctx;
++    std::shared_ptr<ts_ple_tsv5_reader> reader;
++    std::vector<llama_token> prev;
++};
++} // namespace
++
+ // Read a conv history out of its own recurrent row and write the new tail back.
+ // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
+ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1449,6 +2439,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+         const llama_memory_hybrid_idx_context * mctx_hyb) {
+     const int64_t n_heads = hparams.ple_n_heads;
+ 
++    // Optional external TSV5PLE2 ternary PLE table (--ts-ple-tsv5 / TRITSPEED_PLE_TSV5)
++    // Also handles no_alloc == true (e.g. llama_params_fit) when ple_tsv5_path is set but reader is not yet loaded.
++    if (model.ts.ple_tsv5_reader || !model.ts.ple_tsv5_path.empty()) {
++        auto reader = std::static_pointer_cast<ts_ple_tsv5_reader>(model.ts.ple_tsv5_reader);
++        auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple_tsv5>(model, mctx_hyb->get_attn(), std::move(reader));
++        ple_inp->embd_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
++        ggml_set_input(ple_inp->embd_out);
++        ggml_tensor * emb = ple_inp->embd_out;
++        res->add_input(std::move(ple_inp));
++        cb(emb, "ple_embd", -1);
++        return emb;
++    }
++
++    if (model.per_layer_tok_embd == nullptr) {
++        throw std::runtime_error("qwen4exp: per_layer_token_embd tensor is missing and no --ts-ple-tsv5 table was provided");
++    }
++
+     // the attention cells see every ubatch regardless of the layer types
+     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+ 
+@@ -1457,11 +2464,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+     ggml_tensor * rows = ple_inp->rows;
+     res->add_input(std::move(ple_inp));
+ 
+-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
++    // gather then flatten the heads: supports IQ4_NL, Q2_0, TS_PTQ1_0 (28B/row) & TS_PTQ2_0 (56B/row)
++    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows); // [ple_hd, n_heads * n_tokens]
+     if (model.per_layer_tok_embd_s) {
+         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+     }
++    // Optional ternary PLE rotation inverse: eigenbasis Y_eig @ Q_ple^T OR H128 unrot (FWHT FIRST then signs)
++    if (model.ts.ple_rot_basis) {
++        emb = ggml_mul_mat(ctx0, model.ts.ple_rot_basis, emb); // [ple_hd, n_heads * n_tokens]
++    } else if (model.ts.ple_rot_signs_f32 && model.ts.ple_rot_hadamard) {
++        emb = llama_mul_mat_hadamard(ctx0, emb, model.ts.ple_rot_hadamard);
++        emb = ggml_mul(ctx0, emb, model.ts.ple_rot_signs_f32);
++    }
+     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+     cb(emb, "ple_embd", -1);
+ 
+@@ -1521,6 +2535,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+ 
+     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
++    GGML_ASSERT(inp->mctx->get_p_l(il)->type == GGML_TYPE_F32 && "qwen4exp PLE conv1d state must stay strictly F32");
+     ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+             hist, hc_dim, il);
+-- 
+2.56.0
+
