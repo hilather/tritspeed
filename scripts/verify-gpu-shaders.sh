@@ -96,6 +96,14 @@ done
 compile_variant "ts_hadamard_subgroup" "ts_hadamard.comp"
 compile_variant "ts_hadamard_shmem"    "ts_hadamard.comp" -DTS_FWHT_NO_SUBGROUP=1
 
+# 5) Phase 2 Vulkan Parity Shaders: PLE Eigen128, 3-Gear MoE (SwiGLU+FWHT, Gate/Up, Down+Reduce), SVD LM-Head
+compile_variant "ts_ple_eigen128"            "ts_ple_eigen128.comp"
+compile_variant "ts_moe_3gear_swiglu_subg"   "ts_moe_3gear_swiglu_r256.comp"
+compile_variant "ts_moe_3gear_swiglu_shmem"  "ts_moe_3gear_swiglu_r256.comp" -DTS_MOE_SWIGLU_NO_SUBGROUP=1
+compile_variant "ts_moe_3gear_gate_up"       "ts_moe_3gear_gate_up.comp"
+compile_variant "ts_moe_3gear_down_reduce"   "ts_moe_3gear_down_reduce.comp"
+compile_variant "ts_svd_lmhead"              "ts_svd_lmhead.comp"
+
 echo "[PASS] Compiled $PASS_COUNT Vulkan shader variants with 0 errors and 0 warnings."
 
 echo "=== [2/4] Verifying SPIR-V block ArrayStride & push constant packing ==="
@@ -129,7 +137,10 @@ CXX="${CXX:-g++}"
 for s in dequant_ts_lm9.comp dequant_ts_lm16.comp dequant_ts_ptq1_0.comp dequant_ts_ptq2_0.comp dequant_ts_tq2_0.comp \
          mul_mat_vec_tq1_0.comp mul_mat_vec_ts_lm9.comp mul_mat_vec_ts_lm16.comp \
          mul_mat_vec_ts_ptq1_0.comp mul_mat_vec_ts_ptq2_0.comp mul_mat_vec_ts_tq2_0.comp \
-         get_rows_ts_ptq1_0.comp get_rows_ts_ptq2_0.comp get_rows_quant.comp ts_hadamard.comp; do
+         get_rows_ts_ptq1_0.comp get_rows_ts_ptq2_0.comp get_rows_quant.comp ts_hadamard.comp \
+         ts_ple_eigen128.comp ts_moe_3gear_swiglu_r256.comp ts_moe_3gear_gate_up.comp \
+         ts_moe_3gear_down_reduce.comp ts_svd_lmhead.comp \
+         mul_mm.comp mul_mm_cm2.comp; do
     "$TMPDIR_VERIFY/vkgen/vulkan-shaders-gen" \
         --glslc "$GLSLC" \
         --source "$SHADER_DIR/$s" \
@@ -138,7 +149,7 @@ for s in dequant_ts_lm9.comp dequant_ts_lm16.comp dequant_ts_ptq1_0.comp dequant
         --target-cpp "$TMPDIR_VERIFY/vkgen/${s}.cpp"
     "$CXX" -std=c++17 -c -I"$TMPDIR_VERIFY/vkgen" "$TMPDIR_VERIFY/vkgen/${s}.cpp" -o "$TMPDIR_VERIFY/vkgen/${s}.o"
 done
-echo "[PASS] vulkan-shaders-gen generated & compiled all 15 shader translation units cleanly."
+echo "[PASS] vulkan-shaders-gen generated & compiled all 22 shader translation units cleanly."
 
 echo "=== [4/4] Auditing CUDA, Metal, and Vulkan static safety invariants ==="
 # CUDA: must NEVER emit sm_100-only tcgen05 PTX instructions (comments mentioning tcgen05 are fine, PTX ops are not)
@@ -163,6 +174,14 @@ grep -q "ts_dequant_ptq2_0_block_warp" "$CUDA_DIR/ts-cuda.cu"
 grep -q "k_ts_mul_mat_batch_f32" "$CUDA_DIR/ts-cuda.cu"
 grep -q "k_ts_moe_tq2_down_mma_nb_oz3" "$CUDA_DIR/ts-cuda.cu"
 grep -q "k_ts_swiglu_r128_signed_f32" "$CUDA_DIR/ts-cuda.cu"
+grep -q "k_ts_moe_ptq_gate_up" "$CUDA_DIR/ts-cuda.cu"
+grep -q "k_ts_moe_ptq_down_slots" "$CUDA_DIR/ts-cuda.cu"
+grep -q "ts_dequant_8rows_ptq_plane_i8" "$CUDA_DIR/ts-cuda.cu"
+grep -q "ggml_cuda_ts_prewarm" "$CUDA_DIR/ts-cuda.cu"
+! grep -q "GGML_OP_CONV_1D" "$CUDA_DIR/ggml-cuda.cu"
+grep -q "h2d_streams" "$CUDA_DIR/common.cuh"
+grep -q "add_alloc_dep" "$CUDA_DIR/ggml-cuda.cu"
+grep -q "split_events" "$CUDA_DIR/ggml-cuda.cu"
 
 # Metal: tritspeed.metal registered in CMake + GGML_METAL_LIBS, MTLResidencySet guarded, M1/M2 half fallback + alignment asserts
 test -f "$METAL_DIR/kernels/tritspeed.metal"
@@ -197,6 +216,10 @@ grep -q "run_r64(" "$SHADER_DIR/ts_hadamard.comp"
 grep -q "run_r128(" "$SHADER_DIR/ts_hadamard.comp"
 grep -q "run_r512(" "$SHADER_DIR/ts_hadamard.comp"
 grep -q "fused_ts_signed_fwht" "$VK_DIR/ggml-vulkan.cpp"
+grep -q "fused_ts_post_signed_fwht" "$VK_DIR/ggml-vulkan.cpp"
+grep -q "ggml_vk_ts_ple_eigen128" "$VK_DIR/ggml-vulkan.cpp"
+grep -q "ggml_vk_ts_moe_3gear" "$VK_DIR/ggml-vulkan.cpp"
+grep -q "ggml_vk_ts_svd_lmhead" "$VK_DIR/ggml-vulkan.cpp"
 grep -q "ggml_vk_ts_codebook_is_default" "$VK_DIR/ggml-vulkan.cpp"
 
 echo "[PASS] All CUDA, Metal, and Vulkan static invariants verified."
