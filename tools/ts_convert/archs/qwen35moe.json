@@ -1,0 +1,21 @@
+{
+  "arch": "qwen35moe",
+  "ffn_act": "swiglu",
+  "expert_tensors": {
+    "gate_up_layout": "fused_or_separate",
+    "gate_up": "ffn_gate_up_exps.weight",
+    "gate": "ffn_gate_exps.weight",
+    "up": "ffn_up_exps.weight",
+    "down": "ffn_down_exps.weight"
+  },
+  "routing_weights_node": "ffn_moe_weights_norm",
+  "routing_weights_fallbacks": [
+    "ffn_moe_weights_norm",
+    "ffn_moe_weights"
+  ],
+  "expert_count_key": "qwen35moe.expert_count",
+  "expert_used_count_key": "qwen35moe.expert_used_count",
+  "split_gear_supported": false,
+  "default_layout": "uniform",
+  "default_one_plane_share": 0.20
+}
