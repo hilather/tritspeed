@@ -46,6 +46,16 @@ if [ -f "$root/CMakePresets.json" ]; then
     mkdir -p "$PWD/.git/info"
     grep -qxF "CMakeUserPresets.json" "$PWD/.git/info/exclude" 2>/dev/null || echo "CMakeUserPresets.json" >> "$PWD/.git/info/exclude"
 fi
+if [ -d "$root/kernels/include" ] && [ -d "$root/kernels/csrc" ]; then
+    mkdir -p "$PWD/src/tritspeed" "$PWD/.git/info"
+    for f in tritspeed_common.h tritspeed_direct_io.h tritspeed_tsv5_ple2.h; do
+        [ -f "$root/kernels/include/$f" ] && cp "$root/kernels/include/$f" "$PWD/src/tritspeed/$f"
+    done
+    for f in ts_direct_io_common.cpp ts_direct_io_linux_uring.cpp ts_direct_io_apple_mtlio.mm ts_direct_io_win_iocp.cpp tsv5_ple2_reader.cpp; do
+        [ -f "$root/kernels/csrc/$f" ] && cp "$root/kernels/csrc/$f" "$PWD/src/tritspeed/$f"
+    done
+    grep -qxF "src/tritspeed/" "$PWD/.git/info/exclude" 2>/dev/null || echo "src/tritspeed/" >> "$PWD/.git/info/exclude"
+fi
 echo "pin $pin"
 echo "head tree $tree"
 echo "receipt $receipt"
