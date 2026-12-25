@@ -1,6 +1,6 @@
-From edf32c0bcbca460a047c799df249f4376baa092f Mon Sep 17 00:00:00 2001
+From 50eded18a6b6775436afea30bd1922712530aa27 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 08:08:09 -0500
+Date: Fri, 25 Dec 2026 08:55:58 -0500
 Subject: [PATCH] V2-52: thinking-only MoE top-k (--ts-think-topk K /
  ts_think_topk)
 
@@ -31,6 +31,8 @@ reasoning block and the full model top-k for prompt prefill and the answer.
 - Adds tests/test-ts-think-topk.cpp covering qwen3moe (build_moe_ffn), 2-layer
   hybrid qwen4exp (build_ts_moe 3-gear TS_PTQ1_0/TS_PTQ2_0), and MTP boundary
   truncation.
+
+Includes the Neon high review fixes (Dec 25).
 ---
  common/arg.cpp                  |   9 +
  common/common.h                 |   1 +
@@ -43,12 +45,12 @@ reasoning block and the full model top-k for prompt prefill and the answer.
  src/llama-graph.h               |   5 +
  src/llama-model.cpp             |   4 +
  tests/CMakeLists.txt            |   1 +
- tests/test-ts-think-topk.cpp    | 769 ++++++++++++++++++++++++++++++++
+ tests/test-ts-think-topk.cpp    | 790 ++++++++++++++++++++++++++++++++
  tools/server/server-common.cpp  |   7 +
  tools/server/server-common.h    |   4 +
- tools/server/server-context.cpp | 207 ++++++++-
+ tools/server/server-context.cpp | 272 +++++++++--
  tools/server/server-schema.cpp  |   4 +
- 16 files changed, 1095 insertions(+), 48 deletions(-)
+ 16 files changed, 1173 insertions(+), 56 deletions(-)
  create mode 100644 tests/test-ts-think-topk.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -394,10 +396,10 @@ index 6c82a20..d9da9dd 100644
 +llama_build_and_test(test-ts-think-topk.cpp LABEL behavior  LINK llama-common llama ggml)
 diff --git a/tests/test-ts-think-topk.cpp b/tests/test-ts-think-topk.cpp
 new file mode 100644
-index 0000000..accdffd
+index 0000000..de203a8
 --- /dev/null
 +++ b/tests/test-ts-think-topk.cpp
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,790 @@
 +// Verification tests for TritSpeed V2-52: thinking-only MoE top-k (--ts-think-topk / ts_think_topk)
 +// Verifies:
 +//   1. Reasoning state helper & MTP draft boundary truncation across <think> / </think> (single & multi-token tags).
@@ -802,6 +804,15 @@ index 0000000..accdffd
 +            llama_free(ctx);
 +            return {};
 +        }
++        if (probe.last_topk_k <= 0 ||
++            probe.last_weights_k != probe.last_topk_k ||
++            probe.last_gate_k != probe.last_topk_k) {
++            fprintf(stderr,
++                    "[FAIL] MoE tensor shape mismatch at step %zu: topk=%lld weights=%lld gate_or_down=%lld\n",
++                    i, (long long) probe.last_topk_k, (long long) probe.last_weights_k, (long long) probe.last_gate_k);
++            llama_free(ctx);
++            return {};
++        }
 +        if (observed_k_out) {
 +            observed_k_out->push_back(probe.last_topk_k);
 +        }
@@ -1027,6 +1038,18 @@ index 0000000..accdffd
 +            std::vector<float>(lg_sw.begin()  + 2 * nv, lg_sw.begin()  + 3 * nv),
 +            std::vector<float>(lg_off.begin() + 2 * nv, lg_off.begin() + 3 * nv));
 +        CHECK(d2 > 1e-4f, "%s: step 2 (<think>) must use k=4 and differ from k=8 (d=%g)", label, d2);
++
++        // Step 5 (</think>, predicting first answer token) must differ from staying at k=4 for step 5,
++        // proving the forward pass on </think> itself switched back to full top-8.
++        const std::vector<int32_t> k_stay4 = { 0, 0, 4, 4, 4, 4, 0, 0 };
++        auto lg_stay4 = run_single_decode_logits(m8, seq, k_stay4);
++        CHECK(!lg_stay4.empty(), "%s: stay4 control decode failed", label);
++        CHECK(std::memcmp(lg_sw.data(), lg_stay4.data(), 5 * nv * sizeof(float)) == 0,
++              "%s: steps 0..4 must be bit-identical between switch and stay4 control", label);
++        const float d5 = max_abs_diff(
++            std::vector<float>(lg_sw.begin()    + 5 * nv, lg_sw.begin()    + 6 * nv),
++            std::vector<float>(lg_stay4.begin() + 5 * nv, lg_stay4.begin() + 6 * nv));
++        CHECK(d5 > 1e-4f, "%s: step 5 (</think>) must switch back to k=8 and differ from k=4 (d=%g)", label, d5);
 +    }
 +
 +    // 5. Dynamic ping-pong switching 8 -> 4 -> 6 -> 8 -> 4 -> 8 on a single context
@@ -1201,10 +1224,21 @@ index f757960..7c1a0d8 100644
      // note: must be signed - they are subtracted before the later ones are set
      int64_t t_start       = 0;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b8d6f26..8a2a6b9 100644
+index b8d6f26..74d6cd3 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -441,6 +441,8 @@ struct server_slot {
+@@ -408,7 +408,9 @@ struct server_slot {
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+-    bool spec_is_replay = false;
++    bool spec_is_replay       = false;
++    bool spec_replay_no_bonus = false; // tritspeed V2-52: boundary-truncated replay does not carry accepted.back()
++    bool spec_skip_draft_once = false; // tritspeed V2-52: after a keep==0 boundary rollback, decode sampled alone once
+     std::mt19937 spec_synth_rng;
+ 
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+@@ -441,6 +443,8 @@ struct server_slot {
      bool truncated      = false;
      int32_t reasoning_reserve_eff    = 0;      // tritspeed V2-51: effective in-budget answer reserve (0 = off)
      bool    reasoning_reserve_forced = false;  // the reserve forced the end-of-thinking tag in this completion
@@ -1213,7 +1247,18 @@ index b8d6f26..8a2a6b9 100644
  
      stop_type stop;
  
-@@ -548,6 +550,8 @@ struct server_slot {
+@@ -540,7 +544,9 @@ struct server_slot {
+     void reset() {
+         SLT_DBG(*this, "%s", "\n");
+ 
+-        spec_is_replay = false;
++        spec_is_replay       = false;
++        spec_replay_no_bonus = false;
++        spec_skip_draft_once = false;
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -548,6 +554,8 @@ struct server_slot {
          truncated      = false;
          reasoning_reserve_eff    = 0;
          reasoning_reserve_forced = false;
@@ -1222,7 +1267,7 @@ index b8d6f26..8a2a6b9 100644
          stop           = STOP_TYPE_NONE;
          stopping_word  = "";
          n_sent_text    = 0;
-@@ -658,6 +662,14 @@ struct server_slot {
+@@ -658,6 +666,14 @@ struct server_slot {
          }
      }
  
@@ -1237,7 +1282,7 @@ index b8d6f26..8a2a6b9 100644
      bool can_batch_with(server_slot & other_slot) const {
          GGML_ASSERT(task);
  
-@@ -674,7 +686,8 @@ struct server_slot {
+@@ -674,7 +690,8 @@ struct server_slot {
  
          return task->type == other_slot.task->type
              && inp_embd.size() == other_slot.inp_embd.size()
@@ -1247,7 +1292,7 @@ index b8d6f26..8a2a6b9 100644
      }
  
      // returns -1 if the generation is limitless
-@@ -1258,6 +1271,11 @@ private:
+@@ -1258,6 +1275,11 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -1259,7 +1304,7 @@ index b8d6f26..8a2a6b9 100644
      std::unique_ptr<server_prompt_cache> prompt_cache;
  
      server_metrics metrics;
-@@ -2163,10 +2181,19 @@ private:
+@@ -2163,10 +2185,19 @@ private:
              }
          }
  
@@ -1283,7 +1328,7 @@ index b8d6f26..8a2a6b9 100644
              auto & sp = task.params.sampling;
              if (sp.reasoning_budget_start.empty() || sp.reasoning_budget_end.empty()) {
                  const llama_tokens t_open  = common_tokenize(vocab, "<think>",  false, true);
-@@ -2175,8 +2202,14 @@ private:
+@@ -2175,8 +2206,14 @@ private:
                      sp.reasoning_budget_start = t_open;
                      sp.reasoning_budget_end   = { t_close };
                  } else {
@@ -1300,7 +1345,7 @@ index b8d6f26..8a2a6b9 100644
                  }
              }
              if (sp.reasoning_budget_reserve > 0 && sp.reasoning_budget_forced.empty()) {
-@@ -2232,27 +2265,55 @@ private:
+@@ -2232,29 +2269,57 @@ private:
          // the per-request limit takes priority over the global one
          slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
  
@@ -1353,23 +1398,26 @@ index b8d6f26..8a2a6b9 100644
                  for (size_t i = prompt.size(); i-- > 0; ) {
 -                    if (prompt[i] == t_open) {
 -                        from = i + 1 >= t_start.size() ? i + 1 - t_start.size() : 0;
-+                    if (matches_at_end(i, t_start)) {
-+                        from = i + 1 - t_start.size();
-                         break;
-                     }
--                    if (prompt[i] == t_close) {
-+                    bool hit_close = false;
+-                        break;
++                    const size_t open_len = matches_at_end(i, t_start) ? t_start.size() : 0;
++                    size_t close_len = 0;
 +                    for (const auto & t_end : t_ends) {
 +                        if (matches_at_end(i, t_end)) {
-+                            hit_close = true;
-+                            break;
++                            close_len = std::max(close_len, t_end.size());
 +                        }
-+                    }
-+                    if (hit_close) {
+                     }
+-                    if (prompt[i] == t_close) {
++                    if (close_len > 0 && close_len >= open_len) {
                          break;  // the last reasoning block in the prompt is closed: the sampler stays idle
                      }
++                    if (open_len > 0) {
++                        from = i + 1 - open_len;
++                        break;
++                    }
                  }
-@@ -3808,6 +3869,7 @@ private:
+                 if (from < prompt.size()) {
+                     common_sampler_reasoning_budget_prime(slot.smpl.get(),
+@@ -3808,6 +3873,7 @@ private:
              }
  
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
@@ -1377,7 +1425,15 @@ index b8d6f26..8a2a6b9 100644
          }
  
          int32_t off_next = 0;
-@@ -3873,6 +3935,7 @@ private:
+@@ -3857,6 +3923,7 @@ private:
+             if (!slot.is_processing() || !slot.rt) {
+                 return;
+             }
++            llama_set_ts_n_expert_used(ctx_tgt, 0);
+             if (!slot.rt->update()) {
+                 send_error(slot, slot.rt->error, slot.rt->error_type);
+                 slot.release();
+@@ -3873,6 +3940,7 @@ private:
              }
  
              llama_set_embeddings(ctx_tgt, true);
@@ -1385,7 +1441,7 @@ index b8d6f26..8a2a6b9 100644
  
              if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                  const int32_t ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
-@@ -4016,6 +4079,58 @@ private:
+@@ -4016,6 +4084,58 @@ private:
          // track if given slot can be batched with slots already in the batch
          auto & slot_batched = batch.slot_batched;
  
@@ -1444,7 +1500,7 @@ index b8d6f26..8a2a6b9 100644
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
-@@ -4031,6 +4146,9 @@ private:
+@@ -4031,6 +4151,9 @@ private:
  
              // check if we can batch this slot with the previous one
              if (!slot_batched) {
@@ -1454,7 +1510,25 @@ index b8d6f26..8a2a6b9 100644
                  slot_batched = &slot;
              } else if (!slot_batched->can_batch_with(slot)) {
                  return;
-@@ -4128,6 +4246,23 @@ private:
+@@ -4041,6 +4164,9 @@ private:
+             if (spec) {
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+ 
++                if (slot.spec_skip_draft_once) {
++                    slot.spec_skip_draft_once = false;
++                } else {
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+@@ -4094,6 +4220,7 @@ private:
+                         drafting.push_back(&slot);
+                     }
+                 }
++                }
+             }
+         });
+ 
+@@ -4128,6 +4255,23 @@ private:
              auto & draft = slot.spec_draft;
              auto & ckpt  = slot.spec_ckpt;
  
@@ -1478,7 +1552,7 @@ index b8d6f26..8a2a6b9 100644
              slot.stats.n_draft_tokens += draft.size();
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-@@ -4173,6 +4308,7 @@ private:
+@@ -4173,6 +4317,7 @@ private:
  
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
@@ -1486,7 +1560,7 @@ index b8d6f26..8a2a6b9 100644
              slot.handle_last_sampled_token(batch);
          });
  
-@@ -4200,6 +4336,9 @@ private:
+@@ -4200,6 +4345,9 @@ private:
                  if (slot_batched && !slot_batched->can_batch_with(slot)) {
                      return;
                  }
@@ -1496,7 +1570,16 @@ index b8d6f26..8a2a6b9 100644
  
                  // check if this is a child slot
                  if (slot.state == SLOT_STATE_WAIT_OTHER) {
-@@ -4772,6 +4911,7 @@ private:
+@@ -4614,6 +4762,8 @@ private:
+                         metrics_pre_decode();
+ 
+                         // encode on the worker thread, so we can still handle metrics tasks
++                        // prompt multimodal chunks must always decode at full model top-k
++                        llama_set_ts_n_expert_used(ctx_tgt, 0);
+                         size_t n_tokens_out = 0;
+                         int32_t res = 0;
+                         queue_tasks.yield_to_queue([&]() {
+@@ -4772,6 +4922,7 @@ private:
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                      //       yet processed and therefore it is not part of the checkpoint.
@@ -1504,7 +1587,7 @@ index b8d6f26..8a2a6b9 100644
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
-@@ -4782,6 +4922,20 @@ private:
+@@ -4782,6 +4933,20 @@ private:
                  }
              });
          }
@@ -1525,7 +1608,7 @@ index b8d6f26..8a2a6b9 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -5072,7 +5226,8 @@ private:
+@@ -5072,7 +5237,8 @@ private:
              }
  
              // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
@@ -1535,7 +1618,7 @@ index b8d6f26..8a2a6b9 100644
  
              slot.stats.n_gen += 1;
  
-@@ -5084,6 +5239,11 @@ private:
+@@ -5084,6 +5250,11 @@ private:
  
              slot.stats.update_gen_last();
  
@@ -1547,19 +1630,91 @@ index b8d6f26..8a2a6b9 100644
              completion_token_output result;
              result.tok          = id;
              result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-@@ -5213,7 +5373,12 @@ private:
+@@ -5163,8 +5334,36 @@ private:
+ 
+                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                         const int32_t n_acc_rollback = (int32_t) accepted.size() - 1;
+-                        slot.spec_is_replay = true;
+-                        slot.spec_draft = std::move(accepted);
++                        bool boundary_skip_draft = false;
++                        slot.spec_replay_no_bonus = false;
++
++                        // tritspeed V2-52: do not replay accepted tokens across a <think> / </think> boundary in a
++                        // single batch, or </think> (and the first answer token) would be evaluated at k_think.
++                        if (slot.ts_think_topk_eff > 0 && slot.smpl) {
++                            const size_t keep = common_sampler_reasoning_budget_same_mode_prefix(smpl_save.get(), accepted);
++                            if (keep < accepted.size()) {
++                                SLT_DBG(slot, "ts_think_topk: truncating replay draft %zu -> %zu at reasoning boundary\n",
++                                        accepted.size(), keep);
++                                if (keep == 0) {
++                                    boundary_skip_draft = true;
++                                } else {
++                                    accepted.resize(keep);
++                                    slot.spec_replay_no_bonus = true;
++                                }
++                            }
++                        }
++
++                        if (boundary_skip_draft) {
++                            common_speculative_accept(spec.get(), slot.id, 0);
++                            slot.stats.n_draft_verif_steps += 1;
++                            slot.spec_is_replay       = false;
++                            slot.spec_skip_draft_once = true;
++                            slot.spec_draft.clear();
++                            slot.spec_draft_q.clear();
++                        } else {
++                            slot.spec_is_replay = true;
++                            slot.spec_draft = std::move(accepted);
++                        }
+ 
+                         const auto & ckpt = slot.spec_ckpt;
+ 
+@@ -5182,7 +5381,13 @@ private:
+                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+ 
+                         // Preserve original attempted draft depth, accepted count, and timer across replay
+-                        if (slot.adapt_on() && slot.adapt_replay_d < 0) {
++                        if (boundary_skip_draft) {
++                            if (slot.adapt_on()) {
++                                slot.adapt_d_step   = -1;
++                                slot.adapt_replay_d = -1;
++                                slot.adapt_replay_a = -1;
++                            }
++                        } else if (slot.adapt_on() && slot.adapt_replay_d < 0) {
+                             slot.adapt_replay_d = (int32_t) n_draft;
+                             slot.adapt_replay_a = n_acc_rollback;
+                         }
+@@ -5208,12 +5413,18 @@ private:
+             const auto ids = std::move(slot.spec_draft);
+ 
+             size_t n_accepted = ids.size() - 1;
+-            if (slot.spec_is_replay && n_accepted > 0) {
++            if (slot.spec_is_replay && !slot.spec_replay_no_bonus && n_accepted > 0) {
+                 n_accepted--;
              }
-             slot.spec_is_replay = false;
+-            slot.spec_is_replay = false;
++            slot.spec_is_replay       = false;
++            slot.spec_replay_no_bonus = false;
  
 +            const int64_t t_prev = slot.stats.t_gen_last > 0 ? slot.stats.t_gen_last : slot.stats.t_prompt_last;
              slot.stats.update_gen_last();
-+            if (slot.ts_last_batch_k > 0 && t_prev > 0) {
-+                slot.stats.n_think_gen    += ids.size();
++            const bool count_think = slot.ts_last_batch_k > 0 && t_prev > 0;
++            if (count_think) {
 +                slot.stats.t_think_gen_us += std::max<int64_t>(0, slot.stats.t_gen_last - t_prev);
 +            }
  
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
+@@ -5249,6 +5460,9 @@ private:
+                 }
+ 
+                 slot.stats.n_gen += 1;
++                if (count_think) {
++                    slot.stats.n_think_gen += 1;
++                }
+ 
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();
 diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
 index 871b597..6a0161a 100644
 --- a/tools/server/server-schema.cpp
