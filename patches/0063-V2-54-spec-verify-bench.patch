@@ -1,13 +1,14 @@
-From 5727d2054b2cbf71a6bb616d52e08f126a1386f6 Mon Sep 17 00:00:00 2001
+From a5c55353a2d67de3a3c518c4adeca3c5ad15feb2 Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 07:47:30 -0500
+Date: Fri, 25 Dec 2026 08:55:59 -0500
 Subject: [PATCH] V2-52: add Twinplane M=1..8 speculative-verify MoE & head
  microbench (bench-tritspeed-spec-verify)
 
+Includes the Neon high review fixes (Dec 25).
 ---
  tests/CMakeLists.txt                  |    3 +
- tests/bench-tritspeed-spec-verify.cpp | 1311 +++++++++++++++++++++++++
- 2 files changed, 1314 insertions(+)
+ tests/bench-tritspeed-spec-verify.cpp | 1465 +++++++++++++++++++++++++
+ 2 files changed, 1468 insertions(+)
  create mode 100644 tests/bench-tritspeed-spec-verify.cpp
 
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
@@ -26,10 +27,10 @@ index 6c82a20..4c762a5 100644
  endif()
 diff --git a/tests/bench-tritspeed-spec-verify.cpp b/tests/bench-tritspeed-spec-verify.cpp
 new file mode 100644
-index 0000000..6097728
+index 0000000..523bab3
 --- /dev/null
 +++ b/tests/bench-tritspeed-spec-verify.cpp
-@@ -0,0 +1,1311 @@
+@@ -0,0 +1,1465 @@
 +// bench-tritspeed-spec-verify.cpp
 +//
 +// Standalone microbenchmark and verification harness for TritSpeed speculative-verify
@@ -211,16 +212,65 @@ index 0000000..6097728
 +        argv0);
 +}
 +
-+static bool parse_args(int argc, char ** argv, BenchConfig & cfg) {
++static bool parse_i64(const char * s, int64_t & out) {
++    if (!s || s[0] == '\0') {
++        return false;
++    }
++    try {
++        size_t pos = 0;
++        const long long v = std::stoll(s, &pos, 10);
++        if (pos != std::strlen(s)) {
++            return false;
++        }
++        out = (int64_t)v;
++        return true;
++    } catch (...) {
++        return false;
++    }
++}
++
++static bool parse_i32(const char * s, int & out) {
++    int64_t v = 0;
++    if (!parse_i64(s, v) || v < INT32_MIN || v > INT32_MAX) {
++        return false;
++    }
++    out = (int)v;
++    return true;
++}
++
++static bool parse_args(int argc, char ** argv, BenchConfig & cfg, bool quiet = false) {
 +    bool explicit_head = false;
++    auto errf = [&](const char * fmt, auto && ... args) {
++        if (!quiet) {
++            fprintf(stderr, fmt, args...);
++        }
++    };
 +    for (int i = 1; i < argc; ++i) {
 +        const std::string arg = argv[i];
 +        auto need_val = [&](const char * name) -> const char * {
 +            if (i + 1 >= argc) {
-+                fprintf(stderr, "Missing value for %s\n", name);
++                errf("Missing value for %s\n", name);
 +                return nullptr;
 +            }
 +            return argv[++i];
++        };
++        auto need_i64 = [&](const char * name, int64_t & dst) -> bool {
++            const char * v = need_val(name);
++            if (!v) return false;
++            if (!parse_i64(v, dst)) {
++                errf("Invalid integer for %s: '%s'\n", name, v);
++                return false;
++            }
++            return true;
++        };
++        auto need_i32 = [&](const char * name, int & dst) -> bool {
++            const char * v = need_val(name);
++            if (!v) return false;
++            if (!parse_i32(v, dst)) {
++                errf("Invalid integer for %s: '%s'\n", name, v);
++                return false;
++            }
++            return true;
 +        };
 +        if (arg == "--help" || arg == "-h") {
 +            print_usage(argv[0]);
@@ -238,53 +288,37 @@ index 0000000..6097728
 +            const char * v = need_val("--json-out"); if (!v) return false;
 +            cfg.json_out = v;
 +        } else if (arg == "--D") {
-+            const char * v = need_val("--D"); if (!v) return false;
-+            cfg.D = std::stoll(v);
++            if (!need_i64("--D", cfg.D)) return false;
 +        } else if (arg == "--I") {
-+            const char * v = need_val("--I"); if (!v) return false;
-+            cfg.I = std::stoll(v);
++            if (!need_i64("--I", cfg.I)) return false;
 +        } else if (arg == "--E") {
-+            const char * v = need_val("--E"); if (!v) return false;
-+            cfg.E = std::stoll(v);
++            if (!need_i64("--E", cfg.E)) return false;
 +        } else if (arg == "--e-ptq2") {
-+            const char * v = need_val("--e-ptq2"); if (!v) return false;
-+            cfg.E_ptq2 = std::stoll(v);
++            if (!need_i64("--e-ptq2", cfg.E_ptq2)) return false;
 +        } else if (arg == "--K") {
-+            const char * v = need_val("--K"); if (!v) return false;
-+            cfg.K = std::stoll(v);
++            if (!need_i64("--K", cfg.K)) return false;
 +        } else if (arg == "--rdim") {
-+            const char * v = need_val("--rdim"); if (!v) return false;
-+            cfg.rdim = std::stoll(v);
++            if (!need_i64("--rdim", cfg.rdim)) return false;
 +        } else if (arg == "--n-layers") {
-+            const char * v = need_val("--n-layers"); if (!v) return false;
-+            cfg.n_layers = std::stoll(v);
++            if (!need_i64("--n-layers", cfg.n_layers)) return false;
 +        } else if (arg == "--V") {
-+            const char * v = need_val("--V"); if (!v) return false;
-+            cfg.V = std::stoll(v);
++            if (!need_i64("--V", cfg.V)) return false;
 +        } else if (arg == "--shortlist-k") {
-+            const char * v = need_val("--shortlist-k"); if (!v) return false;
-+            cfg.shortlist_k = std::stoll(v);
++            if (!need_i64("--shortlist-k", cfg.shortlist_k)) return false;
 +        } else if (arg == "--m-min") {
-+            const char * v = need_val("--m-min"); if (!v) return false;
-+            cfg.m_min = std::stoll(v);
++            if (!need_i64("--m-min", cfg.m_min)) return false;
 +        } else if (arg == "--m-max") {
-+            const char * v = need_val("--m-max"); if (!v) return false;
-+            cfg.m_max = std::stoll(v);
++            if (!need_i64("--m-max", cfg.m_max)) return false;
 +        } else if (arg == "--warmup") {
-+            const char * v = need_val("--warmup"); if (!v) return false;
-+            cfg.warmup = std::stoi(v);
++            if (!need_i32("--warmup", cfg.warmup)) return false;
 +        } else if (arg == "--iters") {
-+            const char * v = need_val("--iters"); if (!v) return false;
-+            cfg.iters = std::stoi(v);
++            if (!need_i32("--iters", cfg.iters)) return false;
 +        } else if (arg == "--bursts") {
-+            const char * v = need_val("--bursts"); if (!v) return false;
-+            cfg.bursts = std::stoi(v);
++            if (!need_i32("--bursts", cfg.bursts)) return false;
 +        } else if (arg == "--cold-sets") {
-+            const char * v = need_val("--cold-sets"); if (!v) return false;
-+            cfg.cold_sets = std::stoi(v);
++            if (!need_i32("--cold-sets", cfg.cold_sets)) return false;
 +        } else if (arg == "--threads") {
-+            const char * v = need_val("--threads"); if (!v) return false;
-+            cfg.n_threads = std::stoi(v);
++            if (!need_i32("--threads", cfg.n_threads)) return false;
 +        } else if (arg == "--bench-head") {
 +            cfg.bench_head = true;
 +            explicit_head = true;
@@ -314,51 +348,63 @@ index 0000000..6097728
 +                cfg.bench_head = true;
 +            }
 +        } else {
-+            fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
++            errf("Unknown argument: %s\n", arg.c_str());
 +            return false;
 +        }
 +    }
 +
 +    if (cfg.gear_mode != "twinplane" && cfg.gear_mode != "ptq2" && cfg.gear_mode != "ptq1") {
-+        fprintf(stderr, "Invalid --gear-mode '%s' (expected twinplane|ptq2|ptq1)\n", cfg.gear_mode.c_str());
++        errf("Invalid --gear-mode '%s' (expected twinplane|ptq2|ptq1)\n", cfg.gear_mode.c_str());
 +        return false;
 +    }
 +    if (cfg.routing_mode != "all" && cfg.routing_mode != "disjoint" &&
 +        cfg.routing_mode != "realistic" && cfg.routing_mode != "shared") {
-+        fprintf(stderr, "Invalid --routing '%s' (expected all|disjoint|realistic|shared)\n", cfg.routing_mode.c_str());
++        errf("Invalid --routing '%s' (expected all|disjoint|realistic|shared)\n", cfg.routing_mode.c_str());
 +        return false;
 +    }
 +    if (cfg.D <= 0 || (cfg.D % 256) != 0 || cfg.I <= 0 || (cfg.I % 256) != 0) {
-+        fprintf(stderr, "D (%lld) and I (%lld) must be positive multiples of 256\n",
-+                (long long)cfg.D, (long long)cfg.I);
++        errf("D (%lld) and I (%lld) must be positive multiples of 256\n",
++             (long long)cfg.D, (long long)cfg.I);
 +        return false;
 +    }
 +    if (cfg.rdim != 128 && cfg.rdim != 256 && cfg.rdim != 512) {
-+        fprintf(stderr, "rdim (%lld) must be 128, 256, or 512\n", (long long)cfg.rdim);
++        errf("rdim (%lld) must be 128, 256, or 512\n", (long long)cfg.rdim);
 +        return false;
 +    }
 +    if ((cfg.I % cfg.rdim) != 0) {
-+        fprintf(stderr, "I (%lld) must be divisible by rdim (%lld)\n",
-+                (long long)cfg.I, (long long)cfg.rdim);
++        errf("I (%lld) must be divisible by rdim (%lld)\n",
++             (long long)cfg.I, (long long)cfg.rdim);
 +        return false;
 +    }
 +    if (cfg.E <= 0 || cfg.E > 4094 || cfg.K <= 0 || cfg.K > cfg.E) {
-+        fprintf(stderr, "Invalid E=%lld K=%lld (expected 1 <= K <= E <= 4094 for I16 exp_map)\n",
-+                (long long)cfg.E, (long long)cfg.K);
++        errf("Invalid E=%lld K=%lld (expected 1 <= K <= E <= 4094 for I16 exp_map)\n",
++             (long long)cfg.E, (long long)cfg.K);
++        return false;
++    }
++    if (cfg.E_ptq2 < 0) {
++        errf("Invalid --e-ptq2=%lld (must be >= 0)\n", (long long)cfg.E_ptq2);
++        return false;
++    }
++    if (cfg.n_layers <= 0) {
++        errf("Invalid --n-layers=%lld (must be > 0)\n", (long long)cfg.n_layers);
++        return false;
++    }
++    if (cfg.n_threads < 0) {
++        errf("Invalid --threads=%d (must be >= 0)\n", cfg.n_threads);
 +        return false;
 +    }
 +    if (cfg.m_min < 1 || cfg.m_max < cfg.m_min || cfg.m_max > 64) {
-+        fprintf(stderr, "Invalid M range [%lld, %lld]\n", (long long)cfg.m_min, (long long)cfg.m_max);
++        errf("Invalid M range [%lld, %lld]\n", (long long)cfg.m_min, (long long)cfg.m_max);
 +        return false;
 +    }
 +    if (cfg.warmup < 0 || cfg.iters < 1 || cfg.bursts < 1 || cfg.cold_sets < 1) {
-+        fprintf(stderr, "Invalid timing counts (warmup=%d, iters=%d, bursts=%d, cold_sets=%d)\n",
-+                cfg.warmup, cfg.iters, cfg.bursts, cfg.cold_sets);
++        errf("Invalid timing counts (warmup=%d, iters=%d, bursts=%d, cold_sets=%d)\n",
++             cfg.warmup, cfg.iters, cfg.bursts, cfg.cold_sets);
 +        return false;
 +    }
 +    if (cfg.bench_head && (cfg.V <= 0 || cfg.shortlist_k <= 0 || cfg.shortlist_k > cfg.V)) {
-+        fprintf(stderr, "Invalid head dims V=%lld shortlist_k=%lld\n",
-+                (long long)cfg.V, (long long)cfg.shortlist_k);
++        errf("Invalid head dims V=%lld shortlist_k=%lld\n",
++             (long long)cfg.V, (long long)cfg.shortlist_k);
 +        return false;
 +    }
 +    return true;
@@ -492,7 +538,7 @@ index 0000000..6097728
 +    std::vector<RoutingSet> sets((size_t)n_sets);
 +    std::mt19937 rng(seed);
 +
-+    const int64_t active_ws = std::max<int64_t>(K * 2, std::min<int64_t>(E, (E * 3) / 8));
++    const int64_t active_ws = std::min<int64_t>(E, std::max<int64_t>(K * 2, (E * 3) / 8));
 +    // Precompute Zipf CDF over [0, active_ws)
 +    std::vector<double> zipf_cdf((size_t)active_ws);
 +    double zsum = 0.0;
@@ -549,11 +595,11 @@ index 0000000..6097728
 +            for (int64_t r = 0; r < active_ws; ++r) {
 +                const bool can_ptq1 = (c1 < E_ptq1);
 +                const bool can_ptq2 = (c2 < E_ptq2);
-+                const bool want_ptq1 = can_ptq1 && (!can_ptq2 || ((r % 10) == 9));
++                const bool want_ptq1 = can_ptq1 && (!can_ptq2 || ((r % 10) == 9) || (r == active_ws - 1 && c1 == 0));
 +                if (want_ptq1) {
 +                    ws_map.push_back((int32_t)(E_ptq2 + ((base1 + c1) % E_ptq1)));
 +                    c1++;
-+                } else {
++                } else if (can_ptq2) {
 +                    ws_map.push_back((int32_t)((base2 + c2) % E_ptq2));
 +                    c2++;
 +                }
@@ -608,6 +654,16 @@ index 0000000..6097728
 +    return sets;
 +}
 +
++// ggml-cuda requires 2 calls per distinct cgraph to complete CUDA graph warmup & capture
++// (call 1 records/resets node properties; call 2 captures & instantiates cudaGraphExec_t).
++// Ensure every rotated graph in `graphs` receives at least 2 warmup calls before timed bursts.
++static int effective_warmup_iters(int warmup, size_t n_graphs) {
++    if (warmup <= 0 || n_graphs == 0) {
++        return 0;
++    }
++    return std::max<int>(warmup, 2 * (int)n_graphs);
++}
++
 +// Runs `bursts` independent bursts of `iters` back-to-back computes (cycling through graphs[]),
 +// returning the median per-iteration time in microseconds.
 +static double time_graphs_median_us(
@@ -615,7 +671,8 @@ index 0000000..6097728
 +        const std::vector<ggml_cgraph *> & graphs,
 +        int warmup, int iters, int bursts) {
 +    const size_t n_g = graphs.size();
-+    for (int w = 0; w < warmup; ++w) {
++    const int eff_warmup = effective_warmup_iters(warmup, n_g);
++    for (int w = 0; w < eff_warmup; ++w) {
 +        if (ggml_backend_graph_compute(backend, graphs[(size_t)w % n_g]) != GGML_STATUS_SUCCESS) {
 +            return -1.0;
 +        }
@@ -950,26 +1007,51 @@ index 0000000..6097728
 +                                        0, rsets[(size_t)s].wgts.size() * sizeof(float));
 +            }
 +
-+            // Optional exact FP32 reference check on set 0 (runs once per routing at M==m_min and M==min(2, m_max))
++            // Optional exact FP32 reference check (runs once per routing at M==m_min and M==min(2, m_max)).
++            // Prefer a mixed-gear set when both PTQ2 and PTQ1 are present so both gears are verified.
 +            if (cfg.verify && (M == cfg.m_min || M == std::min<int64_t>(2, cfg.m_max))) {
-+                if (ggml_backend_graph_compute(backend, gf_full[0]) != GGML_STATUS_SUCCESS) {
-+                    fprintf(stderr, "MoE verify compute failed (M=%lld)\n", (long long)M);
-+                    ggml_backend_buffer_free(gbuf);
-+                    ggml_free(gctx);
-+                    ggml_backend_buffer_free(wbuf);
-+                    ggml_free(wctx);
-+                    return 1;
++                std::vector<int> verify_sets;
++                int mixed_s = -1;
++                int ptq1_s  = -1;
++                int ptq2_s  = -1;
++                for (int s = 0; s < n_sets; ++s) {
++                    const bool h1 = rsets[(size_t)s].distinct_ptq1 > 0;
++                    const bool h2 = rsets[(size_t)s].distinct_ptq2 > 0;
++                    if (h1 && h2 && mixed_s < 0) mixed_s = s;
++                    if (h1 && ptq1_s < 0) ptq1_s = s;
++                    if (h2 && ptq2_s < 0) ptq2_s = s;
 +                }
-+                ggml_backend_synchronize(backend);
-+                std::vector<float> got_out((size_t)(D * M));
-+                ggml_backend_tensor_get(t_outs[0], got_out.data(), 0, got_out.size() * sizeof(float));
-+                if (!verify_moe_output_ref(cfg, M, gu_ptq1_q, gu_ptq2_q, dn_ptq1_q, dn_ptq2_q,
-+                                           exp_map, x_host, signs_host, rsets[0], got_out)) {
-+                    ggml_backend_buffer_free(gbuf);
-+                    ggml_free(gctx);
-+                    ggml_backend_buffer_free(wbuf);
-+                    ggml_free(wctx);
-+                    return 1;
++                if (e_ptq1 > 0 && e_ptq2 > 0) {
++                    if (mixed_s >= 0) {
++                        verify_sets.push_back(mixed_s);
++                    } else {
++                        if (ptq2_s >= 0) verify_sets.push_back(ptq2_s);
++                        if (ptq1_s >= 0 && ptq1_s != ptq2_s) verify_sets.push_back(ptq1_s);
++                    }
++                }
++                if (verify_sets.empty()) {
++                    verify_sets.push_back(0);
++                }
++                for (int vs : verify_sets) {
++                    if (ggml_backend_graph_compute(backend, gf_full[(size_t)vs]) != GGML_STATUS_SUCCESS) {
++                        fprintf(stderr, "MoE verify compute failed (M=%lld, set=%d)\n", (long long)M, vs);
++                        ggml_backend_buffer_free(gbuf);
++                        ggml_free(gctx);
++                        ggml_backend_buffer_free(wbuf);
++                        ggml_free(wctx);
++                        return 1;
++                    }
++                    ggml_backend_synchronize(backend);
++                    std::vector<float> got_out((size_t)(D * M));
++                    ggml_backend_tensor_get(t_outs[(size_t)vs], got_out.data(), 0, got_out.size() * sizeof(float));
++                    if (!verify_moe_output_ref(cfg, M, gu_ptq1_q, gu_ptq2_q, dn_ptq1_q, dn_ptq2_q,
++                                               exp_map, x_host, signs_host, rsets[(size_t)vs], got_out)) {
++                        ggml_backend_buffer_free(gbuf);
++                        ggml_free(gctx);
++                        ggml_backend_buffer_free(wbuf);
++                        ggml_free(wctx);
++                        return 1;
++                    }
 +                }
 +            }
 +
@@ -1217,7 +1299,7 @@ index 0000000..6097728
 +    f << "    \"D\": " << cfg.D << ",\n";
 +    f << "    \"I\": " << cfg.I << ",\n";
 +    f << "    \"E\": " << cfg.E << ",\n";
-+    f << "    \"E_ptq2\": " << (cfg.gear_mode == "twinplane" ? std::min(cfg.E, cfg.E_ptq2) : (cfg.gear_mode == "ptq2" ? cfg.E : 0)) << ",\n";
++    f << "    \"E_ptq2\": " << (cfg.gear_mode == "twinplane" ? std::min(cfg.E, std::max<int64_t>(0, cfg.E_ptq2)) : (cfg.gear_mode == "ptq2" ? cfg.E : 0)) << ",\n";
 +    f << "    \"K\": " << cfg.K << ",\n";
 +    f << "    \"rdim\": " << cfg.rdim << ",\n";
 +    f << "    \"n_layers\": " << cfg.n_layers << ",\n";
@@ -1277,11 +1359,84 @@ index 0000000..6097728
 +    return f.good();
 +}
 +
++static bool run_smoke_self_tests() {
++    // 1) Regression test: E < 2*K across ptq1 (E_ptq2==0), ptq2 (E_ptq1==0), and twinplane must not SIGFPE or emit OOB/duplicate slots.
++    const struct { int64_t E; int64_t E_ptq2; int64_t K; } cases[] = {
++        { 8,  0, 8 }, // ptq1, E == K
++        { 8,  8, 8 }, // ptq2, E == K
++        { 8,  6, 8 }, // twinplane, E == K
++        { 10, 0, 8 }, // ptq1, K < E < 2*K
++        { 16, 12, 4 }, // smoke twinplane, active_ws < 10 must still include PTQ1 in realistic
++    };
++    for (const auto & tc : cases) {
++        std::vector<int> gear((size_t)tc.E, 1);
++        for (int64_t e = 0; e < tc.E_ptq2; ++e) gear[(size_t)e] = 2;
++        for (const char * mode : { "disjoint", "realistic", "shared" }) {
++            const auto sets = make_routing_sets(mode, tc.E, tc.E_ptq2, tc.K, 2, 4, gear, 42u);
++            bool saw_ptq1 = false;
++            for (const auto & rs : sets) {
++                for (int64_t t = 0; t < 2; ++t) {
++                    std::set<int32_t> tok_uniq;
++                    for (int64_t k = 0; k < tc.K; ++k) {
++                        const int32_t e = rs.sel[(size_t)(t * tc.K + k)];
++                        if (e < 0 || e >= tc.E || !tok_uniq.insert(e).second) {
++                            fprintf(stderr, "[SELF-TEST FAIL] invalid/duplicate expert %d (mode=%s E=%lld E_ptq2=%lld K=%lld)\n",
++                                    e, mode, (long long)tc.E, (long long)tc.E_ptq2, (long long)tc.K);
++                            return false;
++                        }
++                    }
++                }
++                if (rs.distinct_ptq1 > 0) saw_ptq1 = true;
++            }
++            if (std::strcmp(mode, "realistic") == 0 && tc.E_ptq2 < tc.E && !saw_ptq1) {
++                fprintf(stderr, "[SELF-TEST FAIL] realistic routing never selected PTQ1 (E=%lld E_ptq2=%lld K=%lld)\n",
++                        (long long)tc.E, (long long)tc.E_ptq2, (long long)tc.K);
++                return false;
++            }
++        }
++    }
++
++    // 2) Warmup invariant: must cover >= 2 passes per rotated graph for CUDA graph capture before timed bursts.
++    if (effective_warmup_iters(0, 16) != 0 ||
++        effective_warmup_iters(2, 4) < 8 ||
++        effective_warmup_iters(16, 16) < 32 ||
++        effective_warmup_iters(40, 16) != 40) {
++        fprintf(stderr, "[SELF-TEST FAIL] effective_warmup_iters invariant failed\n");
++        return false;
++    }
++
++    // 3) CLI parser error handling: must reject invalid ints, negative e-ptq2, zero n-layers without throwing.
++    auto check_bad_args = [](std::initializer_list<const char *> args) -> bool {
++        std::vector<std::string> storage;
++        std::vector<char *> argv_v;
++        storage.emplace_back("bench");
++        for (const char * a : args) storage.emplace_back(a);
++        for (auto & s : storage) argv_v.push_back(s.data());
++        BenchConfig tmp;
++        return !parse_args((int)argv_v.size(), argv_v.data(), tmp, /*quiet=*/true);
++    };
++    if (!check_bad_args({"--D", "abc"}) ||
++        !check_bad_args({"--D", "256xyz"}) ||
++        !check_bad_args({"--e-ptq2", "-5"}) ||
++        !check_bad_args({"--n-layers", "0"}) ||
++        !check_bad_args({"--threads", "-1"})) {
++        fprintf(stderr, "[SELF-TEST FAIL] parse_args accepted invalid arguments\n");
++        return false;
++    }
++
++    printf("  [SELF-TEST] routing, CUDA-graph warmup, and CLI validation invariants passed.\n");
++    return true;
++}
++
 +} // namespace
 +
 +int main(int argc, char ** argv) {
 +    BenchConfig cfg;
 +    if (!parse_args(argc, argv, cfg)) {
++        return 1;
++    }
++
++    if (cfg.smoke && !run_smoke_self_tests()) {
 +        return 1;
 +    }
 +
