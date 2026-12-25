@@ -1,0 +1,1501 @@
+From a5c55353a2d67de3a3c518c4adeca3c5ad15feb2 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:55:59 -0500
+Subject: [PATCH] V2-52: add Twinplane M=1..8 speculative-verify MoE & head
+ microbench (bench-tritspeed-spec-verify)
+
+Includes the Neon high review fixes (Dec 25).
+---
+ tests/CMakeLists.txt                  |    3 +
+ tests/bench-tritspeed-spec-verify.cpp | 1465 +++++++++++++++++++++++++
+ 2 files changed, 1468 insertions(+)
+ create mode 100644 tests/bench-tritspeed-spec-verify.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6c82a20..4c762a5 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -416,6 +416,9 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     target_include_directories(test-tritspeed-v2-simd PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-tritspeed-v2-gpu.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     target_include_directories(test-tritspeed-v2-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
++    llama_build(bench-tritspeed-spec-verify.cpp LINK llama ggml)
++    target_include_directories(bench-tritspeed-spec-verify PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
++    llama_test(bench-tritspeed-spec-verify NAME test-tritspeed-spec-verify LABEL "main behavior backend" ARGS --smoke)
+     llama_build_and_test(test-tritspeed-v2-runtime.cpp  LABEL "main behavior backend"  LINK llama-common llama ggml)
+     target_include_directories(test-tritspeed-v2-runtime PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/tritspeed)
+ endif()
+diff --git a/tests/bench-tritspeed-spec-verify.cpp b/tests/bench-tritspeed-spec-verify.cpp
+new file mode 100644
+index 0000000..523bab3
+--- /dev/null
++++ b/tests/bench-tritspeed-spec-verify.cpp
+@@ -0,0 +1,1465 @@
++// bench-tritspeed-spec-verify.cpp
++//
++// Standalone microbenchmark and verification harness for TritSpeed speculative-verify
++// cost modeling (Ra):
++//   1. Measures GGML_OP_TS_MOE_3GEAR (GATE_UP -> SWIGLU_R512 -> DOWN_REDUCE) across
++//      M = 1..8 on real Twinplane Qwen4-35B-A3B shapes (D=2048, I=512, E=256, K=8,
++//      rdim=512, 206 TS_PTQ2_0 + 50 TS_PTQ1_0 experts/layer, 40 trunk layers).
++//   2. Sweeps three intra-batch routing overlap regimes (disjoint, realistic, shared)
++//      using N cold-L2 rotated routing sets pre-uploaded to device (0 H2D copies in
++//      timed loop, >200-300 MiB working set to prevent L2-cache distortion).
++//   3. Supports gear modes: twinplane (206 PTQ2 + 50 PTQ1), ptq2 (all PTQ2), and
++//      ptq1 (all PTQ1, measuring exact Plane-1 self-drafting expert cost).
++//   4. Benchmarks the output head (BF16 [2048 x 248320] full head vs T1 shortlist
++//      components: TS_PTQ1_0 [2048 x 248320] proxy + BF16 [2048 x 2048] rescore)
++//      across M = 1..8.
++//   5. Emits structured JSON (--json-out) capturing device metadata, active CUDA
++//      dispatch env vars (TRITSPEED_TQ2_GROUPED_MIN_T, TRITSPEED_CUDA_PTQ_MOE_MMV_MAX_T,
++//      TRITSPEED_CUDA_OZAKI3, TRITSPEED_EXACT_FP32), and all measured timings.
++//   6. Includes a fast --smoke mode with exact FP32 reference parity verification
++//      for ctest CI on CPU and GPU.
++
++#include "ggml.h"
++#include "ggml-impl.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-quants.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <numeric>
++#include <random>
++#include <set>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace {
++
++struct BenchConfig {
++    std::string device_filter = "";          // empty => prefer first non-CPU (GPU), else CPU
++    std::string gear_mode     = "twinplane"; // twinplane | ptq2 | ptq1
++    std::string routing_mode  = "all";       // all | disjoint | realistic | shared
++    std::string json_out      = "";
++
++    int64_t D         = 2048;
++    int64_t I         = 512;
++    int64_t E         = 256;
++    int64_t E_ptq2    = 206; // twinplane: ~80.5% TS_PTQ2_0 (10.8 GiB), ~19.5% TS_PTQ1_0 (1.3 GiB)
++    int64_t K         = 8;
++    int64_t rdim      = 512;
++    int64_t n_layers  = 40;
++
++    int64_t V           = 248320;
++    int64_t shortlist_k = 2048;
++
++    int64_t m_min     = 1;
++    int64_t m_max     = 8;
++    int     warmup    = 16;
++    int     iters     = 64;
++    int     bursts    = 5;
++    int     cold_sets = 16;
++    int     n_threads = 0;
++
++    bool bench_head = true;
++    bool verify     = false;
++    bool smoke      = false;
++};
++
++struct MoeRowResult {
++    std::string routing;
++    int64_t M = 0;
++
++    double total_us   = 0.0;
++    double gate_up_us = 0.0;
++    double swiglu_us  = 0.0;
++    double down_us    = 0.0;
++
++    double total_40l_ms = 0.0;
++
++    double avg_distinct_exps = 0.0;
++    double avg_distinct_ptq2 = 0.0;
++    double avg_distinct_ptq1 = 0.0;
++    double avg_slot_ptq2     = 0.0;
++    double avg_slot_ptq1     = 0.0;
++
++    double unique_weight_mb = 0.0;
++    double slot_weight_mb   = 0.0;
++    double eff_unique_gb_s  = 0.0;
++    double eff_slot_gb_s    = 0.0;
++};
++
++struct HeadRowResult {
++    int64_t M = 0;
++
++    double bf16_ms           = -1.0;
++    double t1_proxy_ptq1_ms  = -1.0;
++    double t1_rescore_bf16_ms = -1.0;
++    double t1_matmul_sum_ms  = -1.0;
++
++    double bf16_mb     = 0.0;
++    double t1_proxy_mb = 0.0;
++    double t1_rescore_mb = 0.0;
++
++    double bf16_gb_s     = 0.0;
++    double t1_proxy_gb_s = 0.0;
++};
++
++struct RoutingSet {
++    std::vector<int32_t> sel;  // [K, M]
++    std::vector<float>   wgts; // [K, M]
++    int64_t distinct_exps = 0;
++    int64_t distinct_ptq2 = 0;
++    int64_t distinct_ptq1 = 0;
++    int64_t slot_ptq2     = 0;
++    int64_t slot_ptq1     = 0;
++};
++
++static double now_us() {
++    using clock = std::chrono::steady_clock;
++    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
++}
++
++static std::string env_or(const char * key, const char * def_val) {
++    const char * v = std::getenv(key);
++    return (v != nullptr && v[0] != '\0') ? std::string(v) : std::string(def_val);
++}
++
++static std::string json_escape(const std::string & s) {
++    std::string out;
++    out.reserve(s.size() + 8);
++    for (char c : s) {
++        switch (c) {
++            case '\"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:   out.push_back(c); break;
++        }
++    }
++    return out;
++}
++
++static void print_usage(const char * argv0) {
++    printf(
++        "Usage: %s [options]\n"
++        "Options:\n"
++        "  --device NAME       Backend device filter (default: first GPU if available, else CPU)\n"
++        "  --gear-mode MODE    twinplane (default) | ptq2 | ptq1\n"
++        "  --routing MODE      all (default) | disjoint | realistic | shared\n"
++        "  --m-min N           Minimum verify batch size M (default: 1)\n"
++        "  --m-max N           Maximum verify batch size M (default: 8)\n"
++        "  --D N               Hidden dim (default: 2048)\n"
++        "  --I N               Expert FFN dim (default: 512)\n"
++        "  --E N               Total experts per layer (default: 256)\n"
++        "  --e-ptq2 N          Number of TS_PTQ2_0 experts in twinplane mode (default: 206)\n"
++        "  --K N               Active experts per token (default: 8)\n"
++        "  --rdim N            Mid-rotation FWHT dim: 128, 256, or 512 (default: 512)\n"
++        "  --n-layers N        Trunk layers for scaling to full-model ms (default: 40)\n"
++        "  --V N               Vocabulary size for head bench (default: 248320)\n"
++        "  --shortlist-k N     T1 shortlist rescore rows (default: 2048)\n"
++        "  --warmup N          Warmup graph computes (default: 16)\n"
++        "  --iters N           Timed graph computes per burst (default: 64)\n"
++        "  --bursts N          Number of bursts for median timing (default: 5)\n"
++        "  --cold-sets N       Number of rotated cold-L2 routing sets (default: 16)\n"
++        "  --threads N         CPU thread count when using CPU backend\n"
++        "  --bench-head        Enable output head benchmark (default: on)\n"
++        "  --no-bench-head     Skip output head benchmark\n"
++        "  --verify            Run exact FP32 reference parity check before timing\n"
++        "  --smoke             Fast small-shape parity + timing smoke run (for ctest)\n"
++        "  --json-out PATH     Write structured benchmark JSON to PATH\n"
++        "  --help              Show this help\n",
++        argv0);
++}
++
++static bool parse_i64(const char * s, int64_t & out) {
++    if (!s || s[0] == '\0') {
++        return false;
++    }
++    try {
++        size_t pos = 0;
++        const long long v = std::stoll(s, &pos, 10);
++        if (pos != std::strlen(s)) {
++            return false;
++        }
++        out = (int64_t)v;
++        return true;
++    } catch (...) {
++        return false;
++    }
++}
++
++static bool parse_i32(const char * s, int & out) {
++    int64_t v = 0;
++    if (!parse_i64(s, v) || v < INT32_MIN || v > INT32_MAX) {
++        return false;
++    }
++    out = (int)v;
++    return true;
++}
++
++static bool parse_args(int argc, char ** argv, BenchConfig & cfg, bool quiet = false) {
++    bool explicit_head = false;
++    auto errf = [&](const char * fmt, auto && ... args) {
++        if (!quiet) {
++            fprintf(stderr, fmt, args...);
++        }
++    };
++    for (int i = 1; i < argc; ++i) {
++        const std::string arg = argv[i];
++        auto need_val = [&](const char * name) -> const char * {
++            if (i + 1 >= argc) {
++                errf("Missing value for %s\n", name);
++                return nullptr;
++            }
++            return argv[++i];
++        };
++        auto need_i64 = [&](const char * name, int64_t & dst) -> bool {
++            const char * v = need_val(name);
++            if (!v) return false;
++            if (!parse_i64(v, dst)) {
++                errf("Invalid integer for %s: '%s'\n", name, v);
++                return false;
++            }
++            return true;
++        };
++        auto need_i32 = [&](const char * name, int & dst) -> bool {
++            const char * v = need_val(name);
++            if (!v) return false;
++            if (!parse_i32(v, dst)) {
++                errf("Invalid integer for %s: '%s'\n", name, v);
++                return false;
++            }
++            return true;
++        };
++        if (arg == "--help" || arg == "-h") {
++            print_usage(argv[0]);
++            std::exit(0);
++        } else if (arg == "--device") {
++            const char * v = need_val("--device"); if (!v) return false;
++            cfg.device_filter = v;
++        } else if (arg == "--gear-mode") {
++            const char * v = need_val("--gear-mode"); if (!v) return false;
++            cfg.gear_mode = v;
++        } else if (arg == "--routing") {
++            const char * v = need_val("--routing"); if (!v) return false;
++            cfg.routing_mode = v;
++        } else if (arg == "--json-out") {
++            const char * v = need_val("--json-out"); if (!v) return false;
++            cfg.json_out = v;
++        } else if (arg == "--D") {
++            if (!need_i64("--D", cfg.D)) return false;
++        } else if (arg == "--I") {
++            if (!need_i64("--I", cfg.I)) return false;
++        } else if (arg == "--E") {
++            if (!need_i64("--E", cfg.E)) return false;
++        } else if (arg == "--e-ptq2") {
++            if (!need_i64("--e-ptq2", cfg.E_ptq2)) return false;
++        } else if (arg == "--K") {
++            if (!need_i64("--K", cfg.K)) return false;
++        } else if (arg == "--rdim") {
++            if (!need_i64("--rdim", cfg.rdim)) return false;
++        } else if (arg == "--n-layers") {
++            if (!need_i64("--n-layers", cfg.n_layers)) return false;
++        } else if (arg == "--V") {
++            if (!need_i64("--V", cfg.V)) return false;
++        } else if (arg == "--shortlist-k") {
++            if (!need_i64("--shortlist-k", cfg.shortlist_k)) return false;
++        } else if (arg == "--m-min") {
++            if (!need_i64("--m-min", cfg.m_min)) return false;
++        } else if (arg == "--m-max") {
++            if (!need_i64("--m-max", cfg.m_max)) return false;
++        } else if (arg == "--warmup") {
++            if (!need_i32("--warmup", cfg.warmup)) return false;
++        } else if (arg == "--iters") {
++            if (!need_i32("--iters", cfg.iters)) return false;
++        } else if (arg == "--bursts") {
++            if (!need_i32("--bursts", cfg.bursts)) return false;
++        } else if (arg == "--cold-sets") {
++            if (!need_i32("--cold-sets", cfg.cold_sets)) return false;
++        } else if (arg == "--threads") {
++            if (!need_i32("--threads", cfg.n_threads)) return false;
++        } else if (arg == "--bench-head") {
++            cfg.bench_head = true;
++            explicit_head = true;
++        } else if (arg == "--no-bench-head") {
++            cfg.bench_head = false;
++            explicit_head = true;
++        } else if (arg == "--verify") {
++            cfg.verify = true;
++        } else if (arg == "--smoke") {
++            cfg.smoke     = true;
++            cfg.D         = 512;
++            cfg.I         = 256;
++            cfg.E         = 16;
++            cfg.E_ptq2    = 12;
++            cfg.K         = 4;
++            cfg.rdim      = 256;
++            cfg.V         = 1024;
++            cfg.shortlist_k = 64;
++            cfg.m_min     = 1;
++            cfg.m_max     = 4;
++            cfg.warmup    = 2;
++            cfg.iters     = 4;
++            cfg.bursts    = 3;
++            cfg.cold_sets = 4;
++            cfg.verify    = true;
++            if (!explicit_head) {
++                cfg.bench_head = true;
++            }
++        } else {
++            errf("Unknown argument: %s\n", arg.c_str());
++            return false;
++        }
++    }
++
++    if (cfg.gear_mode != "twinplane" && cfg.gear_mode != "ptq2" && cfg.gear_mode != "ptq1") {
++        errf("Invalid --gear-mode '%s' (expected twinplane|ptq2|ptq1)\n", cfg.gear_mode.c_str());
++        return false;
++    }
++    if (cfg.routing_mode != "all" && cfg.routing_mode != "disjoint" &&
++        cfg.routing_mode != "realistic" && cfg.routing_mode != "shared") {
++        errf("Invalid --routing '%s' (expected all|disjoint|realistic|shared)\n", cfg.routing_mode.c_str());
++        return false;
++    }
++    if (cfg.D <= 0 || (cfg.D % 256) != 0 || cfg.I <= 0 || (cfg.I % 256) != 0) {
++        errf("D (%lld) and I (%lld) must be positive multiples of 256\n",
++             (long long)cfg.D, (long long)cfg.I);
++        return false;
++    }
++    if (cfg.rdim != 128 && cfg.rdim != 256 && cfg.rdim != 512) {
++        errf("rdim (%lld) must be 128, 256, or 512\n", (long long)cfg.rdim);
++        return false;
++    }
++    if ((cfg.I % cfg.rdim) != 0) {
++        errf("I (%lld) must be divisible by rdim (%lld)\n",
++             (long long)cfg.I, (long long)cfg.rdim);
++        return false;
++    }
++    if (cfg.E <= 0 || cfg.E > 4094 || cfg.K <= 0 || cfg.K > cfg.E) {
++        errf("Invalid E=%lld K=%lld (expected 1 <= K <= E <= 4094 for I16 exp_map)\n",
++             (long long)cfg.E, (long long)cfg.K);
++        return false;
++    }
++    if (cfg.E_ptq2 < 0) {
++        errf("Invalid --e-ptq2=%lld (must be >= 0)\n", (long long)cfg.E_ptq2);
++        return false;
++    }
++    if (cfg.n_layers <= 0) {
++        errf("Invalid --n-layers=%lld (must be > 0)\n", (long long)cfg.n_layers);
++        return false;
++    }
++    if (cfg.n_threads < 0) {
++        errf("Invalid --threads=%d (must be >= 0)\n", cfg.n_threads);
++        return false;
++    }
++    if (cfg.m_min < 1 || cfg.m_max < cfg.m_min || cfg.m_max > 64) {
++        errf("Invalid M range [%lld, %lld]\n", (long long)cfg.m_min, (long long)cfg.m_max);
++        return false;
++    }
++    if (cfg.warmup < 0 || cfg.iters < 1 || cfg.bursts < 1 || cfg.cold_sets < 1) {
++        errf("Invalid timing counts (warmup=%d, iters=%d, bursts=%d, cold_sets=%d)\n",
++             cfg.warmup, cfg.iters, cfg.bursts, cfg.cold_sets);
++        return false;
++    }
++    if (cfg.bench_head && (cfg.V <= 0 || cfg.shortlist_k <= 0 || cfg.shortlist_k > cfg.V)) {
++        errf("Invalid head dims V=%lld shortlist_k=%lld\n",
++             (long long)cfg.V, (long long)cfg.shortlist_k);
++        return false;
++    }
++    return true;
++}
++
++static ggml_backend_dev_t select_device(const std::string & filter) {
++    ggml_backend_load_all();
++    const size_t n_dev = ggml_backend_dev_count();
++    if (n_dev == 0) {
++        return nullptr;
++    }
++
++    if (!filter.empty()) {
++        for (size_t i = 0; i < n_dev; ++i) {
++            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++            const char * name = ggml_backend_dev_name(dev);
++            const char * desc = ggml_backend_dev_description(dev);
++            if ((name && std::string(name).find(filter) != std::string::npos) ||
++                (desc && std::string(desc).find(filter) != std::string::npos)) {
++                return dev;
++            }
++        }
++        fprintf(stderr, "No device matched filter '%s'. Available devices:\n", filter.c_str());
++        for (size_t i = 0; i < n_dev; ++i) {
++            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++            fprintf(stderr, "  [%zu] %s (%s)\n", i, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
++        }
++        return nullptr;
++    }
++
++    // Default: prefer first GPU device (CUDA/Metal/Vulkan), else fall back to CPU
++    for (size_t i = 0; i < n_dev; ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        const auto dt = ggml_backend_dev_type(dev);
++        if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            return dev;
++        }
++    }
++    return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++}
++
++// Fast realistic quantized tensor synthesis: quantizes a pool of `pool_rows` distinct random
++// float rows using the exact reference encoder, then tiles across all `n_rows` while giving
++// each expert/row group a deterministic scale factor so no two experts share identical bytes.
++static std::vector<uint8_t> synth_quant_matrix(
++        enum ggml_type wtype, int64_t ncols, int64_t n_rows, uint32_t seed) {
++    const size_t row_bytes = ggml_row_size(wtype, ncols);
++    std::vector<uint8_t> out((size_t)n_rows * row_bytes);
++
++    const int64_t pool_rows = std::min<int64_t>(n_rows, 64);
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> ndist(0.0f, 0.35f);
++    std::vector<float> frow((size_t)ncols);
++    std::vector<uint8_t> pool((size_t)pool_rows * row_bytes);
++
++    const ggml_type_traits * traits = ggml_get_type_traits(wtype);
++    for (int64_t r = 0; r < pool_rows; ++r) {
++        for (int64_t c = 0; c < ncols; ++c) {
++            frow[(size_t)c] = ndist(rng);
++        }
++        traits->from_float_ref(frow.data(), pool.data() + (size_t)r * row_bytes, ncols);
++    }
++
++    for (int64_t r = 0; r < n_rows; ++r) {
++        const int64_t src_r = (r * 7 + (r / pool_rows) * 13) % pool_rows;
++        std::memcpy(out.data() + (size_t)r * row_bytes,
++                    pool.data() + (size_t)src_r * row_bytes,
++                    row_bytes);
++    }
++    return out;
++}
++
++static std::vector<uint16_t> synth_bf16_matrix(int64_t ncols, int64_t n_rows, uint32_t seed) {
++    const int64_t pool_rows = std::min<int64_t>(n_rows, 64);
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> ndist(0.0f, 0.04f);
++
++    std::vector<uint16_t> pool((size_t)pool_rows * (size_t)ncols);
++    for (int64_t i = 0; i < pool_rows * ncols; ++i) {
++        ggml_bf16_t b = ggml_fp32_to_bf16(ndist(rng));
++        pool[(size_t)i] = b.bits;
++    }
++
++    std::vector<uint16_t> out((size_t)n_rows * (size_t)ncols);
++    for (int64_t r = 0; r < n_rows; ++r) {
++        const int64_t src_r = (r * 11 + (r / pool_rows) * 5) % pool_rows;
++        std::memcpy(out.data() + (size_t)r * (size_t)ncols,
++                    pool.data() + (size_t)src_r * (size_t)ncols,
++                    (size_t)ncols * sizeof(uint16_t));
++    }
++    return out;
++}
++
++static void compute_routing_stats(
++        RoutingSet & rs, int64_t K, int64_t M, const std::vector<int> & exp_gear) {
++    std::set<int32_t> uniq;
++    rs.slot_ptq1 = 0;
++    rs.slot_ptq2 = 0;
++    for (int64_t i = 0; i < K * M; ++i) {
++        const int32_t e = rs.sel[(size_t)i];
++        uniq.insert(e);
++        if (exp_gear[(size_t)e] == 2) {
++            rs.slot_ptq2++;
++        } else {
++            rs.slot_ptq1++;
++        }
++    }
++    rs.distinct_exps = (int64_t)uniq.size();
++    rs.distinct_ptq2 = 0;
++    rs.distinct_ptq1 = 0;
++    for (int32_t e : uniq) {
++        if (exp_gear[(size_t)e] == 2) {
++            rs.distinct_ptq2++;
++        } else {
++            rs.distinct_ptq1++;
++        }
++    }
++}
++
++// Generates `n_sets` cold-L2 rotated routing tables for batch size M under `mode`:
++//   - disjoint:  0% overlap across tokens (U(M) = min(E, M*K))
++//   - realistic: Zipf active working set (~37.5% of E, matching Qwen4's ~90/256 active experts
++//                per 512-tok chunk) + ~40% consecutive-token expert persistence, preserving
++//                realistic ~90% PTQ2 / ~10% PTQ1 selection in twinplane mode while shifting
++//                working sets across the full expert table to keep L2 cold between iterations.
++//   - shared:    100% identical top-K across all M tokens (U(M) = K), rotated across sets.
++static std::vector<RoutingSet> make_routing_sets(
++        const std::string & mode,
++        int64_t E, int64_t E_ptq2, int64_t K, int64_t M,
++        int n_sets, const std::vector<int> & exp_gear, uint32_t seed) {
++    std::vector<RoutingSet> sets((size_t)n_sets);
++    std::mt19937 rng(seed);
++
++    const int64_t active_ws = std::min<int64_t>(E, std::max<int64_t>(K * 2, (E * 3) / 8));
++    // Precompute Zipf CDF over [0, active_ws)
++    std::vector<double> zipf_cdf((size_t)active_ws);
++    double zsum = 0.0;
++    for (int64_t r = 0; r < active_ws; ++r) {
++        zsum += 1.0 / std::pow((double)(r + 1), 0.90);
++        zipf_cdf[(size_t)r] = zsum;
++    }
++    for (double & v : zipf_cdf) v /= zsum;
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++
++    auto draw_zipf_rank = [&]() -> int64_t {
++        const double u = u01(rng);
++        auto it = std::lower_bound(zipf_cdf.begin(), zipf_cdf.end(), u);
++        int64_t r = (int64_t)(it - zipf_cdf.begin());
++        return std::min(r, active_ws - 1);
++    };
++
++    for (int s = 0; s < n_sets; ++s) {
++        RoutingSet & rs = sets[(size_t)s];
++        rs.sel.resize((size_t)(K * M));
++        rs.wgts.resize((size_t)(K * M));
++
++        const int64_t stride_e = std::max<int64_t>(1, E / std::max(1, n_sets));
++        const int64_t base_e   = ((int64_t)s * stride_e) % E;
++
++        if (mode == "disjoint") {
++            for (int64_t t = 0; t < M; ++t) {
++                for (int64_t k = 0; k < K; ++k) {
++                    rs.sel[(size_t)(t * K + k)] = (int32_t)((base_e + t * K + k) % E);
++                }
++            }
++        } else if (mode == "shared") {
++            for (int64_t t = 0; t < M; ++t) {
++                for (int64_t k = 0; k < K; ++k) {
++                    // In twinplane mode, keep shared routing mostly inside PTQ2 when E_ptq2 >= K
++                    if (E_ptq2 >= K) {
++                        const int64_t base2 = ((int64_t)s * std::max<int64_t>(1, E_ptq2 / std::max(1, n_sets))) % E_ptq2;
++                        rs.sel[(size_t)(t * K + k)] = (int32_t)((base2 + k) % E_ptq2);
++                    } else {
++                        rs.sel[(size_t)(t * K + k)] = (int32_t)((base_e + k) % E);
++                    }
++                }
++            }
++        } else {
++            // realistic: build a set-specific working-set permutation of `active_ws` strictly distinct
++            // expert IDs that covers the full expert table across the n_sets cold sets while keeping
++            // ~90% of hot ranks in PTQ2 (when mixed).
++            std::vector<int32_t> ws_map;
++            ws_map.reserve((size_t)active_ws);
++            const int64_t E_ptq1 = E - E_ptq2;
++            const int64_t base2  = (E_ptq2 > 0) ? (((int64_t)s * std::max<int64_t>(1, E_ptq2 / std::max(1, n_sets))) % E_ptq2) : 0;
++            const int64_t base1  = (E_ptq1 > 0) ? (((int64_t)s * std::max<int64_t>(1, E_ptq1 / std::max(1, n_sets))) % E_ptq1) : 0;
++            int64_t c2 = 0, c1 = 0;
++            for (int64_t r = 0; r < active_ws; ++r) {
++                const bool can_ptq1 = (c1 < E_ptq1);
++                const bool can_ptq2 = (c2 < E_ptq2);
++                const bool want_ptq1 = can_ptq1 && (!can_ptq2 || ((r % 10) == 9) || (r == active_ws - 1 && c1 == 0));
++                if (want_ptq1) {
++                    ws_map.push_back((int32_t)(E_ptq2 + ((base1 + c1) % E_ptq1)));
++                    c1++;
++                } else if (can_ptq2) {
++                    ws_map.push_back((int32_t)((base2 + c2) % E_ptq2));
++                    c2++;
++                }
++            }
++
++            std::vector<int32_t> prev_tok;
++            for (int64_t t = 0; t < M; ++t) {
++                std::vector<int32_t> cur_tok;
++                cur_tok.reserve((size_t)K);
++                std::set<int32_t> used;
++
++                // Temporal persistence: carry over ~40% of previous token's top experts
++                if (t > 0) {
++                    for (int32_t pe : prev_tok) {
++                        if ((int64_t)cur_tok.size() >= K) break;
++                        if (u01(rng) < 0.40 && used.insert(pe).second) {
++                            cur_tok.push_back(pe);
++                        }
++                    }
++                }
++                // Fill remaining slots from Zipf distribution over active working set
++                int guard = 0;
++                while ((int64_t)cur_tok.size() < K) {
++                    int64_t r = (guard++ < 256) ? draw_zipf_rank() : (guard % active_ws);
++                    int32_t e = ws_map[(size_t)r];
++                    if (used.insert(e).second) {
++                        cur_tok.push_back(e);
++                    }
++                }
++                for (int64_t k = 0; k < K; ++k) {
++                    rs.sel[(size_t)(t * K + k)] = cur_tok[(size_t)k];
++                }
++                prev_tok = std::move(cur_tok);
++            }
++        }
++
++        // Normalized softmax-like routing weights
++        for (int64_t t = 0; t < M; ++t) {
++            float wsum = 0.0f;
++            for (int64_t k = 0; k < K; ++k) {
++                const float w = 1.0f / (float)(k + 2);
++                rs.wgts[(size_t)(t * K + k)] = w;
++                wsum += w;
++            }
++            for (int64_t k = 0; k < K; ++k) {
++                rs.wgts[(size_t)(t * K + k)] /= wsum;
++            }
++        }
++        compute_routing_stats(rs, K, M, exp_gear);
++    }
++
++    return sets;
++}
++
++// ggml-cuda requires 2 calls per distinct cgraph to complete CUDA graph warmup & capture
++// (call 1 records/resets node properties; call 2 captures & instantiates cudaGraphExec_t).
++// Ensure every rotated graph in `graphs` receives at least 2 warmup calls before timed bursts.
++static int effective_warmup_iters(int warmup, size_t n_graphs) {
++    if (warmup <= 0 || n_graphs == 0) {
++        return 0;
++    }
++    return std::max<int>(warmup, 2 * (int)n_graphs);
++}
++
++// Runs `bursts` independent bursts of `iters` back-to-back computes (cycling through graphs[]),
++// returning the median per-iteration time in microseconds.
++static double time_graphs_median_us(
++        ggml_backend_t backend,
++        const std::vector<ggml_cgraph *> & graphs,
++        int warmup, int iters, int bursts) {
++    const size_t n_g = graphs.size();
++    const int eff_warmup = effective_warmup_iters(warmup, n_g);
++    for (int w = 0; w < eff_warmup; ++w) {
++        if (ggml_backend_graph_compute(backend, graphs[(size_t)w % n_g]) != GGML_STATUS_SUCCESS) {
++            return -1.0;
++        }
++    }
++    ggml_backend_synchronize(backend);
++
++    std::vector<double> burst_us((size_t)bursts);
++    for (int b = 0; b < bursts; ++b) {
++        ggml_backend_synchronize(backend);
++        const double t0 = now_us();
++        for (int it = 0; it < iters; ++it) {
++            if (ggml_backend_graph_compute(backend, graphs[(size_t)(b * iters + it) % n_g]) != GGML_STATUS_SUCCESS) {
++                return -1.0;
++            }
++        }
++        ggml_backend_synchronize(backend);
++        const double t1 = now_us();
++        burst_us[(size_t)b] = (t1 - t0) / (double)iters;
++    }
++
++    std::sort(burst_us.begin(), burst_us.end());
++    return burst_us[(size_t)bursts / 2];
++}
++
++// Exact FP32 reference verification for a single MoE graph (set 0)
++static bool verify_moe_output_ref(
++        const BenchConfig & cfg,
++        int64_t M,
++        const std::vector<uint8_t> & gu_ptq1_q,
++        const std::vector<uint8_t> & gu_ptq2_q,
++        const std::vector<uint8_t> & dn_ptq1_q,
++        const std::vector<uint8_t> & dn_ptq2_q,
++        const std::vector<int16_t> & exp_map,
++        const std::vector<float>   & x_host,
++        const std::vector<float>   & signs_host,
++        const RoutingSet           & rs,
++        const std::vector<float>   & got_out) {
++    const int64_t D = cfg.D;
++    const int64_t I = cfg.I;
++    const int64_t E = cfg.E;
++    const int64_t K = cfg.K;
++    const int64_t rdim = cfg.rdim;
++    const float rscale = 1.0f / std::sqrt((float)rdim);
++
++    const ggml_type_traits * tr1 = ggml_get_type_traits(GGML_TYPE_TS_PTQ1_0);
++    const ggml_type_traits * tr2 = ggml_get_type_traits(GGML_TYPE_TS_PTQ2_0);
++    const size_t gu_rb1 = ggml_row_size(GGML_TYPE_TS_PTQ1_0, D);
++    const size_t gu_rb2 = ggml_row_size(GGML_TYPE_TS_PTQ2_0, D);
++    const size_t dn_rb1 = ggml_row_size(GGML_TYPE_TS_PTQ1_0, I);
++    const size_t dn_rb2 = ggml_row_size(GGML_TYPE_TS_PTQ2_0, I);
++
++    std::vector<float> ref_out((size_t)(D * M), 0.0f);
++    std::vector<float> row_f((size_t)std::max(D, I));
++    std::vector<float> gu_tmp((size_t)(2 * I));
++    std::vector<float> mid_tmp((size_t)I);
++    std::vector<float> fwht_buf((size_t)rdim);
++
++    for (int64_t t = 0; t < M; ++t) {
++        const float * xt = x_host.data() + (size_t)t * (size_t)D;
++        for (int64_t slot = 0; slot < K; ++slot) {
++            const int32_t e = rs.sel[(size_t)(t * K + slot)];
++            const float rw  = rs.wgts[(size_t)(t * K + slot)];
++
++            const int16_t c0 = exp_map[(size_t)e];
++            const int gid0 = (c0 >> 12) & 0x7;
++            const int loc0 = c0 & 0xFFF;
++            const uint8_t * gu_base = (gid0 == 1)
++                ? (gu_ptq2_q.data() + (size_t)loc0 * (size_t)(2 * I) * gu_rb2)
++                : (gu_ptq1_q.data() + (size_t)loc0 * (size_t)(2 * I) * gu_rb1);
++            const size_t gu_rb = (gid0 == 1) ? gu_rb2 : gu_rb1;
++            const ggml_type_traits * tr_gu = (gid0 == 1) ? tr2 : tr1;
++
++            for (int64_t r = 0; r < 2 * I; ++r) {
++                tr_gu->to_float(gu_base + (size_t)r * gu_rb, row_f.data(), D);
++                double acc = 0.0;
++                for (int64_t c = 0; c < D; ++c) {
++                    acc += (double)row_f[(size_t)c] * (double)xt[c];
++                }
++                gu_tmp[(size_t)r] = (float)acc;
++            }
++
++            // SwiGLU + signs + FWHT(rdim)
++            for (int64_t blk = 0; blk < I / rdim; ++blk) {
++                for (int64_t j = 0; j < rdim; ++j) {
++                    const float g = gu_tmp[(size_t)(blk * rdim + j)];
++                    const float u = gu_tmp[(size_t)(I + blk * rdim + j)];
++                    const float sg = g / (1.0f + std::exp(-g));
++                    fwht_buf[(size_t)j] = (sg * u) * signs_host[(size_t)j];
++                }
++                for (int64_t len = 1; len < rdim; len <<= 1) {
++                    for (int64_t i = 0; i < rdim; i += 2 * len) {
++                        for (int64_t j = 0; j < len; ++j) {
++                            const float a = fwht_buf[(size_t)(i + j)];
++                            const float b = fwht_buf[(size_t)(i + j + len)];
++                            fwht_buf[(size_t)(i + j)]       = a + b;
++                            fwht_buf[(size_t)(i + j + len)] = a - b;
++                        }
++                    }
++                }
++                for (int64_t j = 0; j < rdim; ++j) {
++                    mid_tmp[(size_t)(blk * rdim + j)] = fwht_buf[(size_t)j] * rscale;
++                }
++            }
++
++            const int16_t c1 = exp_map[(size_t)(E + e)];
++            const int gid1 = (c1 >> 12) & 0x7;
++            const int loc1 = c1 & 0xFFF;
++            const uint8_t * dn_base = (gid1 == 1)
++                ? (dn_ptq2_q.data() + (size_t)loc1 * (size_t)D * dn_rb2)
++                : (dn_ptq1_q.data() + (size_t)loc1 * (size_t)D * dn_rb1);
++            const size_t dn_rb = (gid1 == 1) ? dn_rb2 : dn_rb1;
++            const ggml_type_traits * tr_dn = (gid1 == 1) ? tr2 : tr1;
++
++            for (int64_t r = 0; r < D; ++r) {
++                tr_dn->to_float(dn_base + (size_t)r * dn_rb, row_f.data(), I);
++                double acc = 0.0;
++                for (int64_t c = 0; c < I; ++c) {
++                    acc += (double)row_f[(size_t)c] * (double)mid_tmp[(size_t)c];
++                }
++                ref_out[(size_t)(t * D + r)] += rw * (float)acc;
++            }
++        }
++    }
++
++    double err2 = 0.0;
++    double ref2 = 0.0;
++    double max_abs = 0.0;
++    for (size_t i = 0; i < ref_out.size(); ++i) {
++        if (!std::isfinite(got_out[i])) {
++            fprintf(stderr, "[VERIFY FAIL] non-finite MoE output at index %zu (M=%lld)\n", i, (long long)M);
++            return false;
++        }
++        const double d = (double)got_out[i] - (double)ref_out[i];
++        err2 += d * d;
++        ref2 += (double)ref_out[i] * (double)ref_out[i];
++        max_abs = std::max(max_abs, std::fabs(d));
++    }
++    const double rel_l2 = std::sqrt(err2 / (ref2 + 1e-12));
++    printf("  [VERIFY] MoE M=%lld: rel_l2=%.3e max_abs=%.3e (ref_norm=%.3f)\n",
++           (long long)M, rel_l2, max_abs, std::sqrt(ref2));
++    if (rel_l2 > 2e-3) {
++        fprintf(stderr, "[VERIFY FAIL] MoE M=%lld rel_l2=%.3e > 2e-3\n", (long long)M, rel_l2);
++        return false;
++    }
++    return true;
++}
++
++static int run_moe_bench(
++        ggml_backend_t backend,
++        const BenchConfig & cfg,
++        std::vector<MoeRowResult> & results_out) {
++    const int64_t D = cfg.D;
++    const int64_t I = cfg.I;
++    const int64_t E = cfg.E;
++    const int64_t K = cfg.K;
++
++    int64_t e_ptq2 = 0;
++    int64_t e_ptq1 = 0;
++    if (cfg.gear_mode == "twinplane") {
++        e_ptq2 = std::min(E, std::max<int64_t>(0, cfg.E_ptq2));
++        e_ptq1 = E - e_ptq2;
++    } else if (cfg.gear_mode == "ptq2") {
++        e_ptq2 = E;
++        e_ptq1 = 0;
++    } else {
++        e_ptq2 = 0;
++        e_ptq1 = E;
++    }
++
++    const int32_t gid_ptq1 = 0;
++    const int32_t gid_ptq2 = 1;
++    const int32_t gid_lm16 = 2;
++
++    std::vector<int> exp_gear((size_t)E, 1);
++    std::vector<int16_t> exp_map((size_t)(2 * E), 0);
++    for (int64_t e = 0; e < E; ++e) {
++        if (e < e_ptq2) {
++            exp_gear[(size_t)e] = 2;
++            const int16_t code = (int16_t)((gid_ptq2 << 12) | (int)e);
++            exp_map[(size_t)e]     = code;
++            exp_map[(size_t)(E + e)] = code;
++        } else {
++            exp_gear[(size_t)e] = 1;
++            const int16_t code = (int16_t)((gid_ptq1 << 12) | (int)(e - e_ptq2));
++            exp_map[(size_t)e]     = code;
++            exp_map[(size_t)(E + e)] = code;
++        }
++    }
++
++    const double bytes_ptq1_exp = (double)(2 * I) * (double)ggml_row_size(GGML_TYPE_TS_PTQ1_0, D) +
++                                  (double)D       * (double)ggml_row_size(GGML_TYPE_TS_PTQ1_0, I);
++    const double bytes_ptq2_exp = (double)(2 * I) * (double)ggml_row_size(GGML_TYPE_TS_PTQ2_0, D) +
++                                  (double)D       * (double)ggml_row_size(GGML_TYPE_TS_PTQ2_0, I);
++    const double layer_mb = ((double)e_ptq1 * bytes_ptq1_exp + (double)e_ptq2 * bytes_ptq2_exp) / (1024.0 * 1024.0);
++
++    printf("\n=== MoE Expert Bench (gear=%s: %lld PTQ2 + %lld PTQ1 = %.1f MiB/layer; D=%lld I=%lld K=%lld rdim=%lld) ===\n",
++           cfg.gear_mode.c_str(), (long long)e_ptq2, (long long)e_ptq1, layer_mb,
++           (long long)D, (long long)I, (long long)K, (long long)cfg.rdim);
++
++    // Synthesize quantized expert weights once and upload to backend
++    std::vector<uint8_t> gu_ptq1_q, dn_ptq1_q, gu_ptq2_q, dn_ptq2_q;
++    if (e_ptq1 > 0) {
++        gu_ptq1_q = synth_quant_matrix(GGML_TYPE_TS_PTQ1_0, D, e_ptq1 * 2 * I, 101u);
++        dn_ptq1_q = synth_quant_matrix(GGML_TYPE_TS_PTQ1_0, I, e_ptq1 * D,     102u);
++    }
++    if (e_ptq2 > 0) {
++        gu_ptq2_q = synth_quant_matrix(GGML_TYPE_TS_PTQ2_0, D, e_ptq2 * 2 * I, 201u);
++        dn_ptq2_q = synth_quant_matrix(GGML_TYPE_TS_PTQ2_0, I, e_ptq2 * D,     202u);
++    }
++
++    std::vector<float> signs_host((size_t)cfg.rdim);
++    for (int64_t i = 0; i < cfg.rdim; ++i) {
++        signs_host[(size_t)i] = ((i * 13 + 5) & 1) ? -1.0f : 1.0f;
++    }
++
++    const size_t wctx_sz = ggml_tensor_overhead() * 16;
++    ggml_init_params wip { wctx_sz, nullptr, true };
++    ggml_context * wctx = ggml_init(wip);
++    ggml_tensor * w_gu_1 = (e_ptq1 > 0) ? ggml_new_tensor_3d(wctx, GGML_TYPE_TS_PTQ1_0, D, 2 * I, e_ptq1) : nullptr;
++    ggml_tensor * w_gu_2 = (e_ptq2 > 0) ? ggml_new_tensor_3d(wctx, GGML_TYPE_TS_PTQ2_0, D, 2 * I, e_ptq2) : nullptr;
++    ggml_tensor * w_dn_1 = (e_ptq1 > 0) ? ggml_new_tensor_3d(wctx, GGML_TYPE_TS_PTQ1_0, I, D,     e_ptq1) : nullptr;
++    ggml_tensor * w_dn_2 = (e_ptq2 > 0) ? ggml_new_tensor_3d(wctx, GGML_TYPE_TS_PTQ2_0, I, D,     e_ptq2) : nullptr;
++    ggml_tensor * t_map  = ggml_new_tensor_2d(wctx, GGML_TYPE_I16, E, 2);
++    ggml_tensor * t_sgn  = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, cfg.rdim);
++
++    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++    if (!wbuf) {
++        fprintf(stderr, "Failed to allocate MoE weight buffer (%.1f MiB)\n", layer_mb);
++        ggml_free(wctx);
++        return 1;
++    }
++
++    if (w_gu_1) ggml_backend_tensor_set(w_gu_1, gu_ptq1_q.data(), 0, gu_ptq1_q.size());
++    if (w_gu_2) ggml_backend_tensor_set(w_gu_2, gu_ptq2_q.data(), 0, gu_ptq2_q.size());
++    if (w_dn_1) ggml_backend_tensor_set(w_dn_1, dn_ptq1_q.data(), 0, dn_ptq1_q.size());
++    if (w_dn_2) ggml_backend_tensor_set(w_dn_2, dn_ptq2_q.data(), 0, dn_ptq2_q.size());
++    ggml_backend_tensor_set(t_map, exp_map.data(),    0, exp_map.size() * sizeof(int16_t));
++    ggml_backend_tensor_set(t_sgn, signs_host.data(), 0, signs_host.size() * sizeof(float));
++
++    std::vector<std::string> routings;
++    if (cfg.routing_mode == "all") {
++        routings = { "disjoint", "realistic", "shared" };
++    } else {
++        routings = { cfg.routing_mode };
++    }
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++
++    printf("%-10s %3s | %8s %8s %8s %8s | %8s | %6s %7s %7s | %8s %8s\n",
++           "routing", "M", "total_us", "gu_us", "sw_us", "dn_us", "40L_ms",
++           "U(M)", "uniq_MB", "slot_MB", "uGB/s", "sGB/s");
++    printf("----------------------------------------------------------------------------------------------------------------\n");
++
++    for (const std::string & rmode : routings) {
++        for (int64_t M = cfg.m_min; M <= cfg.m_max; ++M) {
++            const uint32_t rseed = 1000u + (uint32_t)M * 31u + (rmode == "realistic" ? 7u : (rmode == "shared" ? 13u : 0u));
++            const auto rsets = make_routing_sets(rmode, E, e_ptq2, K, M, cfg.cold_sets, exp_gear, rseed);
++
++            std::mt19937 xrng(4000u + (uint32_t)M);
++            std::normal_distribution<float> xdist(0.0f, 0.6f);
++            std::vector<float> x_host((size_t)(D * M));
++            for (float & v : x_host) v = xdist(xrng);
++
++            // Allocate per-set input tensors (sel, wgt) + shared x_in, and build 3 stage graphs per set
++            const int n_sets = cfg.cold_sets;
++            const size_t gctx_sz = ggml_tensor_overhead() * (size_t)(n_sets * 16 + 16) +
++                                   ggml_graph_overhead()  * (size_t)(n_sets * 4 + 4);
++            ggml_init_params gip { gctx_sz, nullptr, true };
++            ggml_context * gctx = ggml_init(gip);
++
++            ggml_tensor * t_x = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, D, 1, M);
++            std::vector<ggml_tensor *> t_sels((size_t)n_sets);
++            std::vector<ggml_tensor *> t_wgts((size_t)n_sets);
++            std::vector<ggml_tensor *> t_gus((size_t)n_sets);
++            std::vector<ggml_tensor *> t_mids((size_t)n_sets);
++            std::vector<ggml_tensor *> t_outs((size_t)n_sets);
++
++            std::vector<ggml_cgraph *> gf_full((size_t)n_sets);
++            std::vector<ggml_cgraph *> gf_gu((size_t)n_sets);
++            std::vector<ggml_cgraph *> gf_sw((size_t)n_sets);
++
++            for (int s = 0; s < n_sets; ++s) {
++                t_sels[(size_t)s] = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, K, M);
++                t_wgts[(size_t)s] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, K, M);
++
++                t_gus[(size_t)s]  = ggml_ts_moe_3gear_gate_up(
++                    gctx, w_gu_1, w_gu_2, nullptr, t_map, t_x, t_sels[(size_t)s],
++                    gid_ptq1, gid_ptq2, gid_lm16);
++                t_mids[(size_t)s] = ggml_ts_moe_3gear_swiglu_r256(gctx, t_gus[(size_t)s], t_sgn);
++                t_outs[(size_t)s] = ggml_ts_moe_3gear_down_reduce(
++                    gctx, w_dn_1, w_dn_2, nullptr, t_map, t_mids[(size_t)s],
++                    t_sels[(size_t)s], t_wgts[(size_t)s],
++                    gid_ptq1, gid_ptq2, gid_lm16);
++
++                if (s == 0) {
++                    if (!ggml_backend_dev_supports_op(dev, t_gus[0]) ||
++                        !ggml_backend_dev_supports_op(dev, t_mids[0]) ||
++                        !ggml_backend_dev_supports_op(dev, t_outs[0])) {
++                        fprintf(stderr, "Device '%s' does not support GGML_OP_TS_MOE_3GEAR (PTQ, rdim=%lld)\n",
++                                ggml_backend_dev_name(dev), (long long)cfg.rdim);
++                        ggml_free(gctx);
++                        ggml_backend_buffer_free(wbuf);
++                        ggml_free(wctx);
++                        return 1;
++                    }
++                }
++
++                gf_full[(size_t)s] = ggml_new_graph(gctx);
++                ggml_build_forward_expand(gf_full[(size_t)s], t_outs[(size_t)s]);
++
++                gf_gu[(size_t)s] = ggml_new_graph(gctx);
++                ggml_build_forward_expand(gf_gu[(size_t)s], t_gus[(size_t)s]);
++
++                gf_sw[(size_t)s] = ggml_new_graph(gctx);
++                ggml_build_forward_expand(gf_sw[(size_t)s], t_mids[(size_t)s]);
++            }
++
++            ggml_backend_buffer_t gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
++            if (!gbuf) {
++                fprintf(stderr, "Failed to allocate MoE graph scratch buffer (M=%lld)\n", (long long)M);
++                ggml_free(gctx);
++                ggml_backend_buffer_free(wbuf);
++                ggml_free(wctx);
++                return 1;
++            }
++
++            ggml_backend_tensor_set(t_x, x_host.data(), 0, x_host.size() * sizeof(float));
++            for (int s = 0; s < n_sets; ++s) {
++                ggml_backend_tensor_set(t_sels[(size_t)s], rsets[(size_t)s].sel.data(),
++                                        0, rsets[(size_t)s].sel.size() * sizeof(int32_t));
++                ggml_backend_tensor_set(t_wgts[(size_t)s], rsets[(size_t)s].wgts.data(),
++                                        0, rsets[(size_t)s].wgts.size() * sizeof(float));
++            }
++
++            // Optional exact FP32 reference check (runs once per routing at M==m_min and M==min(2, m_max)).
++            // Prefer a mixed-gear set when both PTQ2 and PTQ1 are present so both gears are verified.
++            if (cfg.verify && (M == cfg.m_min || M == std::min<int64_t>(2, cfg.m_max))) {
++                std::vector<int> verify_sets;
++                int mixed_s = -1;
++                int ptq1_s  = -1;
++                int ptq2_s  = -1;
++                for (int s = 0; s < n_sets; ++s) {
++                    const bool h1 = rsets[(size_t)s].distinct_ptq1 > 0;
++                    const bool h2 = rsets[(size_t)s].distinct_ptq2 > 0;
++                    if (h1 && h2 && mixed_s < 0) mixed_s = s;
++                    if (h1 && ptq1_s < 0) ptq1_s = s;
++                    if (h2 && ptq2_s < 0) ptq2_s = s;
++                }
++                if (e_ptq1 > 0 && e_ptq2 > 0) {
++                    if (mixed_s >= 0) {
++                        verify_sets.push_back(mixed_s);
++                    } else {
++                        if (ptq2_s >= 0) verify_sets.push_back(ptq2_s);
++                        if (ptq1_s >= 0 && ptq1_s != ptq2_s) verify_sets.push_back(ptq1_s);
++                    }
++                }
++                if (verify_sets.empty()) {
++                    verify_sets.push_back(0);
++                }
++                for (int vs : verify_sets) {
++                    if (ggml_backend_graph_compute(backend, gf_full[(size_t)vs]) != GGML_STATUS_SUCCESS) {
++                        fprintf(stderr, "MoE verify compute failed (M=%lld, set=%d)\n", (long long)M, vs);
++                        ggml_backend_buffer_free(gbuf);
++                        ggml_free(gctx);
++                        ggml_backend_buffer_free(wbuf);
++                        ggml_free(wctx);
++                        return 1;
++                    }
++                    ggml_backend_synchronize(backend);
++                    std::vector<float> got_out((size_t)(D * M));
++                    ggml_backend_tensor_get(t_outs[(size_t)vs], got_out.data(), 0, got_out.size() * sizeof(float));
++                    if (!verify_moe_output_ref(cfg, M, gu_ptq1_q, gu_ptq2_q, dn_ptq1_q, dn_ptq2_q,
++                                               exp_map, x_host, signs_host, rsets[(size_t)vs], got_out)) {
++                        ggml_backend_buffer_free(gbuf);
++                        ggml_free(gctx);
++                        ggml_backend_buffer_free(wbuf);
++                        ggml_free(wctx);
++                        return 1;
++                    }
++                }
++            }
++
++            // Time cumulative graphs:
++            //   1) gate_up only       -> gf_gu
++            //   2) gate_up + swiglu   -> gf_sw
++            //   3) full 3-op layer    -> gf_full
++            const double us_gu   = time_graphs_median_us(backend, gf_gu,   cfg.warmup, cfg.iters, cfg.bursts);
++            const double us_gusw = time_graphs_median_us(backend, gf_sw,   cfg.warmup, cfg.iters, cfg.bursts);
++            const double us_full = time_graphs_median_us(backend, gf_full, cfg.warmup, cfg.iters, cfg.bursts);
++            if (us_gu < 0.0 || us_gusw < 0.0 || us_full < 0.0) {
++                fprintf(stderr, "MoE graph compute failed during timing (routing=%s, M=%lld)\n",
++                        rmode.c_str(), (long long)M);
++                ggml_backend_buffer_free(gbuf);
++                ggml_free(gctx);
++                ggml_backend_buffer_free(wbuf);
++                ggml_free(wctx);
++                return 1;
++            }
++
++            const double us_sw = std::max(0.0, us_gusw - us_gu);
++            const double us_dn = std::max(0.0, us_full - us_gusw);
++
++            // Average routing statistics across the cold sets
++            double sum_u = 0.0, sum_u2 = 0.0, sum_u1 = 0.0, sum_s2 = 0.0, sum_s1 = 0.0;
++            for (const auto & rs : rsets) {
++                sum_u  += (double)rs.distinct_exps;
++                sum_u2 += (double)rs.distinct_ptq2;
++                sum_u1 += (double)rs.distinct_ptq1;
++                sum_s2 += (double)rs.slot_ptq2;
++                sum_s1 += (double)rs.slot_ptq1;
++            }
++            const double inv_s = 1.0 / (double)n_sets;
++
++            MoeRowResult row;
++            row.routing           = rmode;
++            row.M                 = M;
++            row.total_us          = us_full;
++            row.gate_up_us        = us_gu;
++            row.swiglu_us         = us_sw;
++            row.down_us           = us_dn;
++            row.total_40l_ms      = us_full * (double)cfg.n_layers * 1e-3;
++            row.avg_distinct_exps = sum_u  * inv_s;
++            row.avg_distinct_ptq2 = sum_u2 * inv_s;
++            row.avg_distinct_ptq1 = sum_u1 * inv_s;
++            row.avg_slot_ptq2     = sum_s2 * inv_s;
++            row.avg_slot_ptq1     = sum_s1 * inv_s;
++
++            const double unique_bytes = row.avg_distinct_ptq2 * bytes_ptq2_exp +
++                                        row.avg_distinct_ptq1 * bytes_ptq1_exp;
++            const double slot_bytes   = row.avg_slot_ptq2 * bytes_ptq2_exp +
++                                        row.avg_slot_ptq1 * bytes_ptq1_exp;
++            row.unique_weight_mb = unique_bytes / (1024.0 * 1024.0);
++            row.slot_weight_mb   = slot_bytes   / (1024.0 * 1024.0);
++            row.eff_unique_gb_s  = (us_full > 0.0) ? (unique_bytes / (us_full * 1e3)) : 0.0;
++            row.eff_slot_gb_s    = (us_full > 0.0) ? (slot_bytes   / (us_full * 1e3)) : 0.0;
++
++            printf("%-10s %3lld | %8.1f %8.1f %8.1f %8.1f | %8.2f | %6.2f %7.2f %7.2f | %8.1f %8.1f\n",
++                   row.routing.c_str(), (long long)row.M,
++                   row.total_us, row.gate_up_us, row.swiglu_us, row.down_us,
++                   row.total_40l_ms,
++                   row.avg_distinct_exps, row.unique_weight_mb, row.slot_weight_mb,
++                   row.eff_unique_gb_s, row.eff_slot_gb_s);
++
++            results_out.push_back(row);
++
++            ggml_backend_buffer_free(gbuf);
++            ggml_free(gctx);
++        }
++    }
++
++    ggml_backend_buffer_free(wbuf);
++    ggml_free(wctx);
++    return 0;
++}
++
++static int run_head_bench(
++        ggml_backend_t backend,
++        const BenchConfig & cfg,
++        std::vector<HeadRowResult> & head_out) {
++    const int64_t D  = cfg.D;
++    const int64_t V  = cfg.V;
++    const int64_t Ks = cfg.shortlist_k;
++
++    const double bf16_mb    = (double)V  * (double)ggml_row_size(GGML_TYPE_BF16,      D) / (1024.0 * 1024.0);
++    const double ptq1_mb    = (double)V  * (double)ggml_row_size(GGML_TYPE_TS_PTQ1_0, D) / (1024.0 * 1024.0);
++    const double rescore_mb = (double)Ks * (double)ggml_row_size(GGML_TYPE_BF16,      D) / (1024.0 * 1024.0);
++
++    printf("\n=== Output Head Bench (D=%lld, V=%lld, shortlist_k=%lld | BF16=%.1f MiB, T1_PTQ1=%.1f MiB + rescore=%.2f MiB) ===\n",
++           (long long)D, (long long)V, (long long)Ks, bf16_mb, ptq1_mb, rescore_mb);
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++
++    auto bench_mm_one = [&](enum ggml_type wtype, int64_t N_rows, const void * w_data, size_t w_bytes,
++                            std::vector<double> & ms_per_m) -> bool {
++        const size_t wctx_sz = ggml_tensor_overhead() * 8;
++        ggml_init_params wip { wctx_sz, nullptr, true };
++        ggml_context * wctx = ggml_init(wip);
++        ggml_tensor * tw = ggml_new_tensor_2d(wctx, wtype, D, N_rows);
++
++        // Quick op-support check before allocating ~1 GiB
++        {
++            ggml_init_params pip { ggml_tensor_overhead() * 8, nullptr, true };
++            ggml_context * pctx = ggml_init(pip);
++            ggml_tensor * px = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, 1);
++            ggml_tensor * py = ggml_mul_mat(pctx, tw, px);
++            const bool supported = ggml_backend_dev_supports_op(dev, py);
++            ggml_free(pctx);
++            if (!supported) {
++                printf("  [SKIP] %s does not advertise MUL_MAT(%s)\n",
++                       ggml_backend_dev_name(dev), ggml_type_name(wtype));
++                ggml_free(wctx);
++                return false;
++            }
++        }
++
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
++        if (!wbuf) {
++            fprintf(stderr, "  [WARN] Failed to allocate %s [%lld x %lld] (%.1f MiB)\n",
++                    ggml_type_name(wtype), (long long)D, (long long)N_rows, (double)w_bytes / (1024.0 * 1024.0));
++            ggml_free(wctx);
++            return false;
++        }
++        ggml_backend_tensor_set(tw, w_data, 0, w_bytes);
++
++        const int head_warmup = std::max(2, cfg.warmup / 2);
++        const int head_iters  = std::max(4, cfg.iters / 2);
++
++        for (int64_t M = cfg.m_min; M <= cfg.m_max; ++M) {
++            const size_t gctx_sz = ggml_tensor_overhead() * 12 + ggml_graph_overhead() * 2;
++            ggml_init_params gip { gctx_sz, nullptr, true };
++            ggml_context * gctx = ggml_init(gip);
++
++            ggml_tensor * tx = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, D, M);
++            ggml_tensor * ty = ggml_mul_mat(gctx, tw, tx);
++            ggml_cgraph * gf = ggml_new_graph(gctx);
++            ggml_build_forward_expand(gf, ty);
++
++            ggml_backend_buffer_t gbuf = ggml_backend_alloc_ctx_tensors(gctx, backend);
++            if (!gbuf) {
++                ggml_free(gctx);
++                ggml_backend_buffer_free(wbuf);
++                ggml_free(wctx);
++                return false;
++            }
++
++            std::vector<float> x_host((size_t)(D * M), 0.125f);
++            ggml_backend_tensor_set(tx, x_host.data(), 0, x_host.size() * sizeof(float));
++
++            std::vector<ggml_cgraph *> gs = { gf };
++            const double us = time_graphs_median_us(backend, gs, head_warmup, head_iters, cfg.bursts);
++            ms_per_m[(size_t)(M - cfg.m_min)] = (us >= 0.0) ? (us * 1e-3) : -1.0;
++
++            ggml_backend_buffer_free(gbuf);
++            ggml_free(gctx);
++        }
++
++        ggml_backend_buffer_free(wbuf);
++        ggml_free(wctx);
++        return true;
++    };
++
++    const size_t n_m = (size_t)(cfg.m_max - cfg.m_min + 1);
++    std::vector<double> bf16_ms(n_m, -1.0);
++    std::vector<double> ptq1_ms(n_m, -1.0);
++    std::vector<double> resc_ms(n_m, -1.0);
++
++    // 1) Full BF16 head [D, V] (allocated & freed before next weight tensor to minimize peak VRAM)
++    {
++        auto w_bf16 = synth_bf16_matrix(D, V, 901u);
++        bench_mm_one(GGML_TYPE_BF16, V, w_bf16.data(), w_bf16.size() * sizeof(uint16_t), bf16_ms);
++    }
++    // 2) T1 plane-1 proxy [D, V] in TS_PTQ1_0
++    {
++        auto w_ptq1 = synth_quant_matrix(GGML_TYPE_TS_PTQ1_0, D, V, 902u);
++        bench_mm_one(GGML_TYPE_TS_PTQ1_0, V, w_ptq1.data(), w_ptq1.size(), ptq1_ms);
++    }
++    // 3) T1 exact BF16 rescore [D, shortlist_k]
++    {
++        auto w_resc = synth_bf16_matrix(D, Ks, 903u);
++        bench_mm_one(GGML_TYPE_BF16, Ks, w_resc.data(), w_resc.size() * sizeof(uint16_t), resc_ms);
++    }
++
++    printf("%3s | %9s %8s | %10s %8s | %10s | %10s\n",
++           "M", "bf16_ms", "bf16GB/s", "t1_ptq1_ms", "t1GB/s", "t1_resc_ms", "t1_mm_sum");
++    printf("-------------------------------------------------------------------------\n");
++
++    head_out.clear();
++    for (int64_t M = cfg.m_min; M <= cfg.m_max; ++M) {
++        const size_t idx = (size_t)(M - cfg.m_min);
++        HeadRowResult hr;
++        hr.M = M;
++        hr.bf16_ms            = bf16_ms[idx];
++        hr.t1_proxy_ptq1_ms   = ptq1_ms[idx];
++        hr.t1_rescore_bf16_ms = resc_ms[idx];
++        if (hr.t1_proxy_ptq1_ms >= 0.0 && hr.t1_rescore_bf16_ms >= 0.0) {
++            hr.t1_matmul_sum_ms = hr.t1_proxy_ptq1_ms + hr.t1_rescore_bf16_ms;
++        }
++        hr.bf16_mb     = bf16_mb;
++        hr.t1_proxy_mb = ptq1_mb;
++        hr.t1_rescore_mb = rescore_mb;
++        hr.bf16_gb_s     = (hr.bf16_ms > 0.0)          ? ((bf16_mb * 1024.0 * 1024.0) / (hr.bf16_ms * 1e6))          : 0.0;
++        hr.t1_proxy_gb_s = (hr.t1_proxy_ptq1_ms > 0.0) ? ((ptq1_mb * 1024.0 * 1024.0) / (hr.t1_proxy_ptq1_ms * 1e6)) : 0.0;
++
++        printf("%3lld | %9.3f %8.1f | %10.3f %8.1f | %10.3f | %10.3f\n",
++               (long long)hr.M,
++               hr.bf16_ms, hr.bf16_gb_s,
++               hr.t1_proxy_ptq1_ms, hr.t1_proxy_gb_s,
++               hr.t1_rescore_bf16_ms, hr.t1_matmul_sum_ms);
++        head_out.push_back(hr);
++    }
++
++    return 0;
++}
++
++static bool write_json_report(
++        const std::string & path,
++        const BenchConfig & cfg,
++        const std::string & dev_name,
++        const std::string & dev_desc,
++        const std::vector<MoeRowResult> & moe_rows,
++        const std::vector<HeadRowResult> & head_rows) {
++    std::ofstream f(path);
++    if (!f) {
++        fprintf(stderr, "Failed to open --json-out '%s' for writing\n", path.c_str());
++        return false;
++    }
++
++    f << "{\n";
++    f << "  \"schema_version\": 1,\n";
++    f << "  \"device\": {\n";
++    f << "    \"name\": \"" << json_escape(dev_name) << "\",\n";
++    f << "    \"description\": \"" << json_escape(dev_desc) << "\"\n";
++    f << "  },\n";
++    f << "  \"env\": {\n";
++    f << "    \"TRITSPEED_TQ2_GROUPED_MIN_T\": \"" << json_escape(env_or("TRITSPEED_TQ2_GROUPED_MIN_T", "default(2)")) << "\",\n";
++    f << "    \"TRITSPEED_CUDA_PTQ_MOE_MMV_MAX_T\": \"" << json_escape(env_or("TRITSPEED_CUDA_PTQ_MOE_MMV_MAX_T", "default(8)")) << "\",\n";
++    f << "    \"TRITSPEED_CUDA_OZAKI3\": \"" << json_escape(env_or("TRITSPEED_CUDA_OZAKI3", "default(1)")) << "\",\n";
++    f << "    \"TRITSPEED_EXACT_FP32\": \"" << json_escape(env_or("TRITSPEED_EXACT_FP32", "default(0)")) << "\",\n";
++    f << "    \"TRITSPEED_CUDA_PTQ_FUSED_LAYER\": \"" << json_escape(env_or("TRITSPEED_CUDA_PTQ_FUSED_LAYER", "default(0)")) << "\"\n";
++    f << "  },\n";
++    f << "  \"config\": {\n";
++    f << "    \"gear_mode\": \"" << json_escape(cfg.gear_mode) << "\",\n";
++    f << "    \"routing_mode\": \"" << json_escape(cfg.routing_mode) << "\",\n";
++    f << "    \"D\": " << cfg.D << ",\n";
++    f << "    \"I\": " << cfg.I << ",\n";
++    f << "    \"E\": " << cfg.E << ",\n";
++    f << "    \"E_ptq2\": " << (cfg.gear_mode == "twinplane" ? std::min(cfg.E, std::max<int64_t>(0, cfg.E_ptq2)) : (cfg.gear_mode == "ptq2" ? cfg.E : 0)) << ",\n";
++    f << "    \"K\": " << cfg.K << ",\n";
++    f << "    \"rdim\": " << cfg.rdim << ",\n";
++    f << "    \"n_layers\": " << cfg.n_layers << ",\n";
++    f << "    \"V\": " << cfg.V << ",\n";
++    f << "    \"shortlist_k\": " << cfg.shortlist_k << ",\n";
++    f << "    \"m_min\": " << cfg.m_min << ",\n";
++    f << "    \"m_max\": " << cfg.m_max << ",\n";
++    f << "    \"warmup\": " << cfg.warmup << ",\n";
++    f << "    \"iters\": " << cfg.iters << ",\n";
++    f << "    \"bursts\": " << cfg.bursts << ",\n";
++    f << "    \"cold_sets\": " << cfg.cold_sets << ",\n";
++    f << "    \"smoke\": " << (cfg.smoke ? "true" : "false") << "\n";
++    f << "  },\n";
++
++    f << "  \"moe\": [\n";
++    for (size_t i = 0; i < moe_rows.size(); ++i) {
++        const auto & r = moe_rows[i];
++        f << "    {"
++          << "\"routing\": \"" << json_escape(r.routing) << "\", "
++          << "\"M\": " << r.M << ", "
++          << "\"total_us\": " << r.total_us << ", "
++          << "\"gate_up_us\": " << r.gate_up_us << ", "
++          << "\"swiglu_us\": " << r.swiglu_us << ", "
++          << "\"down_us\": " << r.down_us << ", "
++          << "\"total_40l_ms\": " << r.total_40l_ms << ", "
++          << "\"avg_distinct_exps\": " << r.avg_distinct_exps << ", "
++          << "\"avg_distinct_ptq2\": " << r.avg_distinct_ptq2 << ", "
++          << "\"avg_distinct_ptq1\": " << r.avg_distinct_ptq1 << ", "
++          << "\"avg_slot_ptq2\": " << r.avg_slot_ptq2 << ", "
++          << "\"avg_slot_ptq1\": " << r.avg_slot_ptq1 << ", "
++          << "\"unique_weight_mb\": " << r.unique_weight_mb << ", "
++          << "\"slot_weight_mb\": " << r.slot_weight_mb << ", "
++          << "\"eff_unique_gb_s\": " << r.eff_unique_gb_s << ", "
++          << "\"eff_slot_gb_s\": " << r.eff_slot_gb_s
++          << "}" << (i + 1 < moe_rows.size() ? "," : "") << "\n";
++    }
++    f << "  ],\n";
++
++    f << "  \"head\": [\n";
++    for (size_t i = 0; i < head_rows.size(); ++i) {
++        const auto & h = head_rows[i];
++        f << "    {"
++          << "\"M\": " << h.M << ", "
++          << "\"bf16_ms\": " << h.bf16_ms << ", "
++          << "\"t1_proxy_ptq1_ms\": " << h.t1_proxy_ptq1_ms << ", "
++          << "\"t1_rescore_bf16_ms\": " << h.t1_rescore_bf16_ms << ", "
++          << "\"t1_matmul_sum_ms\": " << h.t1_matmul_sum_ms << ", "
++          << "\"bf16_mb\": " << h.bf16_mb << ", "
++          << "\"t1_proxy_mb\": " << h.t1_proxy_mb << ", "
++          << "\"t1_rescore_mb\": " << h.t1_rescore_mb << ", "
++          << "\"bf16_gb_s\": " << h.bf16_gb_s << ", "
++          << "\"t1_proxy_gb_s\": " << h.t1_proxy_gb_s
++          << "}" << (i + 1 < head_rows.size() ? "," : "") << "\n";
++    }
++    f << "  ]\n";
++    f << "}\n";
++    return f.good();
++}
++
++static bool run_smoke_self_tests() {
++    // 1) Regression test: E < 2*K across ptq1 (E_ptq2==0), ptq2 (E_ptq1==0), and twinplane must not SIGFPE or emit OOB/duplicate slots.
++    const struct { int64_t E; int64_t E_ptq2; int64_t K; } cases[] = {
++        { 8,  0, 8 }, // ptq1, E == K
++        { 8,  8, 8 }, // ptq2, E == K
++        { 8,  6, 8 }, // twinplane, E == K
++        { 10, 0, 8 }, // ptq1, K < E < 2*K
++        { 16, 12, 4 }, // smoke twinplane, active_ws < 10 must still include PTQ1 in realistic
++    };
++    for (const auto & tc : cases) {
++        std::vector<int> gear((size_t)tc.E, 1);
++        for (int64_t e = 0; e < tc.E_ptq2; ++e) gear[(size_t)e] = 2;
++        for (const char * mode : { "disjoint", "realistic", "shared" }) {
++            const auto sets = make_routing_sets(mode, tc.E, tc.E_ptq2, tc.K, 2, 4, gear, 42u);
++            bool saw_ptq1 = false;
++            for (const auto & rs : sets) {
++                for (int64_t t = 0; t < 2; ++t) {
++                    std::set<int32_t> tok_uniq;
++                    for (int64_t k = 0; k < tc.K; ++k) {
++                        const int32_t e = rs.sel[(size_t)(t * tc.K + k)];
++                        if (e < 0 || e >= tc.E || !tok_uniq.insert(e).second) {
++                            fprintf(stderr, "[SELF-TEST FAIL] invalid/duplicate expert %d (mode=%s E=%lld E_ptq2=%lld K=%lld)\n",
++                                    e, mode, (long long)tc.E, (long long)tc.E_ptq2, (long long)tc.K);
++                            return false;
++                        }
++                    }
++                }
++                if (rs.distinct_ptq1 > 0) saw_ptq1 = true;
++            }
++            if (std::strcmp(mode, "realistic") == 0 && tc.E_ptq2 < tc.E && !saw_ptq1) {
++                fprintf(stderr, "[SELF-TEST FAIL] realistic routing never selected PTQ1 (E=%lld E_ptq2=%lld K=%lld)\n",
++                        (long long)tc.E, (long long)tc.E_ptq2, (long long)tc.K);
++                return false;
++            }
++        }
++    }
++
++    // 2) Warmup invariant: must cover >= 2 passes per rotated graph for CUDA graph capture before timed bursts.
++    if (effective_warmup_iters(0, 16) != 0 ||
++        effective_warmup_iters(2, 4) < 8 ||
++        effective_warmup_iters(16, 16) < 32 ||
++        effective_warmup_iters(40, 16) != 40) {
++        fprintf(stderr, "[SELF-TEST FAIL] effective_warmup_iters invariant failed\n");
++        return false;
++    }
++
++    // 3) CLI parser error handling: must reject invalid ints, negative e-ptq2, zero n-layers without throwing.
++    auto check_bad_args = [](std::initializer_list<const char *> args) -> bool {
++        std::vector<std::string> storage;
++        std::vector<char *> argv_v;
++        storage.emplace_back("bench");
++        for (const char * a : args) storage.emplace_back(a);
++        for (auto & s : storage) argv_v.push_back(s.data());
++        BenchConfig tmp;
++        return !parse_args((int)argv_v.size(), argv_v.data(), tmp, /*quiet=*/true);
++    };
++    if (!check_bad_args({"--D", "abc"}) ||
++        !check_bad_args({"--D", "256xyz"}) ||
++        !check_bad_args({"--e-ptq2", "-5"}) ||
++        !check_bad_args({"--n-layers", "0"}) ||
++        !check_bad_args({"--threads", "-1"})) {
++        fprintf(stderr, "[SELF-TEST FAIL] parse_args accepted invalid arguments\n");
++        return false;
++    }
++
++    printf("  [SELF-TEST] routing, CUDA-graph warmup, and CLI validation invariants passed.\n");
++    return true;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    BenchConfig cfg;
++    if (!parse_args(argc, argv, cfg)) {
++        return 1;
++    }
++
++    if (cfg.smoke && !run_smoke_self_tests()) {
++        return 1;
++    }
++
++    ggml_backend_dev_t dev = select_device(cfg.device_filter);
++    if (!dev) {
++        fprintf(stderr, "No suitable GGML backend device found.\n");
++        return 1;
++    }
++
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (!backend) {
++        fprintf(stderr, "Failed to initialize backend device '%s'\n", ggml_backend_dev_name(dev));
++        return 1;
++    }
++
++    if (ggml_backend_is_cpu(backend)) {
++        const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
++        const int nt = (cfg.n_threads > 0) ? cfg.n_threads : std::min(4, hw);
++        ggml_backend_cpu_set_n_threads(backend, nt);
++    }
++
++    const std::string dev_name = ggml_backend_dev_name(dev);
++    const std::string dev_desc = ggml_backend_dev_description(dev);
++
++    printf("bench-tritspeed-spec-verify: device='%s' (%s)\n", dev_name.c_str(), dev_desc.c_str());
++    printf("  env: TRITSPEED_TQ2_GROUPED_MIN_T=%s | TRITSPEED_CUDA_PTQ_MOE_MMV_MAX_T=%s | "
++           "TRITSPEED_CUDA_OZAKI3=%s | TRITSPEED_EXACT_FP32=%s\n",
++           env_or("TRITSPEED_TQ2_GROUPED_MIN_T", "default(2)").c_str(),
++           env_or("TRITSPEED_CUDA_PTQ_MOE_MMV_MAX_T", "default(8)").c_str(),
++           env_or("TRITSPEED_CUDA_OZAKI3", "default(1)").c_str(),
++           env_or("TRITSPEED_EXACT_FP32", "default(0)").c_str());
++
++    std::vector<MoeRowResult> moe_rows;
++    std::vector<HeadRowResult> head_rows;
++
++    if (run_moe_bench(backend, cfg, moe_rows) != 0) {
++        ggml_backend_free(backend);
++        return 1;
++    }
++
++    if (cfg.bench_head) {
++        if (run_head_bench(backend, cfg, head_rows) != 0) {
++            ggml_backend_free(backend);
++            return 1;
++        }
++    }
++
++    if (!cfg.json_out.empty()) {
++        if (!write_json_report(cfg.json_out, cfg, dev_name, dev_desc, moe_rows, head_rows)) {
++            ggml_backend_free(backend);
++            return 1;
++        }
++        printf("\nWrote JSON report to: %s\n", cfg.json_out.c_str());
++    }
++
++    ggml_backend_free(backend);
++    printf("\n[PASS] bench-tritspeed-spec-verify completed cleanly.\n");
++    return 0;
++}
+-- 
+2.56.0
+
