@@ -1,23 +1,24 @@
-From c59bc2a5a8f7fb17f01bc5fa5732985467e57df7 Mon Sep 17 00:00:00 2001
+From 2e976e97745eb8bddd5fc41f0c58a9a6b4c54cfd Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 08:12:23 -0500
+Date: Fri, 25 Dec 2026 08:55:56 -0500
 Subject: [PATCH] V2-52: two-stage ternary-proxy output head shortlist
  (--ts-lm-head-shortlist / --ts-lm-head-proxy)
 
+Includes the Neon high review fixes (Dec 25).
 ---
  common/arg.cpp                      |  24 +
  common/common.cpp                   |  13 +
  common/common.h                     |   3 +
  include/llama.h                     |   4 +
- scripts/ts-build-lm-head-proxy.py   | 261 ++++++++++
+ scripts/ts-build-lm-head-proxy.py   | 267 ++++++++
  src/llama-context.cpp               |   1 +
- src/llama-graph.cpp                 |  97 ++++
+ src/llama-graph.cpp                 |  96 +++
  src/llama-graph.h                   |   5 +
- src/llama-model.cpp                 | 401 ++++++++++++++-
- src/llama-model.h                   |  12 +
+ src/llama-model.cpp                 | 521 ++++++++++++++-
+ src/llama-model.h                   |  15 +
  tests/CMakeLists.txt                |   2 +
- tests/test-ts-lm-head-shortlist.cpp | 764 ++++++++++++++++++++++++++++
- 12 files changed, 1583 insertions(+), 4 deletions(-)
+ tests/test-ts-lm-head-shortlist.cpp | 958 ++++++++++++++++++++++++++++
+ 12 files changed, 1905 insertions(+), 4 deletions(-)
  create mode 100755 scripts/ts-build-lm-head-proxy.py
  create mode 100644 tests/test-ts-lm-head-shortlist.cpp
 
@@ -111,10 +112,10 @@ index ed29eee..e099525 100644
      struct llama_sampler_seq_config {
 diff --git a/scripts/ts-build-lm-head-proxy.py b/scripts/ts-build-lm-head-proxy.py
 new file mode 100755
-index 0000000..0ad4c57
+index 0000000..1e97b61
 --- /dev/null
 +++ b/scripts/ts-build-lm-head-proxy.py
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,267 @@
 +#!/usr/bin/env python3
 +"""Build a TritSpeed two-stage output head proxy sidecar GGUF (TS_PTQ1_0, H128-rotated).
 +
@@ -226,6 +227,12 @@ index 0000000..0ad4c57
 +    threshold_ratio: float = THRESHOLD_RATIO,
 +    verify: bool = False,
 +) -> dict[str, float | int | str]:
++    if input_path.resolve() == output_path.resolve():
++        raise ValueError(f"Output path {output_path} must not overwrite input GGUF {input_path}")
++    if not math.isfinite(threshold_ratio) or threshold_ratio < 0.0:
++        raise ValueError(f"threshold_ratio must be finite and >= 0, got {threshold_ratio!r}")
++    if chunk_rows < 1:
++        raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows!r}")
 +    t0 = time.perf_counter()
 +    reader = gguf.GGUFReader(str(input_path), "r")
 +    src = find_source_tensor(reader, tensor_name)
@@ -351,8 +358,8 @@ index 0000000..0ad4c57
 +    args = parser.parse_args(argv)
 +    if args.chunk_rows < 1:
 +        parser.error("--chunk-rows must be >= 1")
-+    if args.threshold_ratio < 0.0:
-+        parser.error("--threshold-ratio must be >= 0")
++    if not math.isfinite(args.threshold_ratio) or args.threshold_ratio < 0.0:
++        parser.error("--threshold-ratio must be finite and >= 0")
 +
 +    stats = build_proxy_sidecar(
 +        input_path=args.input_gguf,
@@ -389,10 +396,10 @@ index e63c897..a6dcfeb 100644
                  (s0n != nullptr && std::strcmp(s0n, "output.weight") == 0);
              if (!is_boundary) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 9deb5e7..8cc5405 100644
+index 9deb5e7..a81aa62 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1923,9 +1923,106 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+@@ -1923,9 +1923,105 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
      return s;
  }
  
@@ -410,8 +417,7 @@ index 9deb5e7..8cc5405 100644
 +    if (loras) {
 +        for (const auto & lora : *loras) {
 +            if (lora.first && lora.first->get_weight(w) != nullptr) {
-+                if (model.ts.lm_head_shortlist_lora_warned &&
-+                    !model.ts.lm_head_shortlist_lora_warned->exchange(true)) {
++                if (!model.ts.lm_head_shortlist_lora_warned.exchange(true)) {
 +                    LLAMA_LOG_WARN("%s: LoRA adapts '%s'; falling back to exact dense output head\n",
 +                        __func__, w->name);
 +                }
@@ -516,7 +522,7 @@ index 35173fa..b96e9b4 100644
      // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
      ggml_tensor * build_lora_mm_id(
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 53153a5..c6ad7c2 100644
+index 53153a5..f3ee204 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -24,6 +24,7 @@
@@ -585,15 +591,22 @@ index 53153a5..c6ad7c2 100644
      ml.done_getting_tensors();
  
      if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
-@@ -2387,6 +2432,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2385,8 +2430,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     if (ml.no_alloc) {
          load_tensors_hadamard(/*no_alloc =*/ true);
++        validate_lm_head_shortlist_compat();
          load_tensors_tritspeed(/*no_alloc =*/ true);
          load_tensors_x1_draft_head(ml);
 +        load_tensors_lm_head_shortlist(ml);
          return true;
      }
  
-@@ -2453,6 +2499,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2450,9 +2497,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     load_tensors_hadamard();
++    validate_lm_head_shortlist_compat();
      load_tensors_tritspeed();
  
      load_tensors_x1_draft_head(ml);
@@ -601,11 +614,73 @@ index 53153a5..c6ad7c2 100644
  
      return true;
  }
-@@ -2819,6 +2866,349 @@ void llama_model_base::load_tensors_x1_draft_head(llama_model_loader & ml) {
+@@ -2819,6 +2868,467 @@ void llama_model_base::load_tensors_x1_draft_head(llama_model_loader & ml) {
                     ggml_nbytes(w) / 1048576.0);
  }
  
 +static ggml_backend_buffer_type_t ts_normalize_buft(ggml_backend_buffer_type_t buft);
++
++static bool ts_arch_uses_final_logit_softcap(llm_arch arch) {
++    switch (arch) {
++        case LLM_ARCH_GROK:
++        case LLM_ARCH_GEMMA2:
++        case LLM_ARCH_GEMMA3:
++        case LLM_ARCH_GEMMA3N:
++        case LLM_ARCH_GEMMA4:
++        case LLM_ARCH_GEMMA4_ASSISTANT:
++        case LLM_ARCH_MUSE_GLIMMER:
++        case LLM_ARCH_MUSE_SPARK:
++        case LLM_ARCH_MISTRAL_LARGE4:
++        case LLM_ARCH_DFLASH:
++        case LLM_ARCH_BEAM:
++        case LLM_ARCH_INKLING2:
++        case LLM_ARCH_INKLING2_LOOP:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static bool ts_env_x1_draft_vocab_active() {
++    const char * x1_env = std::getenv("X1_DRAFT_VOCAB");
++    if (x1_env == nullptr || x1_env[0] == '\0') {
++        return false;
++    }
++    char * end_req = nullptr;
++    errno = 0;
++    const long long req_n = std::strtoll(x1_env, &end_req, 10);
++    return errno == 0 && end_req != x1_env && *end_req == '\0' && req_n > 0;
++}
++
++void llama_model_base::validate_lm_head_shortlist_compat() const {
++    if (ts.lm_head_shortlist_n <= 0) {
++        return;
++    }
++    if (!ts.svd_lm_head_path.empty() || ts.svd_lm_head != nullptr) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist cannot be combined with --ts-svd-lm-head; choose one output head acceleration");
++    }
++    if (!ts.draft_lm_head_path.empty() || ts.draft_lm_head != nullptr || ts.draft_lm_head_approx) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist cannot be combined with --ts-draft-lm-head / --ts-draft-lm-head-approx; "
++            "the two-stage proxy shortlist already accelerates MTP drafting");
++    }
++    if (x1_dh.ready() || ts_env_x1_draft_vocab_active()) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist cannot be combined with X1_DRAFT_VOCAB; "
++            "the dynamic ternary proxy shortlist already accelerates MTP drafting");
++    }
++    if (d2t != nullptr) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist does not support models with d2t vocabulary remapping");
++    }
++    if (ts_arch_uses_final_logit_softcap(arch) && hparams.f_final_logit_softcapping != 0.0f) {
++        throw std::runtime_error(format(
++            "--ts-lm-head-shortlist does not support models with active final_logit_softcapping (%.2f); "
++            "softcapping turns -inf non-shortlisted logits into finite -cap",
++            hparams.f_final_logit_softcapping));
++    }
++}
 +
 +void llama_model_base::load_tensors_lm_head_shortlist(llama_model_loader & ml) {
 +    ts.lm_head_proxy          = nullptr;
@@ -617,28 +692,7 @@ index 53153a5..c6ad7c2 100644
 +    }
 +
 +    // Refuse disallowed / competing head acceleration combinations cleanly at load time.
-+    if (!ts.svd_lm_head_path.empty() || ts.svd_lm_head != nullptr) {
-+        throw std::runtime_error(
-+            "--ts-lm-head-shortlist cannot be combined with --ts-svd-lm-head; choose one output head acceleration");
-+    }
-+    if (!ts.draft_lm_head_path.empty() || ts.draft_lm_head != nullptr || ts.draft_lm_head_approx) {
-+        throw std::runtime_error(
-+            "--ts-lm-head-shortlist cannot be combined with --ts-draft-lm-head / --ts-draft-lm-head-approx; "
-+            "the two-stage proxy shortlist already accelerates MTP drafting");
-+    }
-+    {
-+        const char * x1_env = std::getenv("X1_DRAFT_VOCAB");
-+        const bool x1_active = x1_dh.ready() || (x1_env != nullptr && x1_env[0] != '\0' && std::atoi(x1_env) > 0);
-+        if (x1_active) {
-+            throw std::runtime_error(
-+                "--ts-lm-head-shortlist cannot be combined with X1_DRAFT_VOCAB; "
-+                "the dynamic ternary proxy shortlist already accelerates MTP drafting");
-+        }
-+    }
-+    if (d2t != nullptr) {
-+        throw std::runtime_error(
-+            "--ts-lm-head-shortlist does not support models with d2t vocabulary remapping");
-+    }
++    validate_lm_head_shortlist_compat();
 +
 +    ggml_tensor * head_w = output ? output : tok_embd;
 +    if (head_w == nullptr) {
@@ -648,6 +702,10 @@ index 53153a5..c6ad7c2 100644
 +    if (hdmd.rot.count(head_w) > 0 || hdmd.inv.count(head_w) > 0) {
 +        throw std::runtime_error(format(
 +            "--ts-lm-head-shortlist cannot be used when '%s' has a prism.hadamard rotation", head_w->name));
++    }
++    if (w_scales.get(head_w) != nullptr || w_scales.get_input(head_w) != nullptr) {
++        throw std::runtime_error(format(
++            "--ts-lm-head-shortlist cannot be used when '%s' has external weight/input scales", head_w->name));
 +    }
 +
 +    const int64_t k_proxy_block = 128;
@@ -664,8 +722,10 @@ index 53153a5..c6ad7c2 100644
 +            "--ts-lm-head-shortlist requires vocab size V=%" PRId64 " > 1", V));
 +    }
 +    if ((int64_t) ts.lm_head_shortlist_n >= V) {
-+        LLAMA_LOG_WARN("%s: --ts-lm-head-shortlist=%d >= vocab size %" PRId64 "; disabling shortlist and using exact full head\n",
-+            __func__, ts.lm_head_shortlist_n, V);
++        if (!ml.no_alloc) {
++            LLAMA_LOG_WARN("%s: --ts-lm-head-shortlist=%d >= vocab size %" PRId64 "; disabling shortlist and using exact full head\n",
++                __func__, ts.lm_head_shortlist_n, V);
++        }
 +        ts.lm_head_shortlist_n = 0;
 +        return;
 +    }
@@ -873,8 +933,13 @@ index 53153a5..c6ad7c2 100644
 +        }
 +        ggml_backend_tensor_set(proxy_h128, h128.data(), 0, h128.size() * sizeof(float));
 +
-+        // Verify backend supports TS_PTQ1_0 MUL_MAT and head_w GET_ROWS on the head device
-+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        // Verify head device supports the full shortlist op chain (MUL_MAT, TOP_K, GET_ROWS, FILL, SET_ROWS)
++        // so execution stays device-resident with zero silent CPU fallback / host sync.
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++        if (dev == nullptr && ggml_backend_buft_is_host(buft)) {
++            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        }
++        if (dev != nullptr) {
 +            ggml_tensor h_probe = {};
 +            h_probe.type  = GGML_TYPE_F32;
 +            h_probe.ne[0] = D; h_probe.ne[1] = 1; h_probe.ne[2] = 1; h_probe.ne[3] = 1;
@@ -900,6 +965,22 @@ index 53153a5..c6ad7c2 100644
 +                    ggml_backend_buft_name(buft), head_w->name));
 +            }
 +
++            ggml_tensor topk_probe = {};
++            topk_probe.type   = GGML_TYPE_I32;
++            topk_probe.op     = GGML_OP_TOP_K;
++            topk_probe.ne[0]  = ts.lm_head_shortlist_n; topk_probe.ne[1] = 1; topk_probe.ne[2] = 1; topk_probe.ne[3] = 1;
++            topk_probe.nb[0]  = sizeof(int32_t);
++            topk_probe.nb[1]  = topk_probe.nb[0] * (size_t) topk_probe.ne[0];
++            topk_probe.nb[2]  = topk_probe.nb[1];
++            topk_probe.nb[3]  = topk_probe.nb[2];
++            topk_probe.src[0] = &mm_probe;
++
++            if (!ggml_backend_dev_supports_op(dev, &topk_probe)) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-shortlist: backend '%s' does not support TOP_K (N=%d / V=%" PRId64 ")",
++                    ggml_backend_buft_name(buft), ts.lm_head_shortlist_n, V));
++            }
++
 +            ggml_tensor idx_probe = {};
 +            idx_probe.type  = GGML_TYPE_I32;
 +            idx_probe.ne[0] = ts.lm_head_shortlist_n; idx_probe.ne[1] = 1; idx_probe.ne[2] = 1; idx_probe.ne[3] = 1;
@@ -923,6 +1004,56 @@ index 53153a5..c6ad7c2 100644
 +                throw std::runtime_error(format(
 +                    "--ts-lm-head-shortlist: backend '%s' does not support GET_ROWS for '%s' (type %s)",
 +                    ggml_backend_buft_name(buft), head_w->name, ggml_type_name(head_w->type)));
++            }
++
++            ggml_tensor full_base_probe = {};
++            full_base_probe.type  = GGML_TYPE_F32;
++            full_base_probe.ne[0] = 1; full_base_probe.ne[1] = V; full_base_probe.ne[2] = 1; full_base_probe.ne[3] = 1;
++            full_base_probe.nb[0] = sizeof(float);
++            full_base_probe.nb[1] = full_base_probe.nb[0];
++            full_base_probe.nb[2] = full_base_probe.nb[1] * (size_t) V;
++            full_base_probe.nb[3] = full_base_probe.nb[2];
++
++            ggml_tensor fill_probe = {};
++            fill_probe.type   = GGML_TYPE_F32;
++            fill_probe.op     = GGML_OP_FILL;
++            fill_probe.ne[0]  = 1; fill_probe.ne[1] = V; fill_probe.ne[2] = 1; fill_probe.ne[3] = 1;
++            fill_probe.nb[0]  = sizeof(float);
++            fill_probe.nb[1]  = fill_probe.nb[0];
++            fill_probe.nb[2]  = fill_probe.nb[1] * (size_t) V;
++            fill_probe.nb[3]  = fill_probe.nb[2];
++            fill_probe.src[0] = &full_base_probe;
++
++            if (!ggml_backend_dev_supports_op(dev, &fill_probe)) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-shortlist: backend '%s' does not support FILL",
++                    ggml_backend_buft_name(buft)));
++            }
++
++            ggml_tensor scores_probe = {};
++            scores_probe.type  = GGML_TYPE_F32;
++            scores_probe.ne[0] = 1; scores_probe.ne[1] = ts.lm_head_shortlist_n; scores_probe.ne[2] = 1; scores_probe.ne[3] = 1;
++            scores_probe.nb[0] = sizeof(float);
++            scores_probe.nb[1] = scores_probe.nb[0];
++            scores_probe.nb[2] = scores_probe.nb[1] * (size_t) ts.lm_head_shortlist_n;
++            scores_probe.nb[3] = scores_probe.nb[2];
++
++            ggml_tensor sr_probe = {};
++            sr_probe.type   = GGML_TYPE_F32;
++            sr_probe.op     = GGML_OP_SET_ROWS;
++            sr_probe.ne[0]  = 1; sr_probe.ne[1] = V; sr_probe.ne[2] = 1; sr_probe.ne[3] = 1;
++            sr_probe.nb[0]  = sizeof(float);
++            sr_probe.nb[1]  = sr_probe.nb[0];
++            sr_probe.nb[2]  = sr_probe.nb[1] * (size_t) V;
++            sr_probe.nb[3]  = sr_probe.nb[2];
++            sr_probe.src[0] = &scores_probe;
++            sr_probe.src[1] = &idx_probe;
++            sr_probe.src[2] = &fill_probe;
++
++            if (!ggml_backend_dev_supports_op(dev, &sr_probe)) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-shortlist: backend '%s' does not support SET_ROWS",
++                    ggml_backend_buft_name(buft)));
 +            }
 +        }
 +    }
@@ -951,7 +1082,7 @@ index 53153a5..c6ad7c2 100644
  // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
  void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
      uint32_t hadamard_version = 0;
-@@ -5757,10 +6147,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -5757,10 +6267,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
      // runs approx_only (never reading output.weight), so output.weight stays in CPU_REPACK
      // for full-speed AVX2 dense/MTP-verify lm_head projections!
      const bool need_unrepacked_output =
@@ -967,7 +1098,7 @@ index 53153a5..c6ad7c2 100644
          (tn.tensor == LLM_TENSOR_OUTPUT ||
           (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & llama_model_loader::TENSOR_DUPLICATED)))) {
          auto filter_no_repack = [](const buft_list_t * src, buft_list_t & dst) -> const buft_list_t * {
-@@ -7136,6 +7527,8 @@ llama_model_params llama_model_default_params() {
+@@ -7136,6 +7647,8 @@ llama_model_params llama_model_default_params() {
          /*.ts_expert_gpu_layers               =*/ -1,
          /*.ts_vram_expert_gb_set              =*/ false,
          /*.ts_ram_cache_unified_s3            =*/ -1,
@@ -977,7 +1108,7 @@ index 53153a5..c6ad7c2 100644
  
      return result;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index a0a2a44..a6e335b 100644
+index a0a2a44..46e2360 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -11,6 +11,7 @@
@@ -998,15 +1129,18 @@ index a0a2a44..a6e335b 100644
 +    struct ggml_tensor *                  lm_head_proxy          = nullptr; // TS_PTQ1_0 [D, V] on head backend
 +    struct ggml_tensor *                  lm_head_proxy_hadamard = nullptr; // F32 [128, 128] normalized H128 on head backend
 +    struct ggml_tensor *                  lm_head_proxy_src      = nullptr; // exact head weight replaced (output or tied tok_embd)
-+    mutable std::shared_ptr<std::atomic<bool>> lm_head_shortlist_lora_warned = std::make_shared<std::atomic<bool>>(false);
++    mutable std::atomic<bool>             lm_head_shortlist_lora_warned{false};
 +
      // Direct-NVMe PLE, Global S3-FIFO cold-expert streaming & Layer-Major Prefill
      enum llama_ts_ple_mode  ple_mode                       = LLAMA_TS_PLE_MODE_AUTO;
      int32_t                 ple_cache_mb                   = 256;
-@@ -1385,6 +1394,9 @@ struct llama_model_base : public llama_model {
+@@ -1385,6 +1394,12 @@ struct llama_model_base : public llama_model {
      // helper: build optional vocab-shortlisted MTP draft head (X1_DRAFT_VOCAB)
      void load_tensors_x1_draft_head(llama_model_loader & ml);
  
++    // helper: validate early refusal rules for two-stage output head shortlist before allocating SVD / X1 heads
++    void validate_lm_head_shortlist_compat() const;
++
 +    // helper: load optional two-stage ternary-proxy output head shortlist (--ts-lm-head-shortlist / --ts-lm-head-proxy)
 +    void load_tensors_lm_head_shortlist(llama_model_loader & ml);
 +
@@ -1028,10 +1162,10 @@ index 6c82a20..2a5c0f6 100644
  # libmtmd
 diff --git a/tests/test-ts-lm-head-shortlist.cpp b/tests/test-ts-lm-head-shortlist.cpp
 new file mode 100644
-index 0000000..29a4450
+index 0000000..9ce84d3
 --- /dev/null
 +++ b/tests/test-ts-lm-head-shortlist.cpp
-@@ -0,0 +1,764 @@
+@@ -0,0 +1,958 @@
 +// Unit & E2E verification for TritSpeed two-stage ternary-proxy output head shortlist
 +// (--ts-lm-head-shortlist / --ts-lm-head-proxy, TS_PTQ1_0 H128-rotated).
 +
@@ -1319,7 +1453,7 @@ index 0000000..29a4450
 +}
 +
 +// -----------------------------------------------------------------------------
-+// Helper: write a minimal valid tiny Llama GGUF + optional sidecar / embedded proxy
++// Helper: write a minimal valid tiny Llama (or Gemma2 softcap) GGUF + optional sidecar / embedded proxy
 +// -----------------------------------------------------------------------------
 +static bool write_tiny_llama_and_proxy(
 +        const std::string & model_path,
@@ -1327,7 +1461,9 @@ index 0000000..29a4450
 +        bool embed_proxy_in_model,
 +        int64_t D,
 +        int64_t V,
-+        int32_t planted_tok) {
++        int32_t planted_tok,
++        bool tied_output = false,
++        bool gemma2_softcap = false) {
 +    const int64_t n_head    = 4;
 +    const int64_t n_head_kv = 4;
 +    const int64_t n_ff      = 256;
@@ -1357,30 +1493,41 @@ index 0000000..29a4450
 +    // Give planted_tok a strong positive alignment with all positive hidden coordinates
 +    for (int64_t j = 0; j < D; ++j) {
 +        tok_embd[(size_t)(1 * D + j)] = 0.5f; // token 1 embedding is uniform +0.5
-+        out_w_f32[(size_t)(planted_tok * D + j)] = 0.5f;
++        if (tied_output || gemma2_softcap) {
++            tok_embd[(size_t)(planted_tok * D + j)] = 0.5f;
++        } else {
++            out_w_f32[(size_t)(planted_tok * D + j)] = 0.5f;
++        }
 +    }
 +
++    const std::vector<float> & head_src_f32 = (tied_output || gemma2_softcap) ? tok_embd : out_w_f32;
 +    std::vector<ggml_bf16_t> out_w_bf16((size_t)(V * D));
-+    ggml_fp32_to_bf16_row(out_w_f32.data(), out_w_bf16.data(), V * D);
++    ggml_fp32_to_bf16_row(head_src_f32.data(), out_w_bf16.data(), V * D);
 +    std::vector<float> out_w_bf16_f32((size_t)(V * D));
 +    ggml_bf16_to_fp32_row(out_w_bf16.data(), out_w_bf16_f32.data(), V * D);
 +
 +    std::vector<block_ts_ptq1_0> proxy_blks = quantize_h128_ptq1(out_w_bf16_f32, V, D);
 +
-+    // Write minimal Llama GGUF
++    // Write minimal Llama or Gemma2 GGUF
 +    {
++        const std::string arch_str = gemma2_softcap ? "gemma2" : "llama";
 +        gguf_context * gctx = gguf_init_empty();
-+        gguf_set_val_str(gctx, "general.architecture", "llama");
++        gguf_set_val_str(gctx, "general.architecture", arch_str.c_str());
 +        gguf_set_val_str(gctx, "general.name", "tiny-shortlist-test");
-+        gguf_set_val_u32(gctx, "llama.block_count", 1);
-+        gguf_set_val_u32(gctx, "llama.context_length", 64);
-+        gguf_set_val_u32(gctx, "llama.embedding_length", (uint32_t) D);
-+        gguf_set_val_u32(gctx, "llama.feed_forward_length", (uint32_t) n_ff);
-+        gguf_set_val_u32(gctx, "llama.attention.head_count", (uint32_t) n_head);
-+        gguf_set_val_u32(gctx, "llama.attention.head_count_kv", (uint32_t) n_head_kv);
-+        gguf_set_val_f32(gctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
-+        gguf_set_val_f32(gctx, "llama.rope.freq_base", 10000.0f);
-+        gguf_set_val_u32(gctx, "llama.vocab_size", (uint32_t) V);
++        gguf_set_val_u32(gctx, (arch_str + ".block_count").c_str(), 1);
++        gguf_set_val_u32(gctx, (arch_str + ".context_length").c_str(), 64);
++        gguf_set_val_u32(gctx, (arch_str + ".embedding_length").c_str(), (uint32_t) D);
++        gguf_set_val_u32(gctx, (arch_str + ".feed_forward_length").c_str(), (uint32_t) n_ff);
++        gguf_set_val_u32(gctx, (arch_str + ".attention.head_count").c_str(), (uint32_t) n_head);
++        gguf_set_val_u32(gctx, (arch_str + ".attention.head_count_kv").c_str(), (uint32_t) n_head_kv);
++        gguf_set_val_f32(gctx, (arch_str + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
++        gguf_set_val_f32(gctx, (arch_str + ".rope.freq_base").c_str(), 10000.0f);
++        gguf_set_val_u32(gctx, (arch_str + ".vocab_size").c_str(), (uint32_t) V);
++        if (gemma2_softcap) {
++            gguf_set_val_u32(gctx, "gemma2.attention.key_length", (uint32_t)(D / n_head));
++            gguf_set_val_u32(gctx, "gemma2.attention.value_length", (uint32_t)(D / n_head));
++            gguf_set_val_f32(gctx, "gemma2.final_logit_softcapping", 30.0f);
++        }
 +
 +        std::vector<std::string> tok_strs((size_t) V);
 +        std::vector<const char *> tok_ptrs((size_t) V);
@@ -1408,18 +1555,30 @@ index 0000000..29a4450
 +            gguf_add_tensor(gctx, t);
 +        };
 +
-+        add_t("token_embd.weight",      GGML_TYPE_F32,  D, V, tok_embd.data());
++        if (tied_output || gemma2_softcap) {
++            add_t("token_embd.weight",  GGML_TYPE_BF16, D, V, out_w_bf16.data());
++        } else {
++            add_t("token_embd.weight",  GGML_TYPE_F32,  D, V, tok_embd.data());
++        }
 +        add_t("blk.0.attn_norm.weight", GGML_TYPE_F32,  D, 0, attn_norm.data());
 +        add_t("blk.0.attn_q.weight",    GGML_TYPE_F32,  D, D, wq.data());
 +        add_t("blk.0.attn_k.weight",    GGML_TYPE_F32,  D, D, wk.data());
 +        add_t("blk.0.attn_v.weight",    GGML_TYPE_F32,  D, D, wv.data());
 +        add_t("blk.0.attn_output.weight", GGML_TYPE_F32, D, D, wo.data());
++        if (gemma2_softcap) {
++            add_t("blk.0.post_attention_norm.weight", GGML_TYPE_F32, D, 0, attn_norm.data());
++        }
 +        add_t("blk.0.ffn_norm.weight",  GGML_TYPE_F32,  D, 0, ffn_norm.data());
 +        add_t("blk.0.ffn_gate.weight",  GGML_TYPE_F32,  D, n_ff, wgate.data());
 +        add_t("blk.0.ffn_up.weight",    GGML_TYPE_F32,  D, n_ff, wup.data());
 +        add_t("blk.0.ffn_down.weight",  GGML_TYPE_F32,  n_ff, D, wdown.data());
++        if (gemma2_softcap) {
++            add_t("blk.0.post_ffw_norm.weight", GGML_TYPE_F32, D, 0, ffn_norm.data());
++        }
 +        add_t("output_norm.weight",     GGML_TYPE_F32,  D, 0, out_norm.data());
-+        add_t("output.weight",          GGML_TYPE_BF16, D, V, out_w_bf16.data());
++        if (!tied_output && !gemma2_softcap) {
++            add_t("output.weight",      GGML_TYPE_BF16, D, V, out_w_bf16.data());
++        }
 +        if (embed_proxy_in_model) {
 +            add_t("output_proxy.weight", GGML_TYPE_TS_PTQ1_0, D, V, proxy_blks.data());
 +        }
@@ -1470,11 +1629,19 @@ index 0000000..29a4450
 +    const std::string sidecar_path = "test_ts_sl_proxy_" + tag + ".gguf";
 +    const std::string embed_path   = "test_ts_sl_embed_" + tag + ".gguf";
 +    const std::string bad_sidecar  = "test_ts_sl_bad_" + tag + ".gguf";
++    const std::string tied_model   = "test_ts_sl_tied_" + tag + ".gguf";
++    const std::string tied_sidecar = "test_ts_sl_tied_proxy_" + tag + ".gguf";
++    const std::string softcap_model   = "test_ts_sl_softcap_" + tag + ".gguf";
++    const std::string softcap_sidecar = "test_ts_sl_softcap_proxy_" + tag + ".gguf";
 +
 +    CHECK(write_tiny_llama_and_proxy(model_path, sidecar_path, false, D, V, planted_tok), "write_tiny_llama_and_proxy failed");
 +    CHECK(write_tiny_llama_and_proxy(embed_path, "", true, D, V, planted_tok), "write embedded model failed");
 +    // Write a mismatched-shape sidecar (V=256 != 512)
 +    CHECK(write_tiny_llama_and_proxy(bad_sidecar + ".m", bad_sidecar, false, D, 256, 17), "write bad sidecar failed");
++    // Write a tied-embedding model (no output.weight, BF16 token_embd.weight) + matching proxy
++    CHECK(write_tiny_llama_and_proxy(tied_model, tied_sidecar, false, D, V, planted_tok, /*tied_output=*/ true), "write tied model failed");
++    // Write a Gemma2 model with active final_logit_softcapping = 30.0 + matching proxy
++    CHECK(write_tiny_llama_and_proxy(softcap_model, softcap_sidecar, false, D, V, planted_tok, /*tied_output=*/ true, /*gemma2_softcap=*/ true), "write softcap model failed");
 +
 +    auto run_decode_logits = [&](llama_model * model, const std::vector<llama_token> & toks,
 +                                 std::vector<std::vector<float>> & out_logits) -> bool {
@@ -1570,16 +1737,10 @@ index 0000000..29a4450
 +        if (verify_shortlist_row(logits_full_b4[i], logits_sl_b4[i], "sidecar-b4") != 0) return 1;
 +    }
 +
-+    // Batch=10 (> 8) must fall back to exact dense head (all V logits finite and equal to baseline)
++    // Batch=10 (> 8) must fall back to exact dense head (all V logits bit-identical to baseline)
 +    for (size_t i = 0; i < 10; ++i) {
-+        int fin = 0;
-+        float max_diff = 0.0f;
-+        for (int64_t v = 0; v < V; ++v) {
-+            if (std::isfinite(logits_sl_b10[i][v])) ++fin;
-+            max_diff = std::max(max_diff, std::fabs(logits_sl_b10[i][v] - logits_full_b10[i][v]));
-+        }
-+        CHECK(fin == V, "b10 fallback expected all %lld finite, got %d", (long long) V, fin);
-+        CHECK(max_diff < 1e-4f, "b10 fallback diff=%g", max_diff);
++        CHECK(std::memcmp(logits_sl_b10[i].data(), logits_full_b10[i].data(), (size_t) V * sizeof(float)) == 0,
++              "b10 dense fallback row %zu must be bit-identical to baseline", i);
 +    }
 +
 +    // 2c. Sampler interaction check: greedy, top-k, presence penalty, softmax (zero NaNs)
@@ -1620,7 +1781,7 @@ index 0000000..29a4450
 +        CHECK(arr.selected >= 0 && arr.selected < (int64_t) arr.size, "dist sampler selected invalid index");
 +    }
 +
-+    // 2d. Embedded GGUF output_proxy.weight: off by default (exact full head), on with shortlist=N
++    // 2d. Embedded GGUF output_proxy.weight: off by default (exact bit-identical full head), on with shortlist=N
 +    {
 +        llama_model_params mp_emb_off = llama_model_default_params();
 +        mp_emb_off.n_gpu_layers = 0;
@@ -1628,9 +1789,8 @@ index 0000000..29a4450
 +        CHECK(m_emb_off != nullptr, "embedded proxy model must load cleanly when shortlist is default-off");
 +        std::vector<std::vector<float>> logits_emb_off;
 +        CHECK(run_decode_logits(m_emb_off, { 1 }, logits_emb_off), "embedded proxy default-off decode failed");
-+        for (int64_t v = 0; v < V; ++v) {
-+            CHECK(std::isfinite(logits_emb_off[0][(size_t) v]), "default-off embedded model must output all finite logits");
-+        }
++        CHECK(std::memcmp(logits_emb_off[0].data(), logits_full_b1[0].data(), (size_t) V * sizeof(float)) == 0,
++              "default-off embedded model must be bit-identical to no-proxy baseline");
 +        llama_model_free(m_emb_off);
 +    }
 +    llama_model_params mp_emb = llama_model_default_params();
@@ -1651,7 +1811,7 @@ index 0000000..29a4450
 +    }
 +    llama_model_free(m_emb);
 +
-+    // 2e. Graceful disable when N >= V (e.g. default N=2048 on V=512)
++    // 2e. Graceful disable when N >= V (e.g. default N=2048 on V=512) — must be bit-identical to baseline
 +    llama_model_params mp_big = llama_model_default_params();
 +    mp_big.n_gpu_layers          = 0;
 +    mp_big.ts_lm_head_proxy_path = sidecar_path.c_str(); // defaults N=2048 >= V=512
@@ -1659,9 +1819,8 @@ index 0000000..29a4450
 +    CHECK(m_big != nullptr, "expected N>=V to gracefully disable shortlist and load");
 +    std::vector<std::vector<float>> logits_big_b1;
 +    CHECK(run_decode_logits(m_big, { 1 }, logits_big_b1), "N>=V fallback decode failed");
-+    for (int64_t v = 0; v < V; ++v) {
-+        CHECK(std::isfinite(logits_big_b1[0][(size_t) v]), "N>=V fallback should produce full finite logits");
-+    }
++    CHECK(std::memcmp(logits_big_b1[0].data(), logits_full_b1[0].data(), (size_t) V * sizeof(float)) == 0,
++          "N>=V fallback must be bit-identical to baseline");
 +    llama_model_free(m_big);
 +
 +    // 2f. Refusal checks: disallowed combinations & invalid inputs MUST fail load cleanly
@@ -1725,7 +1884,7 @@ index 0000000..29a4450
 +              "--ts-lm-head-shortlist 0 must force off");
 +    }
 +
-+    // 2h. no_alloc=true dry-run (llama_params_fit path)
++    // 2h. no_alloc=true dry-run (llama_params_fit path) + refusal under no_alloc=true
 +    {
 +        llama_model_params mp_na = mp_sl;
 +        mp_na.no_alloc  = true;
@@ -1733,6 +1892,11 @@ index 0000000..29a4450
 +        llama_model * m_na = llama_model_load_from_file(model_path.c_str(), mp_na);
 +        CHECK(m_na != nullptr, "no_alloc=true dry-run load with sidecar must succeed");
 +        llama_model_free(m_na);
++
++        llama_model_params mp_na_r = mp_na;
++        mp_na_r.ts_svd_lm_head_path = "nonexistent_svd.bin";
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_na_r) == nullptr,
++              "no_alloc=true dry-run must still refuse disallowed SVD combination");
 +    }
 +
 +    // 2i. Environment variable activation (TRITSPEED_LM_HEAD_PROXY + TRITSPEED_LM_HEAD_SHORTLIST) and force-off (-1)
@@ -1752,7 +1916,7 @@ index 0000000..29a4450
 +        CHECK(fin_env == 64, "env-var shortlist expected 64 finite logits, got %d", fin_env);
 +        llama_model_free(m_env);
 +
-+        // Force-off (-1) must ignore env vars and produce all V finite logits
++        // Force-off (-1) must ignore env vars and be bit-identical to baseline
 +        llama_model_params mp_off = llama_model_default_params();
 +        mp_off.n_gpu_layers        = 0;
 +        mp_off.ts_lm_head_shortlist = -1;
@@ -1760,15 +1924,175 @@ index 0000000..29a4450
 +        CHECK(m_off != nullptr, "force-off (-1) load failed");
 +        std::vector<std::vector<float>> logits_off;
 +        CHECK(run_decode_logits(m_off, { 1 }, logits_off), "force-off decode failed");
-+        int fin_off = 0;
-+        for (int64_t v = 0; v < V; ++v) {
-+            if (std::isfinite(logits_off[0][(size_t) v])) ++fin_off;
-+        }
-+        CHECK(fin_off == V, "force-off (-1) expected all %lld finite logits, got %d", (long long) V, fin_off);
++        CHECK(std::memcmp(logits_off[0].data(), logits_full_b1[0].data(), (size_t) V * sizeof(float)) == 0,
++              "force-off (-1) must be bit-identical to baseline");
 +        llama_model_free(m_off);
 +
 +        set_env_var("TRITSPEED_LM_HEAD_PROXY", nullptr);
 +        set_env_var("TRITSPEED_LM_HEAD_SHORTLIST", nullptr);
++    }
++
++    // 2j. Invalid X1_DRAFT_VOCAB string (ignored by X1) must NOT spuriously block shortlist
++    {
++        set_env_var("X1_DRAFT_VOCAB", "64abc");
++        llama_model * m_x1_inv = llama_model_load_from_file(model_path.c_str(), mp_sl);
++        set_env_var("X1_DRAFT_VOCAB", nullptr);
++        CHECK(m_x1_inv != nullptr, "invalid X1_DRAFT_VOCAB='64abc' must not spuriously refuse shortlist");
++        llama_model_free(m_x1_inv);
++    }
++
++    // 2k. Active final_logit_softcapping (Gemma2) must be refused cleanly at load time
++    {
++        llama_model_params mp_sc = llama_model_default_params();
++        mp_sc.n_gpu_layers          = 0;
++        mp_sc.ts_lm_head_shortlist  = N;
++        mp_sc.ts_lm_head_proxy_path = softcap_sidecar.c_str();
++        CHECK(llama_model_load_from_file(softcap_model.c_str(), mp_sc) == nullptr,
++              "model with active final_logit_softcapping must be refused");
++        // Default-off must still load Gemma2 cleanly
++        llama_model_params mp_sc_off = llama_model_default_params();
++        mp_sc_off.n_gpu_layers = 0;
++        llama_model * m_sc_off = llama_model_load_from_file(softcap_model.c_str(), mp_sc_off);
++        CHECK(m_sc_off != nullptr, "default-off load of softcapped Gemma2 model must succeed");
++        llama_model_free(m_sc_off);
++    }
++
++    // 2l. Tied token_embd.weight (no output.weight) + sidecar proxy
++    {
++        llama_model_params mp_t_off = llama_model_default_params();
++        mp_t_off.n_gpu_layers = 0;
++        llama_model * m_t_off = llama_model_load_from_file(tied_model.c_str(), mp_t_off);
++        CHECK(m_t_off != nullptr, "tied baseline model load failed");
++        std::vector<std::vector<float>> logits_t_full;
++        CHECK(run_decode_logits(m_t_off, { 1 }, logits_t_full), "tied baseline decode failed");
++
++        llama_model_params mp_t_sl = llama_model_default_params();
++        mp_t_sl.n_gpu_layers          = 0;
++        mp_t_sl.ts_lm_head_shortlist  = N;
++        mp_t_sl.ts_lm_head_proxy_path = tied_sidecar.c_str();
++        llama_model * m_t_sl = llama_model_load_from_file(tied_model.c_str(), mp_t_sl);
++        CHECK(m_t_sl != nullptr, "tied shortlist model load failed");
++        std::vector<std::vector<float>> logits_t_sl;
++        CHECK(run_decode_logits(m_t_sl, { 1 }, logits_t_sl), "tied shortlist decode failed");
++        if (verify_shortlist_row(logits_t_full[0], logits_t_sl[0], "tied-b1") != 0) return 1;
++
++        llama_model_free(m_t_sl);
++        llama_model_free(m_t_off);
++    }
++
++    // 2m. Boundary shortlist sizes (N=1, N=V-1) and exact batch boundary (n_out=8 active vs n_out=9 fallback)
++    {
++        for (int32_t bound_n : { 1, (int32_t)(V - 1) }) {
++            llama_model_params mp_b = mp_sl;
++            mp_b.ts_lm_head_shortlist = bound_n;
++            llama_model * m_b = llama_model_load_from_file(model_path.c_str(), mp_b);
++            CHECK(m_b != nullptr, "boundary N=%d load failed", bound_n);
++            std::vector<std::vector<float>> lb;
++            CHECK(run_decode_logits(m_b, { 1 }, lb), "boundary N=%d decode failed", bound_n);
++            int fin = 0, ninf = 0;
++            int32_t am = 0;
++            for (int64_t v = 0; v < V; ++v) {
++                if (lb[0][(size_t) v] > lb[0][(size_t) am]) am = (int32_t) v;
++                if (std::isfinite(lb[0][(size_t) v])) ++fin;
++                else if (std::isinf(lb[0][(size_t) v]) && lb[0][(size_t) v] < 0.0f) ++ninf;
++                else CHECK(false, "boundary N=%d unexpected non-finite logit", bound_n);
++            }
++            CHECK(fin == bound_n && ninf == V - bound_n, "boundary N=%d counts %d/%d", bound_n, fin, ninf);
++            CHECK(am == exact_top1_b1, "boundary N=%d argmax=%d != exact=%d", bound_n, am, exact_top1_b1);
++            llama_model_free(m_b);
++        }
++
++        // Exact batch boundary: N=32 => N*8 = 256 < 512 (active at n_out=8), fallback at n_out=9
++        llama_model_params mp_n32 = mp_sl;
++        mp_n32.ts_lm_head_shortlist = 32;
++        llama_model * m_n32 = llama_model_load_from_file(model_path.c_str(), mp_n32);
++        CHECK(m_n32 != nullptr, "N=32 load failed");
++
++        std::vector<llama_token> toks8 = { 1, 2, 3, 4, 5, 6, 7, 8 };
++        std::vector<llama_token> toks9 = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
++        std::vector<std::vector<float>> lf8, ls8, lf9, ls9;
++        CHECK(run_decode_logits(m_full, toks8, lf8), "baseline b8 failed");
++        CHECK(run_decode_logits(m_n32,  toks8, ls8), "shortlist b8 failed");
++        CHECK(run_decode_logits(m_full, toks9, lf9), "baseline b9 failed");
++        CHECK(run_decode_logits(m_n32,  toks9, ls9), "shortlist b9 failed");
++        for (size_t i = 0; i < 8; ++i) {
++            int fin = 0, ninf = 0;
++            for (int64_t v = 0; v < V; ++v) {
++                if (std::isfinite(ls8[i][(size_t) v])) ++fin;
++                else if (std::isinf(ls8[i][(size_t) v]) && ls8[i][(size_t) v] < 0.0f) ++ninf;
++                else CHECK(false, "b8 unexpected non-finite logit");
++            }
++            CHECK(fin == 32 && ninf == V - 32, "b8 row %zu expected 32 finite, got %d", i, fin);
++        }
++        for (size_t i = 0; i < 9; ++i) {
++            CHECK(std::memcmp(ls9[i].data(), lf9[i].data(), (size_t) V * sizeof(float)) == 0,
++                  "b9 dense fallback row %zu must be bit-identical to baseline", i);
++        }
++        llama_model_free(m_n32);
++    }
++
++    // 2n. Multi-turn sequential decode + chunked prefill (n_outputs == 0 ubatch) on the same llama_context
++    {
++        auto run_multiturn = [&](llama_model * model, bool expect_shortlist, std::vector<llama_token> & out_toks) -> int {
++            llama_context_params cp = llama_context_default_params();
++            cp.n_ctx           = 64;
++            cp.n_batch         = 32;
++            cp.n_ubatch        = 32;
++            cp.n_threads       = 2;
++            cp.n_threads_batch = 2;
++            llama_context * ctx = llama_init_from_model(model, cp);
++            CHECK(ctx != nullptr, "multiturn llama_init_from_model failed");
++
++            auto run_step = [&](const std::vector<llama_token> & toks, int32_t pos0, bool emit_last) -> int {
++                llama_batch_ext * batch = llama_batch_ext_init(ctx);
++                for (size_t i = 0; i < toks.size(); ++i) {
++                    const int32_t idx = llama_batch_ext_add_token(batch, 0, toks[i]);
++                    const llama_pos pos = pos0 + (llama_pos) i;
++                    llama_batch_ext_set_pos(batch, idx, &pos);
++                    llama_batch_ext_set_output_logits(batch, idx, emit_last && (i + 1 == toks.size()));
++                }
++                const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
++                llama_batch_ext_free(batch);
++                CHECK(rc == 0, "multiturn llama_process failed (pos0=%d, emit=%d)", pos0, (int) emit_last);
++                if (emit_last) {
++                    const float * lp = llama_get_logits_ith(ctx, -1);
++                    CHECK(lp != nullptr, "multiturn logits nullptr");
++                    int fin = 0, ninf = 0;
++                    int32_t am = 0;
++                    for (int64_t v = 0; v < V; ++v) {
++                        if (lp[v] > lp[am]) am = (int32_t) v;
++                        if (std::isfinite(lp[v])) ++fin;
++                        else if (std::isinf(lp[v]) && lp[v] < 0.0f) ++ninf;
++                        else CHECK(false, "multiturn unexpected non-finite logit");
++                    }
++                    if (expect_shortlist) {
++                        CHECK(fin == N && ninf == V - N, "multiturn shortlist counts %d/%d", fin, ninf);
++                    } else {
++                        CHECK(fin == V && ninf == 0, "multiturn full counts %d/%d", fin, ninf);
++                    }
++                    out_toks.push_back(am);
++                }
++                return 0;
++            };
++
++            // Turn 1: chunk 1 with n_outputs == 0, chunk 2 with 1 output, then 2 decode steps
++            if (run_step({ 1, 5, 9, 13 }, 0, false) != 0) { llama_free(ctx); return 1; }
++            if (run_step({ 17, 1 },       4, true)  != 0) { llama_free(ctx); return 1; }
++            if (run_step({ out_toks.back() }, 6, true) != 0) { llama_free(ctx); return 1; }
++            if (run_step({ out_toks.back() }, 7, true) != 0) { llama_free(ctx); return 1; }
++            // Turn 2: new user prompt chunk (n_outputs == 0) + final prompt token + decode step
++            if (run_step({ 21, 25 },      8, false) != 0) { llama_free(ctx); return 1; }
++            if (run_step({ 1 },          10, true)  != 0) { llama_free(ctx); return 1; }
++            if (run_step({ out_toks.back() }, 11, true) != 0) { llama_free(ctx); return 1; }
++
++            llama_free(ctx);
++            return 0;
++        };
++
++        std::vector<llama_token> mt_full, mt_sl;
++        if (run_multiturn(m_full, false, mt_full) != 0) return 1;
++        if (run_multiturn(m_sl,   true,  mt_sl)   != 0) return 1;
++        CHECK(mt_full == mt_sl, "multi-turn greedy token sequence mismatch between full head and shortlist");
 +    }
 +
 +    llama_model_free(m_sl);
@@ -1780,8 +2104,12 @@ index 0000000..29a4450
 +    std::remove(embed_path.c_str());
 +    std::remove(bad_sidecar.c_str());
 +    std::remove((bad_sidecar + ".m").c_str());
++    std::remove(tied_model.c_str());
++    std::remove(tied_sidecar.c_str());
++    std::remove(softcap_model.c_str());
++    std::remove(softcap_sidecar.c_str());
 +
-+    printf("[PASS] test_e2e_synthetic_gguf (default-off, sidecar b1/b4/b10, embedded, samplers, refusals, CLI params)\n");
++    printf("[PASS] test_e2e_synthetic_gguf (default-off bit-identity, sidecar b1/b4/b8/b9/b10, N=1/V-1, tied, multi-turn, n_outputs=0, embedded, samplers, refusals, softcap, CLI params)\n");
 +    return 0;
 +}
 +
