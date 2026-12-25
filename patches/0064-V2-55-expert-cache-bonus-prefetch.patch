@@ -1,54 +1,7 @@
-From bbb9416fc677f2f63bb31b6756d78ba1f5992b5d Mon Sep 17 00:00:00 2001
-From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 10:54:51 -0500
-Subject: [PATCH] V2-5x: exact mFlashKV expert-cache residency bonus & earlier
- lookahead prefetch
+From: Neon
+Subject: [PATCH] V2-55: exact expert-cache residency bonus and earlier lookahead prefetch (with Neon high review fixes)
 
-Add two opt-in, bit-exact expert-cache features borrowed from mFlashKV
-(both off by default; routing is never altered):
-
-1. --ts-expert-cache-bonus (env: TRITSPEED_EXPERT_CACHE_BONUS):
-   Per-layer adaptive residency bonus applied strictly to keep/evict and
-   speculative-prefetch admission in LockedS3FifoCache. Tracks short-horizon
-   decayed expert heat (CRF) and per-layer hit-density/miss EMA to settle
-   age-gated near-ties at Main head (bounded 4-slot scan), grant +1 freq
-   headroom on pressured high-reuse layers, fast-evict low-reuse streaming
-   misses in Small probation, and decline noisy streaming prefetches that
-   would evict freshly-used hot experts.
-
-2. --ts-expert-prefetch-ahead K (env: TRITSPEED_EXPERT_PREFETCH_AHEAD, K in [0,8]):
-   Graph-level earlier prefetch timing in build_ts_moe: applies layer
-   (L+K)'s router (ffn_gate_inp) to layer L's hidden state cur to issue
-   async direct-I/O prefetches K layers ahead, while layer L+K still
-   routes 100% exactly with its own hidden state.
-
-3. Telemetry & observability:
-   Add misses per step (gen_expert_misses, misses_per_gen_step), per-distance
-   prediction hit rates (prefetch_pred_total/hits + by_dist[0..8]), eviction
-   regret (s3_evictions_soon_reused within W=8 steps), exact prefetched-but-
-   unused cache pollution (prefetch_pollution_evictions), and bonus counters
-   (bonus_evictions_saved, bonus_admit_declined, bonus_avg/min/max).
-
-4. Also fix common_arg::get_value_from_env/has_value_from_env neg_env guard
-   for non-LLAMA_ARG_ boolean toggle env vars (fixes TRITSPEED_*=1 parsing),
-   wire minicpm5_moe through load_ts_split_gear_layer for SSD offload, and
-   add CPU bit-identity tests (Test 9A/9B) + trace-driven Python simulator.
 ---
- common/arg.cpp                      |  30 +-
- common/common.cpp                   |   2 +
- common/common.h                     |   2 +
- include/llama.h                     |   4 +
- src/llama-graph.cpp                 |  37 +-
- src/llama-model.cpp                 |   7 +
- src/llama-model.h                   |   2 +
- src/llama-ts-residency.cpp          | 758 ++++++++++++++++++++++++----
- src/llama-ts-residency.h            |  50 +-
- src/models/minicpm5-moe.cpp         |  51 +-
- tests/test-tritspeed-v2-runtime.cpp | 587 +++++++++++++++++++++
- tests/test_ts_expert_cache_sim.py   | 717 ++++++++++++++++++++++++++
- 12 files changed, 2090 insertions(+), 157 deletions(-)
- create mode 100644 tests/test_ts_expert_cache_sim.py
-
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 48defec..349ff15 100644
 --- a/common/arg.cpp
@@ -146,10 +99,10 @@ index ed29eee..8c1c891 100644
  
      struct llama_sampler_seq_config {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 9deb5e7..fe1fadf 100644
+index 9deb5e7..834c4c9 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3150,8 +3150,43 @@ ggml_tensor * llm_graph_context::build_ts_moe(
+@@ -3150,8 +3150,47 @@ ggml_tensor * llm_graph_context::build_ts_moe(
      if (use_residency) {
          res->ts_residency_owner = model.ts_residency;
          const uint64_t ctx_id = reinterpret_cast<uint64_t>(res);
@@ -161,6 +114,8 @@ index 9deb5e7..fe1fadf 100644
 +        int pred_target_il = -1;
 +        const uint32_t pf_ahead = model.ts_residency->prefetch_ahead();
 +        if (pf_ahead > 0u &&
++            model.ts_residency->prefetch_enabled() &&
++            n_tokens_cur > 0 &&
 +            n_tokens_cur < (int64_t) model.ts_residency->window_prefetch_min_tokens()) {
 +            const int32_t tgt = model.ts_residency->active_layer_ahead((uint32_t) il, pf_ahead);
 +            if (tgt >= 0 && (size_t) tgt < model.layers.size()) {
@@ -177,7 +132,9 @@ index 9deb5e7..fe1fadf 100644
 +                        if (tgt_layer.ffn_exp_keep != nullptr && bias->ne[0] != pred_probs->ne[0]) {
 +                            bias = build_moe_keep_gather(bias, tgt_layer.ffn_exp_keep);
 +                        }
-+                        pred_scores = ggml_add(ctx0, pred_probs, bias);
++                        if (bias->ne[0] == pred_probs->ne[0]) {
++                            pred_scores = ggml_add(ctx0, pred_probs, bias);
++                        }
 +                    }
 +                    const int64_t k_pred = std::min<int64_t>(n_exp_used, pred_scores->ne[0]);
 +                    ggml_tensor * pred_sel = ggml_argsort_top_k(ctx0, pred_scores, (int) k_pred);
@@ -240,10 +197,10 @@ index a0a2a44..56dfd43 100644
      std::string expert_usage_out_path;
      std::string offload_telemetry_json_path;
 diff --git a/src/llama-ts-residency.cpp b/src/llama-ts-residency.cpp
-index fc30757..d99febe 100644
+index fc30757..b89724c 100644
 --- a/src/llama-ts-residency.cpp
 +++ b/src/llama-ts-residency.cpp
-@@ -210,15 +210,18 @@ public:
+@@ -210,15 +210,20 @@ public:
      };
  
      struct Slot {
@@ -256,22 +213,24 @@ index fc30757..d99febe 100644
 -        bool     was_prefetched = false;
 -        int32_t  prev           = -1;
 -        int32_t  next           = -1;
-+        uint32_t flat_id          = UINT32_MAX;
-+        uint32_t lock_count       = 0;
-+        uint32_t io_inflight      = 0;
-+        uint8_t  freq             = 0;
-+        Loc      loc              = Loc::FREE;
-+        bool     ready            = false;
-+        bool     was_prefetched   = false;
-+        uint8_t  from_ghost       = 0;
-+        uint64_t last_access_step = 0;
-+        uint32_t pf_evict_seq     = 0;
-+        int32_t  prev             = -1;
-+        int32_t  next             = -1;
++        uint32_t flat_id              = UINT32_MAX;
++        uint32_t lock_count           = 0;
++        uint32_t io_inflight          = 0;
++        uint8_t  freq                 = 0;
++        Loc      loc                  = Loc::FREE;
++        bool     ready                = false;
++        bool     was_prefetched       = false;
++        uint8_t  from_ghost           = 0;
++        uint64_t last_access_step     = 0;
++        uint32_t pf_evict_seq         = 0;
++        uint64_t pf_pending_step      = 0;
++        uint32_t pf_pending_layer_ord = UINT32_MAX;
++        int32_t  prev                 = -1;
++        int32_t  next                 = -1;
      };
  
      struct Queue {
-@@ -227,17 +230,32 @@ public:
+@@ -227,28 +232,81 @@ public:
          uint32_t count = 0;
      };
  
@@ -300,10 +259,11 @@ index fc30757..d99febe 100644
 +        bonus_enabled_ = bonus_enabled;
 +        small_cap_     = (capacity >= 2u) ? std::max<uint32_t>(1u, capacity / 10u) : capacity;
 +        main_cap_      = capacity - small_cap_;
-+        ghost_cap_     = std::max<uint32_t>(1u, capacity);
++        ghost_cap_     = (capacity > 0u) ? std::max<uint32_t>(1u, capacity) : 0u;
 +        small_q_       = {};
 +        main_q_        = {};
 +        cur_step_      = 1u;
++        cur_layer_ord_ = 0u;
 +        evictions_                    = 0;
 +        bypass_cnt_                   = 0;
 +        aging_cnt_                    = 0;
@@ -312,30 +272,60 @@ index fc30757..d99febe 100644
 +        prefetch_pollution_evictions_ = 0;
 +        bonus_evictions_saved_        = 0;
 +        bonus_admit_declined_         = 0;
++        n_high_bonus_layers_          = 0;
  
          slots_.assign(capacity, Slot{});
          free_stack_.resize(capacity);
-@@ -249,6 +267,19 @@ public:
-         ghost_pos_.assign(total_flat_ids, -1);
-         ghost_head_  = 0;
-         ghost_count_ = 0;
+         for (uint32_t i = 0; i < capacity; ++i) {
+             free_stack_[i] = capacity - 1u - i; // pop yields 0, 1, 2, ...
+         }
++        ghost_head_  = 0;
++        ghost_count_ = 0;
++        pf_evict_seq_ = 0u;
++        pf_seq_state_.fill(0u);
 +
-+        // Per-expert short-horizon CRF & eviction regret / prefetch pollution state
-+        crf_.assign(total_flat_ids, 0.0f);
-+        crf_last_step_.assign(total_flat_ids, 0u);
++        if (capacity == 0u) {
++            flat_to_slot_.clear();
++            ghost_ring_.clear();
++            ghost_pos_.clear();
++            crf_.clear();
++            crf_last_step_.clear();
++            evicted_at_step_.clear();
++            evicted_by_pf_seq_.clear();
++            layer_bonus_.clear();
++            layer_hit_rate_ema_.clear();
++            layer_obs_.clear();
++            return;
++        }
++
+         flat_to_slot_.assign(total_flat_ids, -1);
+         ghost_ring_.assign(ghost_cap_, UINT32_MAX);
+         ghost_pos_.assign(total_flat_ids, -1);
+-        ghost_head_  = 0;
+-        ghost_count_ = 0;
++
++        // Eviction regret / prefetch pollution state (needed for telemetry both off & on)
 +        evicted_at_step_.assign(total_flat_ids, 0u);
 +        evicted_by_pf_seq_.assign(total_flat_ids, 0u);
-+        pf_evict_seq_ = 0u;
-+        pf_seq_used_.fill(0u);
 +
-+        // Per-layer adaptive residency bonus state (used only when bonus_enabled_ == true)
-+        layer_bonus_.assign(n_layers, 0.0f);
-+        layer_hit_ema_.assign(n_layers, 0.0f);
-+        layer_miss_ema_.assign(n_layers, 0.0f);
++        // Per-expert short-horizon CRF & per-layer bonus state: allocate ONLY when bonus is enabled
++        if (bonus_enabled_) {
++            crf_.assign(total_flat_ids, 0.0f);
++            crf_last_step_.assign(total_flat_ids, 0u);
++            layer_bonus_.assign(n_layers, 0.0f);
++            layer_hit_rate_ema_.assign(n_layers, 0.5f);
++            layer_obs_.assign(n_layers, 0u);
++        } else {
++            crf_.clear();
++            crf_last_step_.clear();
++            layer_bonus_.clear();
++            layer_hit_rate_ema_.clear();
++            layer_obs_.clear();
++        }
      }
  
      uint32_t capacity() const noexcept { return cap_; }
-@@ -258,7 +289,28 @@ public:
+@@ -258,7 +316,36 @@ public:
      uint64_t evictions() const noexcept { return evictions_; }
      uint64_t bypass_touches() const noexcept { return bypass_cnt_; }
      uint64_t aging_passes() const noexcept { return aging_cnt_; }
@@ -352,6 +342,11 @@ index fc30757..d99febe 100644
 +        cur_step_ = (step > 0u) ? step : 1u;
 +    }
 +
++    void set_step_layer(uint64_t step, uint32_t layer_ord) noexcept {
++        cur_step_      = (step > 0u) ? step : 1u;
++        cur_layer_ord_ = layer_ord;
++    }
++
 +    void reset_counters() noexcept {
 +        evictions_                    = 0;
 +        bypass_cnt_                   = 0;
@@ -361,11 +356,14 @@ index fc30757..d99febe 100644
 +        prefetch_pollution_evictions_ = 0;
 +        bonus_evictions_saved_        = 0;
 +        bonus_admit_declined_         = 0;
++        std::fill(evicted_at_step_.begin(), evicted_at_step_.end(), 0u);
++        std::fill(evicted_by_pf_seq_.begin(), evicted_by_pf_seq_.end(), 0u);
++        pf_seq_state_.fill(0u);
 +    }
  
      // Read-only probe: returns slot index >= 0 if present & ready, else -1
      int32_t probe_ready(uint32_t flat_id) const noexcept {
-@@ -291,11 +343,23 @@ public:
+@@ -291,11 +378,25 @@ public:
          if (s < 0) return -1;
          Slot & sl = slots_[static_cast<size_t>(s)];
          if (!sl.ready) return -1;
@@ -381,29 +379,48 @@ index fc30757..d99febe 100644
              ++sl.freq;
          }
 +        sl.last_access_step = cur_step_;
-+        touch_crf(flat_id);
++        if (bonus_enabled_) {
++            touch_crf(flat_id);
++        }
          if (sl.was_prefetched) {
-             sl.was_prefetched = false;
-+            if (sl.pf_evict_seq > 0u) {
-+                pf_seq_used_[sl.pf_evict_seq & 4095u] = 1u;
-+            }
+-            sl.was_prefetched = false;
++            sl.was_prefetched       = false;
++            sl.pf_pending_layer_ord = UINT32_MAX;
++            mark_pf_seq_used(sl.pf_evict_seq);
++            sl.pf_evict_seq         = 0u;
              if (out_consumed_prefetch) *out_consumed_prefetch = true;
          }
          return s;
-@@ -324,27 +388,44 @@ public:
+@@ -319,32 +420,61 @@ public:
+             uint32_t   flat_id,
+             bool       is_prefetch,
+             uint32_t & out_slot,
+-            bool &     out_wasted_prefetch) noexcept {
++            bool &     out_wasted_prefetch,
++            uint32_t   pending_layer_ord = UINT32_MAX) noexcept {
+         out_wasted_prefetch = false;
          if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return false;
          if (flat_to_slot_[flat_id] >= 0) return false; // already resident or in-flight
  
 +        if (!is_prefetch) {
-+            touch_crf(flat_id);
++            if (bonus_enabled_) {
++                touch_crf(flat_id);
++            }
 +            const uint64_t ev_step = evicted_at_step_[flat_id];
 +            if (ev_step > 0u && cur_step_ >= ev_step && (cur_step_ - ev_step) <= k_soon_reuse_window) {
 +                ++evictions_soon_reused_;
 +                const uint32_t pf_seq = evicted_by_pf_seq_[flat_id];
-+                if (pf_seq > 0u && (pf_evict_seq_ - pf_seq) < 4096u && pf_seq_used_[pf_seq & 4095u] == 0u) {
-+                    ++prefetch_pollution_evictions_;
++                if (pf_seq > 0u && (pf_evict_seq_ - pf_seq) < k_pf_seq_ring_size) {
++                    uint8_t & pst = pf_seq_state_[pf_seq & k_pf_seq_ring_mask];
++                    if ((pst & k_pf_state_used) == 0u && (pst & k_pf_state_victim_reused) == 0u) {
++                        pst |= k_pf_state_victim_reused;
++                        if ((pst & k_pf_state_wasted) != 0u) {
++                            ++prefetch_pollution_evictions_;
++                        }
++                    }
 +                }
-+                evicted_at_step_[flat_id] = 0u;
++                evicted_at_step_[flat_id]   = 0u;
++                evicted_by_pf_seq_[flat_id] = 0u;
 +            }
 +        }
 +
@@ -417,7 +434,7 @@ index fc30757..d99febe 100644
 +            victim = evict_one(is_prefetch, layer_of(flat_id), out_wasted_prefetch, pf_seq_out);
              if (victim < 0) {
 -                return false; // all slots locked or in-flight
-+                return false; // all slots locked/in-flight, or speculative prefetch declined by bonus guard
++                return false; // all slots locked/in-flight/pending, or speculative prefetch declined by bonus guard
              }
          }
  
@@ -431,22 +448,24 @@ index fc30757..d99febe 100644
 -        sl.was_prefetched = is_prefetch;
 -        sl.prev           = -1;
 -        sl.next           = -1;
-+        sl.flat_id          = flat_id;
-+        sl.lock_count       = 0;
-+        sl.io_inflight      = 1;
-+        sl.freq             = 0;
-+        sl.loc              = Loc::INFLIGHT;
-+        sl.ready            = false;
-+        sl.was_prefetched   = is_prefetch;
-+        sl.from_ghost       = 0;
-+        sl.last_access_step = cur_step_;
-+        sl.pf_evict_seq     = pf_seq_out;
-+        sl.prev             = -1;
-+        sl.next             = -1;
++        sl.flat_id              = flat_id;
++        sl.lock_count           = 0;
++        sl.io_inflight          = 1;
++        sl.freq                 = 0;
++        sl.loc                  = Loc::INFLIGHT;
++        sl.ready                = false;
++        sl.was_prefetched       = is_prefetch;
++        sl.from_ghost           = 0;
++        sl.last_access_step     = cur_step_;
++        sl.pf_evict_seq         = pf_seq_out;
++        sl.pf_pending_step      = is_prefetch ? cur_step_ : 0u;
++        sl.pf_pending_layer_ord = is_prefetch ? pending_layer_ord : UINT32_MAX;
++        sl.prev                 = -1;
++        sl.next                 = -1;
          flat_to_slot_[flat_id] = victim;
          out_slot = static_cast<uint32_t>(victim);
          return true;
-@@ -360,16 +441,44 @@ public:
+@@ -360,23 +490,91 @@ public:
  
          if (force_main_warm) {
              sl.freq = std::min<uint8_t>(warm_freq, max_freq_);
@@ -466,45 +485,142 @@ index fc30757..d99febe 100644
 -            q_push_back(small_q_, static_cast<int32_t>(slot_idx), Loc::SMALL);
 +            const uint32_t l = layer_of(sl.flat_id);
 +            if (bonus_enabled_ && !from_ghost && !sl.was_prefetched &&
-+                l < layer_bonus_.size() && layer_bonus_[l] < -0.2f) {
-+                // Fast-evict low-reuse streaming misses so they do not churn warm probation slots
++                n_high_bonus_layers_ > 0u &&
++                l < layer_bonus_.size() && layer_bonus_[l] < -0.25f) {
++                // Fast-evict confirmed low-reuse streaming misses only when high-reuse layers exist to protect
 +                q_push_front(small_q_, static_cast<int32_t>(slot_idx), Loc::SMALL);
 +            } else {
 +                q_push_back(small_q_, static_cast<int32_t>(slot_idx), Loc::SMALL);
 +            }
-+        }
-+    }
-+
-+    // Update per-layer adaptive residency bonus from measured hits & misses against target.
-+    void update_layer_feedback(uint32_t layer, uint32_t layer_hits, uint32_t layer_misses) noexcept {
-+        if (!bonus_enabled_ || layer >= layer_bonus_.size()) return;
-+        const float nh = static_cast<float>(layer_hits);
-+        const float nm = static_cast<float>(layer_misses);
-+        layer_hit_ema_[layer]  = 0.9f * layer_hit_ema_[layer]  + 0.1f * nh;
-+        layer_miss_ema_[layer] = 0.9f * layer_miss_ema_[layer] + 0.1f * nm;
-+        const float hr = layer_hit_ema_[layer] / (layer_hit_ema_[layer] + layer_miss_ema_[layer] + 1e-3f);
-+        if (hr >= 0.60f && nm > 0.25f) {
-+            layer_bonus_[layer] = std::min(1.0f, layer_bonus_[layer] + 0.15f * std::min(2.0f, nm));
-+        } else if (hr < 0.55f) {
-+            layer_bonus_[layer] = std::max(-0.5f, layer_bonus_[layer] - 0.10f);
-+        } else {
-+            layer_bonus_[layer] = std::max(0.0f, layer_bonus_[layer] - 0.05f);
          }
      }
  
-@@ -411,6 +520,53 @@ public:
++    // Update per-layer adaptive residency bonus from measured hits & misses against target.
++    // Uses normalized per-step hit rate so multi-token batches cannot poison decode EMAs,
++    // warms up before penalizing cold layers, and keeps a mild positive floor for quiet high-reuse layers.
++    void update_layer_feedback(uint32_t layer, uint32_t layer_hits, uint32_t layer_misses) noexcept {
++        if (!bonus_enabled_ || layer >= layer_bonus_.size()) return;
++        const uint32_t total = layer_hits + layer_misses;
++        if (total == 0u) return;
++
++        const float step_hr = static_cast<float>(layer_hits) / static_cast<float>(total);
++        const float step_mr = static_cast<float>(layer_misses) / static_cast<float>(total);
++        if (layer_obs_[layer] == 0u) {
++            layer_hit_rate_ema_[layer] = 0.5f * 0.9f + 0.1f * step_hr;
++        } else {
++            layer_hit_rate_ema_[layer] = 0.9f * layer_hit_rate_ema_[layer] + 0.1f * step_hr;
++        }
++        if (layer_obs_[layer] < UINT32_MAX) {
++            ++layer_obs_[layer];
++        }
++
++        const float hr = layer_hit_rate_ema_[layer];
++        const float old_b = layer_bonus_[layer];
++        float b = old_b;
++        if (hr >= 0.60f && step_mr > 0.05f) {
++            b = std::min(1.0f, b + 0.15f * std::min(2.0f, static_cast<float>(layer_misses)));
++        } else if (hr >= 0.65f && step_mr <= 0.05f) {
++            // Quiet / comfortable high-reuse layer: preserve a protective floor (+0.25)
++            // so pressured layers cannot starve its working set.
++            if (b > 0.25f) {
++                b = std::max(0.25f, b - 0.05f);
++            } else if (b < 0.25f) {
++                b = std::min(0.25f, b + 0.05f);
++            }
++        } else if (hr < 0.45f && layer_obs_[layer] >= 6u) {
++            b = std::max(-0.5f, b - 0.10f);
++        } else {
++            // Smooth bidirectional decay toward 0.0
++            if (b > 0.0f) {
++                b = std::max(0.0f, b - 0.05f);
++            } else if (b < 0.0f) {
++                b = std::min(0.0f, b + 0.05f);
++            }
++        }
++
++        const bool was_high = (old_b >= 0.20f);
++        const bool now_high = (b >= 0.20f);
++        if (!was_high && now_high) {
++            ++n_high_bonus_layers_;
++        } else if (was_high && !now_high && n_high_bonus_layers_ > 0u) {
++            --n_high_bonus_layers_;
++        }
++        layer_bonus_[layer] = b;
++    }
++
+     // Cancel a reserved slot (e.g. prefetch could not be submitted) and return it to free_stack_.
+     void abort_reserved(uint32_t slot_idx) noexcept {
+         if (slot_idx >= slots_.size()) return;
+         Slot & sl = slots_[slot_idx];
++        if (sl.was_prefetched && sl.pf_evict_seq > 0u) {
++            mark_pf_seq_wasted(sl.pf_evict_seq);
++        }
+         if (sl.flat_id < flat_to_slot_.size() && flat_to_slot_[sl.flat_id] == static_cast<int32_t>(slot_idx)) {
+             flat_to_slot_[sl.flat_id] = -1;
+         }
+@@ -384,6 +582,22 @@ public:
+         free_stack_.push_back(slot_idx);
+     }
+ 
++    // Mark a prefetched slot as consumed when accessed via bypass (e.g. unified prompt mode)
++    // so it is never later double-counted as wasted/pollution.
++    void consume_prefetch_bypass(uint32_t flat_id) noexcept {
++        touch_bypass(flat_id);
++        if (cap_ == 0u || flat_id >= flat_to_slot_.size()) return;
++        const int32_t s = flat_to_slot_[flat_id];
++        if (s < 0) return;
++        Slot & sl = slots_[static_cast<size_t>(s)];
++        if (sl.was_prefetched) {
++            sl.was_prefetched       = false;
++            sl.pf_pending_layer_ord = UINT32_MAX;
++            mark_pf_seq_used(sl.pf_evict_seq);
++            sl.pf_evict_seq         = 0u;
++        }
++    }
++
+     // Prefill bypass: record activity without evicting any decode cache entries.
+     void touch_bypass(uint32_t flat_id) noexcept {
+         ++bypass_cnt_;
+@@ -411,6 +625,81 @@ public:
      }
  
  private:
-+    static constexpr uint64_t k_soon_reuse_window = 8u;
-+    static constexpr float    k_crf_half_life     = 8.0f;
-+    static constexpr uint64_t k_max_save_age      = 6u;
-+    static constexpr uint32_t k_bonus_window_k    = 4u;
-+    static constexpr float    k_tie_margin        = 0.25f;
-+    static constexpr uint64_t k_pf_admit_max_age  = 2u;
++    static constexpr uint64_t k_soon_reuse_window      = 8u;
++    static constexpr float    k_crf_half_life          = 8.0f;
++    static constexpr uint64_t k_max_save_age           = 6u;
++    static constexpr uint32_t k_bonus_window_k         = 4u;
++    static constexpr float    k_tie_margin             = 0.25f;
++    static constexpr uint64_t k_pf_admit_max_age       = 2u;
++    static constexpr uint32_t k_pf_seq_ring_size       = 16384u;
++    static constexpr uint32_t k_pf_seq_ring_mask       = k_pf_seq_ring_size - 1u;
++    static constexpr uint8_t  k_pf_state_used          = 1u << 0;
++    static constexpr uint8_t  k_pf_state_wasted        = 1u << 1;
++    static constexpr uint8_t  k_pf_state_victim_reused = 1u << 2;
 +
 +    inline uint32_t layer_of(uint32_t flat_id) const noexcept {
 +        return (n_experts_ > 0u) ? (flat_id / n_experts_) : 0u;
++    }
++
++    inline bool is_slot_pending(const Slot & sl) const noexcept {
++        return sl.was_prefetched &&
++               sl.pf_pending_layer_ord != UINT32_MAX &&
++               sl.pf_pending_step == cur_step_ &&
++               sl.pf_pending_layer_ord > cur_layer_ord_;
++    }
++
++    inline void mark_pf_seq_used(uint32_t seq) noexcept {
++        if (seq == 0u || (pf_evict_seq_ - seq) >= k_pf_seq_ring_size) return;
++        pf_seq_state_[seq & k_pf_seq_ring_mask] |= k_pf_state_used;
++    }
++
++    inline void mark_pf_seq_wasted(uint32_t seq) noexcept {
++        if (seq == 0u || (pf_evict_seq_ - seq) >= k_pf_seq_ring_size) return;
++        uint8_t & pst = pf_seq_state_[seq & k_pf_seq_ring_mask];
++        if ((pst & (k_pf_state_used | k_pf_state_wasted)) != 0u) return;
++        pst |= k_pf_state_wasted;
++        if ((pst & k_pf_state_victim_reused) != 0u) {
++            ++prefetch_pollution_evictions_;
++        }
 +    }
 +
 +    inline float decayed_crf(uint32_t fid) const noexcept {
@@ -527,7 +643,8 @@ index fc30757..d99febe 100644
 +        const float heat = std::log2(1.0f + decayed_crf(sl.flat_id));
 +        const uint64_t age = (cur_step_ >= sl.last_access_step) ? (cur_step_ - sl.last_access_step) : 0u;
 +        const float rec    = 0.5f / (1.0f + 0.25f * static_cast<float>(age));
-+        const float pf_pen = sl.was_prefetched ? -1.0f : 0.0f;
++        // Only penalize expired (non-pending) prefetches whose target layer already ran without using them
++        const float pf_pen = (sl.was_prefetched && !is_slot_pending(sl)) ? -1.0f : 0.0f;
 +        const float l_bon  = (l < layer_bonus_.size())
 +            ? (layer_bonus_[l] / (1.0f + 0.1f * static_cast<float>(age)))
 +            : 0.0f;
@@ -536,9 +653,9 @@ index fc30757..d99febe 100644
 +
 +    inline bool should_decline_prefetch(const Slot & victim_sl, uint32_t incoming_layer) const noexcept {
 +        if (!bonus_enabled_ || victim_sl.was_prefetched) return false;
-+        if (incoming_layer >= layer_bonus_.size() || layer_bonus_[incoming_layer] >= -0.2f) return false;
++        if (incoming_layer >= layer_bonus_.size() || layer_bonus_[incoming_layer] >= -0.25f) return false;
 +        const uint32_t v_layer = layer_of(victim_sl.flat_id);
-+        if (v_layer >= layer_bonus_.size() || layer_bonus_[v_layer] < 0.4f) return false;
++        if (v_layer >= layer_bonus_.size() || layer_bonus_[v_layer] < 0.25f) return false;
 +        const uint64_t age = (cur_step_ >= victim_sl.last_access_step) ? (cur_step_ - victim_sl.last_access_step) : 0u;
 +        return age <= k_pf_admit_max_age;
 +    }
@@ -546,7 +663,7 @@ index fc30757..d99febe 100644
      void q_push_back(Queue & q, int32_t idx, Loc loc) noexcept {
          Slot & sl = slots_[static_cast<size_t>(idx)];
          sl.loc  = loc;
-@@ -425,6 +581,37 @@ private:
+@@ -425,6 +714,37 @@ private:
          ++q.count;
      }
  
@@ -584,7 +701,7 @@ index fc30757..d99febe 100644
      int32_t q_pop_front(Queue & q) noexcept {
          if (q.head < 0) return -1;
          const int32_t idx = q.head;
-@@ -464,7 +651,37 @@ private:
+@@ -464,7 +784,42 @@ private:
          return true;
      }
  
@@ -596,6 +713,10 @@ index fc30757..d99febe 100644
 +            uint32_t & out_pf_seq) noexcept {
 +        const uint32_t old_fid = sl.flat_id;
 +        out_wasted_prefetch = sl.was_prefetched;
++        // Finalize wasted-prefetch state BEFORE advancing pf_evict_seq_
++        if (sl.was_prefetched && sl.pf_evict_seq > 0u) {
++            mark_pf_seq_wasted(sl.pf_evict_seq);
++        }
 +        if (old_fid < flat_to_slot_.size()) {
 +            flat_to_slot_[old_fid] = -1;
 +            evicted_at_step_[old_fid] = cur_step_;
@@ -603,7 +724,7 @@ index fc30757..d99febe 100644
 +                ++prefetch_evictions_total_;
 +                uint32_t seq = ++pf_evict_seq_;
 +                if (seq == 0u) seq = ++pf_evict_seq_;
-+                pf_seq_used_[seq & 4095u] = 0u;
++                pf_seq_state_[seq & k_pf_seq_ring_mask] = 0u;
 +                evicted_by_pf_seq_[old_fid] = seq;
 +                out_pf_seq = seq;
 +            } else {
@@ -618,17 +739,27 @@ index fc30757..d99febe 100644
 +    int32_t evict_from_small(
 +            bool       is_prefetch_insert,
 +            uint32_t   incoming_layer,
++            bool       allow_pending,
 +            bool &     out_wasted_prefetch,
 +            uint32_t & out_pf_seq) noexcept {
          uint32_t scanned = 0;
          const uint32_t limit = small_q_.count;
          while (small_q_.count > 0u && scanned < limit) {
-@@ -480,27 +697,31 @@ private:
+@@ -472,7 +827,7 @@ private:
+             const int32_t idx = q_pop_front(small_q_);
+             if (idx < 0) break;
+             Slot & sl = slots_[static_cast<size_t>(idx)];
+-            if (sl.lock_count > 0u || sl.io_inflight > 0u) {
++            if (sl.lock_count > 0u || sl.io_inflight > 0u || (!allow_pending && is_slot_pending(sl))) {
+                 q_push_back(small_q_, idx, Loc::SMALL);
+                 continue;
+             }
+@@ -480,72 +835,150 @@ private:
                  sl.freq = 0;
                  q_push_back(main_q_, idx, Loc::MAIN);
                  if (main_q_.count > main_cap_) {
 -                    int32_t mv = evict_from_main(out_wasted_prefetch);
-+                    int32_t mv = evict_from_main(is_prefetch_insert, incoming_layer, out_wasted_prefetch, out_pf_seq);
++                    int32_t mv = evict_from_main(is_prefetch_insert, incoming_layer, allow_pending, out_wasted_prefetch, out_pf_seq);
                      if (mv >= 0) return mv;
                  }
              } else {
@@ -656,15 +787,23 @@ index fc30757..d99febe 100644
 +    int32_t evict_from_main(
 +            bool       is_prefetch_insert,
 +            uint32_t   incoming_layer,
++            bool       allow_pending,
 +            bool &     out_wasted_prefetch,
 +            uint32_t & out_pf_seq) noexcept {
          if (main_q_.count == 0u) return -1;
 -        const uint32_t max_steps = main_q_.count * (static_cast<uint32_t>(max_freq_) + 1u);
-+        const uint32_t max_steps = main_q_.count * (static_cast<uint32_t>(max_freq_) + 3u);
++        const uint32_t max_steps = main_q_.count * (static_cast<uint32_t>(max_freq_) + (bonus_enabled_ ? 3u : 1u));
          uint32_t steps = 0;
          while (main_q_.count > 0u && steps < max_steps) {
              ++steps;
-@@ -514,38 +735,95 @@ private:
+             const int32_t idx = q_pop_front(main_q_);
+             if (idx < 0) break;
+             Slot & sl = slots_[static_cast<size_t>(idx)];
+-            if (sl.lock_count > 0u || sl.io_inflight > 0u) {
++            if (sl.lock_count > 0u || sl.io_inflight > 0u || (!allow_pending && is_slot_pending(sl))) {
+                 q_push_back(main_q_, idx, Loc::MAIN);
+                 continue;
+             }
              if (sl.freq > 0u) {
                  --sl.freq;
                  q_push_back(main_q_, idx, Loc::MAIN);
@@ -694,7 +833,7 @@ index fc30757..d99febe 100644
 +                for (int32_t cur = main_q_.head; cur >= 0 && checked < k_bonus_window_k;
 +                     cur = slots_[static_cast<size_t>(cur)].next) {
 +                    const Slot & csl = slots_[static_cast<size_t>(cur)];
-+                    if (csl.lock_count > 0u || csl.io_inflight > 0u) continue;
++                    if (csl.lock_count > 0u || csl.io_inflight > 0u || (!allow_pending && is_slot_pending(csl))) continue;
 +                    if (csl.freq == 0u) {
 +                        const float sc = keep_score(csl);
 +                        if (sc < alt_score) {
@@ -732,24 +871,25 @@ index fc30757..d99febe 100644
      }
  
 -    int32_t evict_one(bool & out_wasted_prefetch) noexcept {
-+    int32_t evict_one(
++    int32_t evict_one_pass(
 +            bool       is_prefetch_insert,
 +            uint32_t   incoming_layer,
++            bool       allow_pending,
 +            bool &     out_wasted_prefetch,
 +            uint32_t & out_pf_seq) noexcept {
          if (small_q_.count >= small_cap_ && small_q_.count > 0u) {
 -            int32_t v = evict_from_small(out_wasted_prefetch);
 +            const uint64_t decl_before = bonus_admit_declined_;
-+            int32_t v = evict_from_small(is_prefetch_insert, incoming_layer, out_wasted_prefetch, out_pf_seq);
++            int32_t v = evict_from_small(is_prefetch_insert, incoming_layer, allow_pending, out_wasted_prefetch, out_pf_seq);
              if (v >= 0) return v;
 +            if (is_prefetch_insert && bonus_admit_declined_ > decl_before) return -1;
          }
 -        int32_t v = evict_from_main(out_wasted_prefetch);
-+        int32_t v = evict_from_main(is_prefetch_insert, incoming_layer, out_wasted_prefetch, out_pf_seq);
++        int32_t v = evict_from_main(is_prefetch_insert, incoming_layer, allow_pending, out_wasted_prefetch, out_pf_seq);
          if (v >= 0) return v;
 -        return evict_from_small(out_wasted_prefetch);
 +        if (is_prefetch_insert && bonus_enabled_) return -1;
-+        return evict_from_small(is_prefetch_insert, incoming_layer, out_wasted_prefetch, out_pf_seq);
++        return evict_from_small(is_prefetch_insert, incoming_layer, allow_pending, out_wasted_prefetch, out_pf_seq);
      }
  
 -    uint32_t cap_         = 0;
@@ -760,6 +900,19 @@ index fc30757..d99febe 100644
 -    uint64_t evictions_   = 0;
 -    uint64_t bypass_cnt_  = 0;
 -    uint64_t aging_cnt_   = 0;
++    int32_t evict_one(
++            bool       is_prefetch_insert,
++            uint32_t   incoming_layer,
++            bool &     out_wasted_prefetch,
++            uint32_t & out_pf_seq) noexcept {
++        // First pass: never evict a pending lookahead prefetch!
++        int32_t v = evict_one_pass(is_prefetch_insert, incoming_layer, /*allow_pending=*/false, out_wasted_prefetch, out_pf_seq);
++        if (v >= 0) return v;
++        // Prefetch must NEVER evict a pending prefetch; demand falls back only if every unlocked slot is pending.
++        if (is_prefetch_insert) return -1;
++        return evict_one_pass(false, incoming_layer, /*allow_pending=*/true, out_wasted_prefetch, out_pf_seq);
++    }
++
 +    uint32_t n_layers_                     = 0;
 +    uint32_t n_experts_                    = 0;
 +    uint32_t cap_                          = 0;
@@ -769,6 +922,7 @@ index fc30757..d99febe 100644
 +    uint8_t  max_freq_                     = 3;
 +    bool     bonus_enabled_                = false;
 +    uint64_t cur_step_                     = 1;
++    uint32_t cur_layer_ord_                = 0;
 +    uint64_t evictions_                    = 0;
 +    uint64_t bypass_cnt_                   = 0;
 +    uint64_t aging_cnt_                    = 0;
@@ -777,28 +931,29 @@ index fc30757..d99febe 100644
 +    uint64_t prefetch_pollution_evictions_ = 0;
 +    uint64_t bonus_evictions_saved_        = 0;
 +    uint64_t bonus_admit_declined_         = 0;
++    uint32_t n_high_bonus_layers_          = 0;
  
      std::vector<Slot>     slots_;
      std::vector<uint32_t> free_stack_;
-@@ -557,6 +835,17 @@ private:
+@@ -557,6 +990,17 @@ private:
      std::vector<int32_t>  ghost_pos_;
      uint32_t              ghost_head_  = 0;
      uint32_t              ghost_count_ = 0;
 +
-+    std::vector<float>          crf_;
-+    std::vector<uint64_t>       crf_last_step_;
-+    std::vector<uint64_t>       evicted_at_step_;
-+    std::vector<uint32_t>       evicted_by_pf_seq_;
-+    uint32_t                    pf_evict_seq_ = 0;
-+    std::array<uint8_t, 4096>   pf_seq_used_{};
++    std::vector<float>                    crf_;
++    std::vector<uint64_t>                 crf_last_step_;
++    std::vector<uint64_t>                 evicted_at_step_;
++    std::vector<uint32_t>                 evicted_by_pf_seq_;
++    uint32_t                              pf_evict_seq_ = 0;
++    std::array<uint8_t, k_pf_seq_ring_size> pf_seq_state_{};
 +
-+    std::vector<float> layer_bonus_;
-+    std::vector<float> layer_hit_ema_;
-+    std::vector<float> layer_miss_ema_;
++    std::vector<float>    layer_bonus_;
++    std::vector<float>    layer_hit_rate_ema_;
++    std::vector<uint32_t> layer_obs_;
  };
  
  // ----------------------------------------------------------------------------
-@@ -878,8 +1167,18 @@ struct llama_ts_expert_residency::impl {
+@@ -878,8 +1322,18 @@ struct llama_ts_expert_residency::impl {
      uint32_t                      next_pf_gen     = 1;
      std::vector<size_t>           prefetch_inflight_per_shard;
  
@@ -818,7 +973,7 @@ index fc30757..d99febe 100644
  
      // Hot-path reusable scratch buffers (zero heap allocs in steady state!)
      struct MissItem {
-@@ -1923,21 +2222,46 @@ struct llama_ts_expert_residency::impl {
+@@ -1923,21 +2377,46 @@ struct llama_ts_expert_residency::impl {
          pump_prefetch_submissions();
      }
  
@@ -838,7 +993,7 @@ index fc30757..d99febe 100644
 +        }
 +        return cur;
 +    }
-+
+ 
 +    // Async generation prefetch for `target_il` from candidate expert list `cands[0..n_cands)`.
 +    // Records `pending_preds[target_il]` for exact per-distance hit-rate measurement, and issues
 +    // up to `cfg.max_gen_prefetch` cold expert reads on `prefetch_ios` (never alters routing!).
@@ -847,6 +1002,9 @@ index fc30757..d99febe 100644
 +            const uint32_t * cands,
 +            size_t           n_cands,
 +            uint32_t         dist) {
++        if (!cfg.enable_prefetch || cfg.max_gen_prefetch == 0u || cfg.cold_tier == LLAMA_TS_COLD_TIER_RAM_CACHE) {
++            return;
++        }
 +        if (target_il >= cfg.n_layers || !layer_active[target_il] || !cands || n_cands == 0u) return;
 +
 +        // Record prediction for exact per-distance accuracy accounting when target_il executes
@@ -855,10 +1013,7 @@ index fc30757..d99febe 100644
 +        pp.dist = std::min<uint32_t>(dist, 8u);
 +        pp.experts.assign(cands, cands + n_cands);
 +
-+        if (!cfg.enable_prefetch || cfg.max_gen_prefetch == 0u || cfg.cold_tier == LLAMA_TS_COLD_TIER_RAM_CACHE) {
-+            return;
-+        }
- 
++        const uint32_t target_ord = layer_active_ord[target_il];
          uint32_t issued_experts = 0;
          auto & plan = scratch_gen_pf_plan;
          plan.clear();
@@ -873,7 +1028,7 @@ index fc30757..d99febe 100644
  
              bool any_for_expert = false;
              for (uint8_t h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
-@@ -1945,7 +2269,7 @@ struct llama_ts_expert_residency::impl {
+@@ -1945,17 +2424,17 @@ struct llama_ts_expert_residency::impl {
                  const int8_t g = exp_gear[h][fid];
                  if (g < 0 || s3[h][g].capacity() == 0u) continue;
                  if (s3[h][g].probe_any(fid) >= 0) continue; // already resident or in-flight!
@@ -882,7 +1037,10 @@ index fc30757..d99febe 100644
  
                  uint32_t slot = 0;
                  bool wasted_prev = false;
-@@ -1955,7 +2279,7 @@ struct llama_ts_expert_residency::impl {
+-                if (!s3[h][g].reserve_for_load(fid, /*is_prefetch=*/true, slot, wasted_prev)) {
++                if (!s3[h][g].reserve_for_load(fid, /*is_prefetch=*/true, slot, wasted_prev, target_ord)) {
+                     continue;
+                 }
                  if (wasted_prev) ++stats.prefetch_wasted;
  
                  SliceReadTask t{};
@@ -891,7 +1049,7 @@ index fc30757..d99febe 100644
                      s3[h][g].abort_reserved(slot);
                      continue;
                  }
-@@ -1982,6 +2306,14 @@ struct llama_ts_expert_residency::impl {
+@@ -1982,6 +2461,14 @@ struct llama_ts_expert_residency::impl {
          pump_prefetch_submissions();
      }
  
@@ -906,7 +1064,7 @@ index fc30757..d99febe 100644
      // ------------------------------------------------------------------------
      // Per-Context Lock Release (with O(1) single-context hot cache)
      // ------------------------------------------------------------------------
-@@ -2030,7 +2362,10 @@ struct llama_ts_expert_residency::impl {
+@@ -2030,7 +2517,10 @@ struct llama_ts_expert_residency::impl {
              const int32_t * sel_exps,
              int64_t         n_tokens,
              int64_t         k_used,
@@ -918,7 +1076,17 @@ index fc30757..d99febe 100644
          const uint64_t t_fetch0 = now_ns();
          GGML_ASSERT(il < cfg.n_layers && out_exp_map_i32 != nullptr);
  
-@@ -2296,13 +2631,41 @@ struct llama_ts_expert_residency::impl {
+@@ -2148,7 +2638,8 @@ struct llama_ts_expert_residency::impl {
+                             const uint32_t pf_loc = pf.task.local_slot;
+                             wait_prefetch_slot(pf_slot, pf_gen);
+                             ++stats.prefetch_used;
+-                            s3[h][g].touch_bypass(fid);
++                            ++stats.prefetch_late;
++                            s3[h][g].consume_prefetch_bypass(fid);
+                             lock_s3(h, g, pf_loc);
+                             patch_map(h, g, e, pf_loc);
+                             ++stats.arena_hits;
+@@ -2296,13 +2787,42 @@ struct llama_ts_expert_residency::impl {
              }
          } else {
              // ================================================================
@@ -928,10 +1096,11 @@ index fc30757..d99febe 100644
              ++stats.gen_layer_evals;
 +            if (il == first_active_layer_ || gen_step_seq == 0u) {
 +                ++gen_step_seq;
-+                for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
-+                    for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
-+                        s3[h][g].set_step(gen_step_seq);
-+                    }
++            }
++            const uint32_t cur_ord = layer_active_ord[il];
++            for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
++                for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
++                    s3[h][g].set_step_layer(gen_step_seq, cur_ord);
 +                }
 +            }
              if (il == first_active_layer_) {
@@ -961,7 +1130,7 @@ index fc30757..d99febe 100644
              // Record generation picks & save for next token's L+1 prefetch
              for (int64_t i = 0; i < total_picks; ++i) {
                  const uint32_t ue = static_cast<uint32_t>(sel_exps[i]);
-@@ -2313,6 +2676,8 @@ struct llama_ts_expert_residency::impl {
+@@ -2313,6 +2833,8 @@ struct llama_ts_expert_residency::impl {
              auto & misses = scratch_misses;
              misses.clear();
              const uint8_t win_b = window_buf_for_layer(il);
@@ -970,7 +1139,7 @@ index fc30757..d99febe 100644
  
              // Pass 1: Classify pinned / S3-FIFO hits / window hits / in-flight prefetch attachments and LOCK ALL HITS FIRST!
              for (uint32_t e : scratch_unique_exps) {
-@@ -2334,6 +2699,7 @@ struct llama_ts_expert_residency::impl {
+@@ -2334,6 +2856,7 @@ struct llama_ts_expert_residency::impl {
                          lock_s3(h, g, static_cast<uint32_t>(hit_slot));
                          patch_map(h, g, e, static_cast<uint32_t>(hit_slot));
                          ++stats.arena_hits;
@@ -978,7 +1147,15 @@ index fc30757..d99febe 100644
                          continue;
                      }
  
-@@ -2378,6 +2744,7 @@ struct llama_ts_expert_residency::impl {
+@@ -2367,6 +2890,7 @@ struct llama_ts_expert_residency::impl {
+                         const uint32_t pf_aslt = pf.task.arena_slot;
+                         wait_prefetch_slot(pf_slot, pf_gen);
+                         ++stats.prefetch_used;
++                        ++stats.prefetch_late;
+                         if (pf_win) {
+                             lock_win(pf_wb);
+                             patch_map(h, g, e, pf_aslt);
+@@ -2378,6 +2902,7 @@ struct llama_ts_expert_residency::impl {
                              lock_s3(h, g, pf_loc);
                              patch_map(h, g, e, pf_loc);
                              ++stats.arena_hits;
@@ -986,7 +1163,7 @@ index fc30757..d99febe 100644
                          }
                          continue;
                      }
-@@ -2427,6 +2794,8 @@ struct llama_ts_expert_residency::impl {
+@@ -2427,6 +2952,8 @@ struct llama_ts_expert_residency::impl {
                      }
                      scratch_demand_tasks.push_back(t);
                      ++stats.misses;
@@ -995,7 +1172,7 @@ index fc30757..d99febe 100644
                      if (scratch_missed_gen[m.expert] != scratch_missed_epoch) {
                          scratch_missed_gen[m.expert] = scratch_missed_epoch;
                          ++demand_missing_experts;
-@@ -2471,6 +2840,8 @@ struct llama_ts_expert_residency::impl {
+@@ -2471,6 +2998,8 @@ struct llama_ts_expert_residency::impl {
                      }
                      scratch_demand_tasks.push_back(t);
                      ++stats.misses;
@@ -1004,7 +1181,7 @@ index fc30757..d99febe 100644
                      if (scratch_missed_gen[m.expert] != scratch_missed_epoch) {
                          scratch_missed_gen[m.expert] = scratch_missed_epoch;
                          ++demand_missing_experts;
-@@ -2491,6 +2862,19 @@ struct llama_ts_expert_residency::impl {
+@@ -2491,6 +3020,19 @@ struct llama_ts_expert_residency::impl {
                  }
              }
  
@@ -1024,7 +1201,7 @@ index fc30757..d99febe 100644
              // Record miss histogram (bucket 0..8, 9+)
              const size_t bucket = std::min<size_t>(demand_missing_experts, 9u);
              ++stats.miss_hist[bucket];
-@@ -2506,8 +2890,47 @@ struct llama_ts_expert_residency::impl {
+@@ -2506,8 +3048,47 @@ struct llama_ts_expert_residency::impl {
                  }
              }
  
@@ -1067,14 +1244,14 @@ index fc30757..d99febe 100644
 +                            static_cast<uint32_t>(tgt),
 +                            prev_gen_picks[tgt].data(),
 +                            prev_gen_picks[tgt].size(),
-+                            cfg.prefetch_ahead);
++                            /*dist=*/0u);
 +                    }
 +                }
 +            } else if (demand_missing_experts == 0u) {
                  if (il < next_active_layer.size() && next_active_layer[il] >= 0) {
                      launch_gen_prefetch(static_cast<uint32_t>(next_active_layer[il]));
                  }
-@@ -2706,16 +3129,48 @@ struct llama_ts_expert_residency::impl {
+@@ -2706,16 +3287,48 @@ struct llama_ts_expert_residency::impl {
      llama_ts_residency_stats snapshot_stats_locked() const {
          llama_ts_residency_stats st = stats;
          uint64_t ev = 0, byp = 0, age = 0;
@@ -1129,8 +1306,11 @@ index fc30757..d99febe 100644
          st.pinned_bytes       = cfg.pinned_bytes;
          st.arena_bytes        = total_arena_bytes;
          st.window_buffers     = window_buffers;
-@@ -2792,9 +3247,37 @@ struct llama_ts_expert_residency::impl {
+@@ -2790,11 +3403,40 @@ struct llama_ts_expert_residency::impl {
+            << "\"fetch_zero_miss_ms_per_gen_tok\":" << zm_ms_per_tok << ","
+            << "\"prefetch_issued\":" << st.prefetch_issued << ","
             << "\"prefetch_used\":" << st.prefetch_used << ","
++           << "\"prefetch_late\":" << st.prefetch_late << ","
             << "\"prefetch_wasted\":" << st.prefetch_wasted << ","
             << "\"prefetch_preempted\":" << st.prefetch_preempted << ","
 +           << "\"prefetch_ahead\":" << st.prefetch_ahead << ","
@@ -1167,7 +1347,7 @@ index fc30757..d99febe 100644
             << "\"crc_checks_passed\":" << st.crc_checks_passed << ","
             << "\"straddle_staged_ops\":" << st.straddle_staged_ops << ","
             << "\"startup_ms\":" << (static_cast<double>(st.startup_ns) * 1e-6) << ","
-@@ -2840,25 +3323,33 @@ struct llama_ts_expert_residency::impl {
+@@ -2840,25 +3482,33 @@ struct llama_ts_expert_residency::impl {
          const double hit_pct = (st.picks_total > 0u)
              ? (100.0 * static_cast<double>(st.pinned_hits + st.arena_hits + st.window_hits) / static_cast<double>(st.picks_total))
              : 0.0;
@@ -1183,7 +1363,7 @@ index fc30757..d99febe 100644
 -            "reads(gen=%" PRIu64 "/%.1f MiB, prompt=%" PRIu64 "/%.1f MiB, pf=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64 ") "
 +            "tritspeed offload residency [%s / %s direct=%d bonus=%d pf_ahead=%u]: pinned=%.1f MiB arena=%.1f MiB (win=%ux) ram_cache=%.1f MiB (pinned=%d) "
 +            "picks=%" PRIu64 " hit=%.2f%% (pin=%" PRIu64 " s3=%" PRIu64 " win=%" PRIu64 " miss=%" PRIu64 " miss/step=%.2f) "
-+            "reads(gen=%" PRIu64 "/%.1f MiB, prompt=%" PRIu64 "/%.1f MiB, pf=%" PRIu64 " used=%" PRIu64 " wasted=%" PRIu64 " pred=%.1f%% pol=%" PRIu64 ") "
++            "reads(gen=%" PRIu64 "/%.1f MiB, prompt=%" PRIu64 "/%.1f MiB, pf=%" PRIu64 " used=%" PRIu64 " late=%" PRIu64 " wasted=%" PRIu64 " pred=%.1f%% pol=%" PRIu64 ") "
              "h2d(gen=%" PRIu64 "/%.1f MiB/%.2f ms, prompt=%" PRIu64 "/%.1f MiB/%.2f ms) "
 -            "io_wait=%.2f ms evict=%" PRIu64,
 +            "io_wait=%.2f ms evict=%" PRIu64 " soon_reused=%" PRIu64 " bonus_saved=%" PRIu64 " bonus_decl=%" PRIu64,
@@ -1199,7 +1379,7 @@ index fc30757..d99febe 100644
              st.disk_reads_gen, static_cast<double>(st.disk_bytes_gen) / (1024.0 * 1024.0),
              st.disk_reads_prompt, static_cast<double>(st.disk_bytes_prompt) / (1024.0 * 1024.0),
 -            st.prefetch_issued, st.prefetch_used, st.prefetch_wasted,
-+            st.prefetch_issued, st.prefetch_used, st.prefetch_wasted, pred_pct, st.prefetch_pollution_evictions,
++            st.prefetch_issued, st.prefetch_used, st.prefetch_late, st.prefetch_wasted, pred_pct, st.prefetch_pollution_evictions,
              st.h2d_uploads_gen, static_cast<double>(st.h2d_bytes_gen) / (1024.0 * 1024.0), static_cast<double>(st.h2d_ns_gen) * 1e-6,
              st.h2d_uploads_prompt, static_cast<double>(st.h2d_bytes_prompt) / (1024.0 * 1024.0), static_cast<double>(st.h2d_ns_prompt) * 1e-6,
 -            static_cast<double>(st.io_wait_ns_total) * 1e-6, st.s3_evictions);
@@ -1208,7 +1388,7 @@ index fc30757..d99febe 100644
      }
  
      uint32_t first_active_layer_ = 0;
-@@ -2908,6 +3399,9 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -2908,6 +3558,9 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
      im.counts_gen.assign(total_le, 0);
      im.counts_prompt.assign(total_le, 0);
      im.prev_gen_picks.resize(im.cfg.n_layers);
@@ -1218,7 +1398,7 @@ index fc30757..d99febe 100644
      im.scratch_seen_gen.assign(im.cfg.n_experts, 0);
      im.scratch_missed_gen.assign(im.cfg.n_experts, 0);
      im.scratch_unique_exps.reserve(im.cfg.n_experts);
-@@ -3780,7 +4274,7 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
+@@ -3780,7 +4433,7 @@ std::shared_ptr<llama_ts_expert_residency> llama_ts_expert_residency::create(
      // 9. Initialize S3-FIFO caches & double-buffered layer window
      for (int h = 0; h < LLAMA_TS_RES_HALF_COUNT; ++h) {
          for (int g = 0; g < LLAMA_TS_RES_GEAR_COUNT; ++g) {
@@ -1227,12 +1407,18 @@ index fc30757..d99febe 100644
          }
      }
      im.window[0].init(im.cfg.n_experts);
-@@ -3917,6 +4411,22 @@ bool llama_ts_expert_residency::is_expert_pinned(uint32_t il, uint32_t expert_id
+@@ -3917,6 +4570,28 @@ bool llama_ts_expert_residency::is_expert_pinned(uint32_t il, uint32_t expert_id
      return pimpl->exp_pinned[0][fid] != 0u && pimpl->exp_pinned[1][fid] != 0u;
  }
  
 +bool llama_ts_expert_residency::expert_cache_bonus_enabled() const noexcept {
 +    return pimpl->cfg.expert_cache_bonus;
++}
++
++bool llama_ts_expert_residency::prefetch_enabled() const noexcept {
++    return pimpl->cfg.enable_prefetch &&
++           pimpl->cfg.max_gen_prefetch > 0u &&
++           pimpl->cfg.cold_tier != LLAMA_TS_COLD_TIER_RAM_CACHE;
 +}
 +
 +uint32_t llama_ts_expert_residency::prefetch_ahead() const noexcept {
@@ -1250,7 +1436,7 @@ index fc30757..d99febe 100644
  void llama_ts_expert_residency::fetch_layer(
          uint64_t        ctx_id,
          uint32_t        il,
-@@ -3928,6 +4438,22 @@ void llama_ts_expert_residency::fetch_layer(
+@@ -3928,6 +4603,22 @@ void llama_ts_expert_residency::fetch_layer(
      pimpl->fetch_layer_locked(ctx_id, il, sel_exps, n_tokens, k_used, out_exp_map_i32);
  }
  
@@ -1273,7 +1459,7 @@ index fc30757..d99febe 100644
  void llama_ts_expert_residency::unlock_context(uint64_t ctx_id) {
      std::lock_guard<std::mutex> lk(pimpl->mu);
      pimpl->unlock_context_locked(ctx_id);
-@@ -4000,6 +4526,9 @@ void llama_ts_expert_residency::reset_stats() {
+@@ -4000,6 +4691,9 @@ void llama_ts_expert_residency::reset_stats() {
              pimpl->s3[h][g].reset_counters();
          }
      }
@@ -1283,7 +1469,7 @@ index fc30757..d99febe 100644
  }
  
  llama_ts_expert_fetch_op_ctx * llama_ts_expert_residency::get_or_create_op_ctx(
-@@ -4011,7 +4540,10 @@ llama_ts_expert_fetch_op_ctx * llama_ts_expert_residency::get_or_create_op_ctx(
+@@ -4011,7 +4705,10 @@ llama_ts_expert_fetch_op_ctx * llama_ts_expert_residency::get_or_create_op_ctx(
      if (!ptr) {
          ptr = std::make_unique<std::vector<llama_ts_expert_fetch_op_ctx>>(pimpl->cfg.n_layers);
          for (uint32_t i = 0; i < pimpl->cfg.n_layers; ++i) {
@@ -1295,7 +1481,7 @@ index fc30757..d99febe 100644
          }
      }
      return &(*ptr)[il];
-@@ -4041,6 +4573,27 @@ void llama_ts_expert_fetch_op_cb(
+@@ -4041,6 +4738,27 @@ void llama_ts_expert_fetch_op_cb(
      const int64_t k_used   = sel->ne[0];
      const int64_t n_tokens = sel->ne[1] * sel->ne[2] * sel->ne[3];
  
@@ -1323,7 +1509,7 @@ index fc30757..d99febe 100644
      ctx->res->fetch_layer(
          ctx->ctx_id,
          ctx->il,
-@@ -4056,7 +4609,9 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
+@@ -4056,7 +4774,9 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
          uint64_t                    ctx_id,
          int                         il,
          struct ggml_tensor *        selected_experts,
@@ -1334,7 +1520,7 @@ index fc30757..d99febe 100644
      GGML_ASSERT(ctx0 != nullptr && res != nullptr && selected_experts != nullptr);
      GGML_ASSERT(il >= 0 && static_cast<uint32_t>(il) < res->n_layers());
      GGML_ASSERT(n_experts == static_cast<int>(res->n_experts()));
-@@ -4068,7 +4623,16 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
+@@ -4068,7 +4788,16 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
      llama_ts_expert_fetch_op_ctx * op_ctx =
          res->get_or_create_op_ctx(ctx_id, static_cast<uint32_t>(il));
  
@@ -1352,7 +1538,7 @@ index fc30757..d99febe 100644
      struct ggml_tensor * exp_map = ggml_custom_4d(
          ctx0,
          GGML_TYPE_I32,
-@@ -4077,7 +4641,7 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
+@@ -4077,10 +4806,125 @@ struct ggml_tensor * llama_ts_build_expert_fetch_op(
          1,
          1,
          args,
@@ -1361,8 +1547,126 @@ index fc30757..d99febe 100644
          llama_ts_expert_fetch_op_cb,
          /*n_tasks=*/1,
          op_ctx);
+     ggml_format_name(exp_map, "ts_exp_map_fetch-%d", il);
+     return exp_map;
+ }
++
++// ============================================================================
++// Thin C Policy Wrapper around `LockedS3FifoCache` (Real Code for Simulator)
++// ============================================================================
++
++struct llama_ts_s3fifo_sim {
++    LockedS3FifoCache cache;
++};
++
++extern "C" {
++
++struct llama_ts_s3fifo_sim * llama_ts_s3fifo_sim_create(
++        uint32_t n_layers,
++        uint32_t n_experts,
++        uint32_t capacity,
++        uint8_t  max_freq,
++        bool     bonus_enabled) {
++    auto * sim = new llama_ts_s3fifo_sim();
++    sim->cache.init(n_layers, n_experts, capacity, max_freq, bonus_enabled);
++    return sim;
++}
++
++void llama_ts_s3fifo_sim_free(struct llama_ts_s3fifo_sim * sim) {
++    delete sim;
++}
++
++void llama_ts_s3fifo_sim_set_step_layer(
++        struct llama_ts_s3fifo_sim * sim, uint64_t step, uint32_t layer_ord) {
++    if (sim) sim->cache.set_step_layer(step, layer_ord);
++}
++
++int32_t llama_ts_s3fifo_sim_probe_any(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t flat_id) {
++    return sim ? sim->cache.probe_any(flat_id) : -1;
++}
++
++int32_t llama_ts_s3fifo_sim_probe_ready(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t flat_id) {
++    return sim ? sim->cache.probe_ready(flat_id) : -1;
++}
++
++int32_t llama_ts_s3fifo_sim_lookup_ready(
++        struct llama_ts_s3fifo_sim * sim, uint32_t flat_id, bool * out_consumed_prefetch) {
++    if (!sim) {
++        if (out_consumed_prefetch) *out_consumed_prefetch = false;
++        return -1;
++    }
++    return sim->cache.lookup_ready(flat_id, out_consumed_prefetch);
++}
++
++void llama_ts_s3fifo_sim_lock_slot(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx) {
++    if (sim) sim->cache.lock_slot(slot_idx);
++}
++
++void llama_ts_s3fifo_sim_unlock_slot(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx) {
++    if (sim) sim->cache.unlock_slot(slot_idx);
++}
++
++bool llama_ts_s3fifo_sim_reserve_for_load(
++        struct llama_ts_s3fifo_sim * sim,
++        uint32_t                     flat_id,
++        bool                         is_prefetch,
++        uint32_t                     pending_layer_ord,
++        uint32_t *                   out_slot,
++        bool *                       out_wasted_prefetch) {
++    if (!sim || !out_slot || !out_wasted_prefetch) return false;
++    uint32_t slot = 0;
++    bool wasted = false;
++    const bool ok = sim->cache.reserve_for_load(flat_id, is_prefetch, slot, wasted, pending_layer_ord);
++    *out_slot = slot;
++    *out_wasted_prefetch = wasted;
++    return ok;
++}
++
++void llama_ts_s3fifo_sim_commit_loaded(
++        struct llama_ts_s3fifo_sim * sim,
++        uint32_t                     slot_idx,
++        bool                         force_main_warm,
++        uint8_t                      warm_freq) {
++    if (sim) sim->cache.commit_loaded(slot_idx, force_main_warm, warm_freq);
++}
++
++void llama_ts_s3fifo_sim_abort_reserved(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx) {
++    if (sim) sim->cache.abort_reserved(slot_idx);
++}
++
++void llama_ts_s3fifo_sim_update_layer_feedback(
++        struct llama_ts_s3fifo_sim * sim, uint32_t layer, uint32_t layer_hits, uint32_t layer_misses) {
++    if (sim) sim->cache.update_layer_feedback(layer, layer_hits, layer_misses);
++}
++
++void llama_ts_s3fifo_sim_decay_frequencies(struct llama_ts_s3fifo_sim * sim) {
++    if (sim) sim->cache.decay_frequencies();
++}
++
++void llama_ts_s3fifo_sim_get_stats(
++        const struct llama_ts_s3fifo_sim * sim, struct llama_ts_s3fifo_sim_stats * out) {
++    if (!sim || !out) return;
++    out->evictions                    = sim->cache.evictions();
++    out->evictions_soon_reused        = sim->cache.evictions_soon_reused();
++    out->prefetch_evictions_total     = sim->cache.prefetch_evictions_total();
++    out->prefetch_pollution_evictions = sim->cache.prefetch_pollution_evictions();
++    out->bonus_evictions_saved        = sim->cache.bonus_evictions_saved();
++    out->bonus_admit_declined         = sim->cache.bonus_admit_declined();
++    out->aging_passes                 = sim->cache.aging_passes();
++}
++
++float llama_ts_s3fifo_sim_layer_bonus(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t layer) {
++    if (!sim) return 0.0f;
++    const auto & lb = sim->cache.layer_bonuses();
++    return (layer < lb.size()) ? lb[layer] : 0.0f;
++}
++
++} // extern "C"
 diff --git a/src/llama-ts-residency.h b/src/llama-ts-residency.h
-index 3b18429..0a8ca02 100644
+index 3b18429..2511201 100644
 --- a/src/llama-ts-residency.h
 +++ b/src/llama-ts-residency.h
 @@ -148,6 +148,8 @@ struct llama_ts_residency_config {
@@ -1383,8 +1687,11 @@ index 3b18429..0a8ca02 100644
  
      // Histogram of missing experts per layer per generation eval: buckets 0..8 and 9+
      std::array<uint64_t, 10> miss_hist{};
-@@ -219,6 +223,22 @@ struct llama_ts_residency_stats {
+@@ -217,8 +221,25 @@ struct llama_ts_residency_stats {
+     // Prefetch counters
+     uint64_t prefetch_issued      = 0;
      uint64_t prefetch_used        = 0;
++    uint64_t prefetch_late        = 0; // demand attached to an in-flight prefetch and waited for completion
      uint64_t prefetch_wasted      = 0;
      uint64_t prefetch_preempted   = 0;
 +    uint64_t prefetch_pred_total  = 0; // total predicted experts evaluated at target layer
@@ -1406,7 +1713,7 @@ index 3b18429..0a8ca02 100644
  
      // Host-RAM backing cache & H2D upload counters (LLAMA_TS_COLD_TIER_RAM_CACHE + discrete GPU)
      uint64_t h2d_uploads_gen      = 0;
-@@ -245,9 +265,10 @@ struct llama_ts_residency_stats {
+@@ -245,9 +266,10 @@ struct llama_ts_residency_stats {
  struct llama_ts_expert_residency;
  
  struct llama_ts_expert_fetch_op_ctx {
@@ -1420,11 +1727,12 @@ index 3b18429..0a8ca02 100644
  };
  
  struct llama_ts_expert_residency {
-@@ -283,6 +304,11 @@ struct llama_ts_expert_residency {
+@@ -283,6 +305,12 @@ struct llama_ts_expert_residency {
  
      LLAMA_API bool is_layer_active(uint32_t il) const noexcept;
      LLAMA_API bool is_expert_pinned(uint32_t il, uint32_t expert_id) const noexcept;
 +    LLAMA_API bool expert_cache_bonus_enabled() const noexcept;
++    LLAMA_API bool prefetch_enabled() const noexcept;
 +    LLAMA_API uint32_t prefetch_ahead() const noexcept;
 +    LLAMA_API uint32_t window_prefetch_min_tokens() const noexcept;
 +    // Returns the active MoE layer index `steps` active layers ahead of `il`, or -1 if none.
@@ -1432,7 +1740,7 @@ index 3b18429..0a8ca02 100644
  
      // Core host-side fetch step executed between router and GGML_OP_TS_MOE_3GEAR.
      // Writes I32 [n_experts, 2] map into `out_exp_map_i32` (row 0 = gate_up, row 1 = down).
-@@ -294,6 +320,19 @@ struct llama_ts_expert_residency {
+@@ -294,6 +322,19 @@ struct llama_ts_expert_residency {
              int64_t         k_used,
              int32_t *       out_exp_map_i32);
  
@@ -1452,7 +1760,7 @@ index 3b18429..0a8ca02 100644
      // Release active slot locks held by `ctx_id` (safe to call at step boundary or context free).
      LLAMA_API void unlock_context(uint64_t ctx_id);
      LLAMA_API void release_context(uint64_t ctx_id);
-@@ -322,10 +361,13 @@ LLAMA_API void llama_ts_expert_fetch_op_cb(
+@@ -322,10 +363,73 @@ LLAMA_API void llama_ts_expert_fetch_op_cb(
  
  // Graph builder factory: inserts `llama_ts_expert_fetch_op_cb` on the CPU backend
  // right after `selected_experts`, returning I32 [n_experts, 2] `exp_map`.
@@ -1467,6 +1775,66 @@ index 3b18429..0a8ca02 100644
 +        int                         n_experts,
 +        int                         pred_target_il        = -1,
 +        struct ggml_tensor *        pred_selected_experts = nullptr);
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Thin C ABI wrapping the real `LockedS3FifoCache` policy inside `src/llama-ts-residency.cpp`
++// so trace-driven simulators and tests execute the exact production policy code (never a copy).
++struct llama_ts_s3fifo_sim;
++
++struct llama_ts_s3fifo_sim_stats {
++    uint64_t evictions;
++    uint64_t evictions_soon_reused;
++    uint64_t prefetch_evictions_total;
++    uint64_t prefetch_pollution_evictions;
++    uint64_t bonus_evictions_saved;
++    uint64_t bonus_admit_declined;
++    uint64_t aging_passes;
++};
++
++LLAMA_API struct llama_ts_s3fifo_sim * llama_ts_s3fifo_sim_create(
++        uint32_t n_layers,
++        uint32_t n_experts,
++        uint32_t capacity,
++        uint8_t  max_freq,
++        bool     bonus_enabled);
++LLAMA_API void    llama_ts_s3fifo_sim_free(struct llama_ts_s3fifo_sim * sim);
++LLAMA_API void    llama_ts_s3fifo_sim_set_step_layer(
++        struct llama_ts_s3fifo_sim * sim, uint64_t step, uint32_t layer_ord);
++LLAMA_API int32_t llama_ts_s3fifo_sim_probe_any(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t flat_id);
++LLAMA_API int32_t llama_ts_s3fifo_sim_probe_ready(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t flat_id);
++LLAMA_API int32_t llama_ts_s3fifo_sim_lookup_ready(
++        struct llama_ts_s3fifo_sim * sim, uint32_t flat_id, bool * out_consumed_prefetch);
++LLAMA_API void    llama_ts_s3fifo_sim_lock_slot(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx);
++LLAMA_API void    llama_ts_s3fifo_sim_unlock_slot(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx);
++LLAMA_API bool    llama_ts_s3fifo_sim_reserve_for_load(
++        struct llama_ts_s3fifo_sim * sim,
++        uint32_t                     flat_id,
++        bool                         is_prefetch,
++        uint32_t                     pending_layer_ord,
++        uint32_t *                   out_slot,
++        bool *                       out_wasted_prefetch);
++LLAMA_API void    llama_ts_s3fifo_sim_commit_loaded(
++        struct llama_ts_s3fifo_sim * sim,
++        uint32_t                     slot_idx,
++        bool                         force_main_warm,
++        uint8_t                      warm_freq);
++LLAMA_API void    llama_ts_s3fifo_sim_abort_reserved(struct llama_ts_s3fifo_sim * sim, uint32_t slot_idx);
++LLAMA_API void    llama_ts_s3fifo_sim_update_layer_feedback(
++        struct llama_ts_s3fifo_sim * sim, uint32_t layer, uint32_t layer_hits, uint32_t layer_misses);
++LLAMA_API void    llama_ts_s3fifo_sim_decay_frequencies(struct llama_ts_s3fifo_sim * sim);
++LLAMA_API void    llama_ts_s3fifo_sim_get_stats(
++        const struct llama_ts_s3fifo_sim * sim, struct llama_ts_s3fifo_sim_stats * out);
++LLAMA_API float   llama_ts_s3fifo_sim_layer_bonus(
++        const struct llama_ts_s3fifo_sim * sim, uint32_t layer);
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/src/models/minicpm5-moe.cpp b/src/models/minicpm5-moe.cpp
 index f60f042..54a43f6 100644
 --- a/src/models/minicpm5-moe.cpp
@@ -1530,7 +1898,7 @@ index f60f042..54a43f6 100644
                  layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
                  layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
 diff --git a/tests/test-tritspeed-v2-runtime.cpp b/tests/test-tritspeed-v2-runtime.cpp
-index 02bc1ab..e6b9e19 100644
+index 02bc1ab..31c7fc0 100644
 --- a/tests/test-tritspeed-v2-runtime.cpp
 +++ b/tests/test-tritspeed-v2-runtime.cpp
 @@ -1050,6 +1050,8 @@ static int test_5_cli_flag_roundtrip() {
@@ -1599,7 +1967,7 @@ index 02bc1ab..e6b9e19 100644
      // Pascal CUDA opt-in flags & --ts-stage-profile must default OFF (0) and round-trip ON (1)
      {
          CHECK(ggml_ts_get_cuda_pascal_lut() == 0, "default cuda_pascal_lut must be 0");
-@@ -2143,6 +2195,540 @@ static int test_8_ram_cache_unified_s3_mtp_safety(const fs::path & tmp_dir) {
+@@ -2143,6 +2195,647 @@ static int test_8_ram_cache_unified_s3_mtp_safety(const fs::path & tmp_dir) {
      return 0;
  }
  
@@ -1722,6 +2090,7 @@ index 02bc1ab..e6b9e19 100644
 +        };
 +
 +        uint64_t ref_digest = 0;
++        uint64_t off_gen_misses = 0;
 +        for (size_t ri = 0; ri < 5; ++ri) {
 +            const auto & rc = runs[ri];
 +            llama_ts_residency_config cfg{};
@@ -1751,12 +2120,17 @@ index 02bc1ab..e6b9e19 100644
 +            CHECK(res != nullptr, "Test 9A create() failed for %s", rc.name);
 +            CHECK(res->expert_cache_bonus_enabled() == rc.bonus, "bonus getter mismatch for %s", rc.name);
 +            CHECK(res->prefetch_ahead() == rc.pf_ahead, "prefetch_ahead getter mismatch for %s", rc.name);
++            CHECK(res->prefetch_enabled() == true, "prefetch_enabled should be true for GGUF tier");
 +
 +            ggml_tensor * a_gu = res->arena_gu(1);
 +            ggml_tensor * a_dn = res->arena_dn(1);
 +            CHECK(a_gu != nullptr && a_dn != nullptr, "Test 9A missing arena tensors");
 +
 +            std::vector<int32_t> exp_map(2u * n_experts, 0);
++            // Edge-case check: empty input (n_tokens=0 / k_used=0) must be a safe no-op
++            res->fetch_layer_ex(1u, 0u, nullptr, 0, K, exp_map.data(), -1, nullptr, 0);
++            res->fetch_layer_ex(1u, 0u, trace[0][0].data(), 1, 0, exp_map.data(), -1, nullptr, 0);
++
 +            uint64_t digest = 14695981039346656037ull;
 +
 +            for (uint32_t t = 0; t < n_steps; ++t) {
@@ -1798,19 +2172,27 @@ index 02bc1ab..e6b9e19 100644
 +            }
 +            res->release_context(1u);
 +
++            const auto st = res->get_stats();
 +            if (ri == 0) {
 +                ref_digest = digest;
++                off_gen_misses = st.gen_expert_misses;
 +            } else {
 +                CHECK(digest == ref_digest, "Test 9A digest mismatch for %s (0x%016" PRIx64 " vs 0x%016" PRIx64 ")",
 +                      rc.name, digest, ref_digest);
 +            }
 +
-+            const auto st = res->get_stats();
 +            const std::string json = res->format_telemetry_json();
 +            CHECK(st.s3_evictions > 0u, "Test 9A expected real S3-FIFO evictions for %s", rc.name);
 +            CHECK(st.s3_evictions_soon_reused > 0u, "Test 9A expected soon-reused eviction tracking > 0 for %s", rc.name);
++            CHECK(st.prefetch_pollution_evictions <= st.s3_evictions_soon_reused,
++                  "Test 9A pollution > soon_reused for %s (%" PRIu64 " > %" PRIu64 ")",
++                  rc.name, st.prefetch_pollution_evictions, st.s3_evictions_soon_reused);
++            CHECK(st.prefetch_pollution_evictions <= st.prefetch_wasted,
++                  "Test 9A pollution > prefetch_wasted for %s (%" PRIu64 " > %" PRIu64 ")",
++                  rc.name, st.prefetch_pollution_evictions, st.prefetch_wasted);
 +            CHECK(json.find("\"s3_evictions_soon_reused\":") != std::string::npos, "Missing s3_evictions_soon_reused in JSON");
 +            CHECK(json.find("\"prefetch_pollution_evictions\":") != std::string::npos, "Missing prefetch_pollution_evictions in JSON");
++            CHECK(json.find("\"prefetch_late\":") != std::string::npos, "Missing prefetch_late in JSON");
 +            CHECK(json.find("\"bonus_evictions_saved\":") != std::string::npos, "Missing bonus_evictions_saved in JSON");
 +            CHECK(json.find("\"prefetch_pred_hit_rate\":") != std::string::npos, "Missing prefetch_pred_hit_rate in JSON");
 +            if (rc.bonus) {
@@ -1824,14 +2206,19 @@ index 02bc1ab..e6b9e19 100644
 +                      "Test 9A expected prediction counters > 0 for %s", rc.name);
 +                CHECK(st.prefetch_pred_total_by_dist[rc.pf_ahead] == st.prefetch_pred_total,
 +                      "Test 9A per-distance prediction total mismatch for %s", rc.name);
++                // With pending-prefetch protection, k=1,2,3 all must strictly cut demand misses vs off!
++                CHECK(st.gen_expert_misses < off_gen_misses,
++                      "Test 9A expected %s misses (%" PRIu64 ") < off (%" PRIu64 ")",
++                      rc.name, st.gen_expert_misses, off_gen_misses);
 +            }
 +
 +            printf("  [PASS] Test 9A %-14s digest=0x%016" PRIx64 " miss/step=%.2f evict=%" PRIu64
-+                   " soon_re=%" PRIu64 " pf=%u/%u/%u pred=%.1f%% pol=%" PRIu64 " b_saved=%" PRIu64 "\n",
++                   " soon_re=%" PRIu64 " pf=%u/%u/%u/%u pred=%.1f%% pol=%" PRIu64 " b_saved=%" PRIu64 "\n",
 +                   rc.name, digest,
 +                   st.gen_tokens ? (double) st.gen_expert_misses / (double) st.gen_tokens : 0.0,
 +                   st.s3_evictions, st.s3_evictions_soon_reused,
-+                   (unsigned) st.prefetch_issued, (unsigned) st.prefetch_used, (unsigned) st.prefetch_wasted,
++                   (unsigned) st.prefetch_issued, (unsigned) st.prefetch_used,
++                   (unsigned) st.prefetch_late, (unsigned) st.prefetch_wasted,
 +                   st.prefetch_pred_total ? (100.0 * (double) st.prefetch_pred_hits / (double) st.prefetch_pred_total) : 0.0,
 +                   st.prefetch_pollution_evictions, st.bonus_evictions_saved);
 +        }
@@ -2013,6 +2400,32 @@ index 02bc1ab..e6b9e19 100644
 +
 +        std::vector<float> ref_logits;
 +        uint64_t ref_hash = 0;
++        uint64_t ref_picks_hash = 0;
++        uint64_t ref_picks_seen = 0;
++
++        struct PickDigestState {
++            uint64_t hash = 14695981039346656037ull;
++            uint64_t seen = 0;
++        };
++        auto pick_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
++            if (!t || t->name[0] == '\0') return false;
++            if (std::strncmp(t->name, "ffn_moe_topk-", 13) != 0) return false;
++            if (std::strchr(t->name, ' ') != nullptr) return false; // skip " (cont)" copy
++            if (ask) return true;
++            auto * st = static_cast<PickDigestState *>(user_data);
++            if (t->type == GGML_TYPE_I32 && t->data != nullptr) {
++                st->hash = fnv1a_64_bytes(st->hash, t->name, std::strlen(t->name));
++                const uint8_t * base = static_cast<const uint8_t *>(t->data);
++                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
++                    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
++                        const int32_t v = *reinterpret_cast<const int32_t *>(base + i1 * t->nb[1] + i0 * t->nb[0]);
++                        st->hash = fnv1a_64_bytes(st->hash, &v, sizeof(v));
++                        ++st->seen;
++                    }
++                }
++            }
++            return true;
++        };
 +
 +        for (size_t ri = 0; ri < 6; ++ri) {
 +            const auto & mr = mruns[ri];
@@ -2026,7 +2439,7 @@ index 02bc1ab..e6b9e19 100644
 +                mp.ts_pin_ratio                  = 0.0f; // 0 pinned -> 100% experts through S3-FIFO/window!
 +                mp.ts_expert_budget_gb           = forced_arena_gb;
 +                mp.ts_arena_gb                   = forced_arena_gb;
-+                mp.ts_window_prefetch_min_tokens = 8; // 4-tok prompt + 1-tok decode both hit S3-FIFO!
++                mp.ts_window_prefetch_min_tokens = 8; // Turn 1 (8-tok) hits prompt window; Turn 2 (5-tok remainder) & 1-tok decode hit S3-FIFO!
 +                mp.ts_direct_io_qd               = 16;
 +                mp.ts_expert_cache_bonus         = mr.bonus;
 +                mp.ts_expert_prefetch_ahead      = mr.pf_ahead;
@@ -2036,42 +2449,79 @@ index 02bc1ab..e6b9e19 100644
 +            llama_model * model = llama_model_load_from_file(gguf_path.c_str(), mp);
 +            CHECK(model != nullptr, "Test 9B llama_model_load_from_file failed for %s", mr.name);
 +
++            PickDigestState pstate{};
 +            llama_context_params cp = llama_context_default_params();
 +            cp.n_ctx = 128; cp.n_batch = 16; cp.n_threads = 2; cp.no_perf = true;
++            cp.cb_eval = pick_cb;
++            cp.cb_eval_user_data = &pstate;
 +            llama_context * ctx = llama_init_from_model(model, cp);
 +            CHECK(ctx != nullptr, "Test 9B llama_init_from_model failed for %s", mr.name);
 +
 +            llama_batch_ext * batch = llama_batch_ext_init(ctx);
 +            std::vector<float> all_logits;
 +            uint64_t lhash = 14695981039346656037ull;
++            llama_pos cur_pos = 0;
 +
-+            // Prompt: 4 tokens
-+            const llama_token prompt[4] = { 0, 7, 19, 33 };
-+            for (int i = 0; i < 4; ++i) {
-+                int32_t idx = llama_batch_ext_add_token(batch, 0, prompt[i]);
-+                llama_pos pos = i;
++            // Turn 1 prompt: 8 tokens (>= window_prefetch_min_tokens=8 -> exercises prompt window mode & n_args=1!)
++            const llama_token prompt1[8] = { 0, 7, 19, 33, 41, 12, 55, 3 };
++            for (int i = 0; i < 8; ++i) {
++                int32_t idx = llama_batch_ext_add_token(batch, 0, prompt1[i]);
++                llama_pos pos = cur_pos++;
 +                llama_batch_ext_set_pos(batch, idx, &pos);
-+                if (i == 3) llama_batch_ext_set_output_logits(batch, idx, true);
++                if (i == 7) llama_batch_ext_set_output_logits(batch, idx, true);
 +            }
-+            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "Test 9B prompt failed for %s", mr.name);
-+            const float * lp = llama_get_logits_ith(ctx, 3);
-+            CHECK(lp != nullptr, "Test 9B prompt logits null");
-+            all_logits.insert(all_logits.end(), lp, lp + n_vocab);
-+            lhash = fnv1a_64_bytes(lhash, lp, n_vocab * sizeof(float));
-+            llama_token next_tok = static_cast<llama_token>(std::max_element(lp, lp + n_vocab) - lp);
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "Test 9B turn-1 prompt failed for %s", mr.name);
++            const float * lp1 = llama_get_logits_ith(ctx, 7);
++            CHECK(lp1 != nullptr, "Test 9B turn-1 prompt logits null");
++            all_logits.insert(all_logits.end(), lp1, lp1 + n_vocab);
++            lhash = fnv1a_64_bytes(lhash, lp1, n_vocab * sizeof(float));
++            llama_token next_tok = static_cast<llama_token>(std::max_element(lp1, lp1 + n_vocab) - lp1);
 +
-+            // 20 decode steps (varying input tokens so routers explore all experts & force heavy S3-FIFO eviction!)
-+            for (int step = 0; step < 20; ++step) {
++            // Turn 1 decode: 12 single-token steps (transitions prompt n_args=1 -> decode n_args=2 on same ctx_id!)
++            for (int step = 0; step < 12; ++step) {
 +                llama_batch_ext_clear(batch);
 +                const llama_token tok_in = static_cast<llama_token>((next_tok + step * 5 + 3) % (int) n_vocab);
 +                int32_t idx = llama_batch_ext_add_token(batch, 0, tok_in);
-+                llama_pos pos = 4 + step;
++                llama_pos pos = cur_pos++;
 +                llama_batch_ext_set_pos(batch, idx, &pos);
 +                llama_batch_ext_set_output_logits(batch, idx, true);
 +                CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0,
-+                      "Test 9B decode step %d failed for %s", step, mr.name);
++                      "Test 9B turn-1 decode step %d failed for %s", step, mr.name);
 +                const float * ld = llama_get_logits_ith(ctx, 0);
-+                CHECK(ld != nullptr, "Test 9B decode logits null");
++                CHECK(ld != nullptr, "Test 9B turn-1 decode logits null");
++                all_logits.insert(all_logits.end(), ld, ld + n_vocab);
++                lhash = fnv1a_64_bytes(lhash, ld, n_vocab * sizeof(float));
++                next_tok = static_cast<llama_token>(std::max_element(ld, ld + n_vocab) - ld);
++            }
++
++            // Turn 2 follow-up prompt (chunk remainder: 5 tokens < 8 -> multi-token batch in gen mode!)
++            llama_batch_ext_clear(batch);
++            const llama_token prompt2[5] = { 2, 17, 29, 44, 61 };
++            for (int i = 0; i < 5; ++i) {
++                int32_t idx = llama_batch_ext_add_token(batch, 0, prompt2[i]);
++                llama_pos pos = cur_pos++;
++                llama_batch_ext_set_pos(batch, idx, &pos);
++                if (i == 4) llama_batch_ext_set_output_logits(batch, idx, true);
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "Test 9B turn-2 prompt failed for %s", mr.name);
++            const float * lp2 = llama_get_logits_ith(ctx, 4);
++            CHECK(lp2 != nullptr, "Test 9B turn-2 prompt logits null");
++            all_logits.insert(all_logits.end(), lp2, lp2 + n_vocab);
++            lhash = fnv1a_64_bytes(lhash, lp2, n_vocab * sizeof(float));
++            next_tok = static_cast<llama_token>(std::max_element(lp2, lp2 + n_vocab) - lp2);
++
++            // Turn 2 decode: 10 single-token steps
++            for (int step = 0; step < 10; ++step) {
++                llama_batch_ext_clear(batch);
++                const llama_token tok_in = static_cast<llama_token>((next_tok + step * 7 + 11) % (int) n_vocab);
++                int32_t idx = llama_batch_ext_add_token(batch, 0, tok_in);
++                llama_pos pos = cur_pos++;
++                llama_batch_ext_set_pos(batch, idx, &pos);
++                llama_batch_ext_set_output_logits(batch, idx, true);
++                CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0,
++                      "Test 9B turn-2 decode step %d failed for %s", step, mr.name);
++                const float * ld = llama_get_logits_ith(ctx, 0);
++                CHECK(ld != nullptr, "Test 9B turn-2 decode logits null");
 +                all_logits.insert(all_logits.end(), ld, ld + n_vocab);
 +                lhash = fnv1a_64_bytes(lhash, ld, n_vocab * sizeof(float));
 +                next_tok = static_cast<llama_token>(std::max_element(ld, ld + n_vocab) - ld);
@@ -2081,14 +2531,30 @@ index 02bc1ab..e6b9e19 100644
 +            llama_free(ctx);
 +            llama_model_free(model);
 +
++            // Expected executed router picks (last layer uses inp_out_ids=1 on multi-token prompts):
++            //   Turn 1 prompt (8 tok): 5*8*2 + 1*1*2 = 82
++            //   Turn 1 decode (12 tok): 12*6*2 = 144
++            //   Turn 2 prompt (5 tok): 5*5*2 + 1*1*2 = 52
++            //   Turn 2 decode (10 tok): 10*6*2 = 120
++            //   Total = 398 executed router picks
++            const uint64_t expected_picks = (5u * 8u + 1u + 12u * n_layer + 5u * 5u + 1u + 10u * n_layer) * n_exp_used;
++            CHECK(pstate.seen == expected_picks,
++                  "Test 9B executed router picks count mismatch for %s: got %" PRIu64 " expected %" PRIu64,
++                  mr.name, pstate.seen, expected_picks);
++
 +            if (ri == 0) {
-+                ref_logits = all_logits;
-+                ref_hash   = lhash;
++                ref_logits     = all_logits;
++                ref_hash       = lhash;
++                ref_picks_hash = pstate.hash;
++                ref_picks_seen = pstate.seen;
 +            } else {
 +                float max_d = 0.0f;
 +                for (size_t i = 0; i < ref_logits.size(); ++i) {
 +                    max_d = std::max(max_d, std::fabs(ref_logits[i] - all_logits[i]));
 +                }
++                CHECK(pstate.hash == ref_picks_hash && pstate.seen == ref_picks_seen,
++                      "Test 9B ROUTER PICKS BIT-IDENTITY FAILED for %s: picks_hash=0x%016" PRIx64 " vs ref=0x%016" PRIx64,
++                      mr.name, pstate.hash, ref_picks_hash);
 +                CHECK(max_d == 0.0f && lhash == ref_hash,
 +                      "Test 9B BIT-IDENTITY FAILED for %s: max_diff=%.6e hash=0x%016" PRIx64 " vs ref=0x%016" PRIx64,
 +                      mr.name, max_d, lhash, ref_hash);
@@ -2109,11 +2575,17 @@ index 02bc1ab..e6b9e19 100644
 +                const uint64_t evicts   = extract_u64("s3_evictions");
 +                const uint64_t pf_iss   = extract_u64("prefetch_issued");
 +                const uint64_t pf_used  = extract_u64("prefetch_used");
++                const uint64_t pf_late  = extract_u64("prefetch_late");
++                const uint64_t pf_wst   = extract_u64("prefetch_wasted");
++                const uint64_t pf_pol   = extract_u64("prefetch_pollution_evictions");
 +                const uint64_t pred_tot = extract_u64("prefetch_pred_total");
 +                const uint64_t pred_hit = extract_u64("prefetch_pred_hits");
 +                const uint64_t soon_re  = extract_u64("s3_evictions_soon_reused");
 +                const uint64_t b_saved  = extract_u64("bonus_evictions_saved");
 +                CHECK(evicts > 0u, "Test 9B expected real S3-FIFO evictions for %s (got 0)", mr.name);
++                CHECK(pf_pol <= pf_wst && pf_pol <= soon_re,
++                      "Test 9B pollution bound violated for %s (pol=%" PRIu64 ", wst=%" PRIu64 ", soon_re=%" PRIu64 ")",
++                      mr.name, pf_pol, pf_wst, soon_re);
 +                if (mr.bonus) {
 +                    CHECK(jline.find("\"bonus_enabled\":true") != std::string::npos,
 +                          "Test 9B expected bonus_enabled:true in JSON for %s", mr.name);
@@ -2123,11 +2595,14 @@ index 02bc1ab..e6b9e19 100644
 +                          "Test 9B expected graph lookahead prefetch_issued>0 & pred_total>0 for %s (iss=%" PRIu64 ", pred=%" PRIu64 ")",
 +                          mr.name, pf_iss, pred_tot);
 +                }
-+                printf("  [PASS] Test 9B %-14s logits_hash=0x%016" PRIx64 " (BIT-EXACT) evict=%" PRIu64
-+                       " soon_re=%" PRIu64 " pf_iss=%" PRIu64 " pf_used=%" PRIu64 " pred=%" PRIu64 "/%" PRIu64 " b_saved=%" PRIu64 "\n",
-+                       mr.name, lhash, evicts, soon_re, pf_iss, pf_used, pred_hit, pred_tot, b_saved);
++                printf("  [PASS] Test 9B %-14s logits=0x%016" PRIx64 " picks=0x%016" PRIx64 " (%" PRIu64 " picks, BIT-EXACT) "
++                       "evict=%" PRIu64 " soon_re=%" PRIu64 " pf=%u/%u/%u/%u pred=%" PRIu64 "/%" PRIu64 " pol=%" PRIu64 " b_saved=%" PRIu64 "\n",
++                       mr.name, lhash, pstate.hash, pstate.seen, evicts, soon_re,
++                       (unsigned) pf_iss, (unsigned) pf_used, (unsigned) pf_late, (unsigned) pf_wst,
++                       pred_hit, pred_tot, pf_pol, b_saved);
 +            } else {
-+                printf("  [PASS] Test 9B %-14s logits_hash=0x%016" PRIx64 " (FULL-RAM REFERENCE)\n", mr.name, lhash);
++                printf("  [PASS] Test 9B %-14s logits=0x%016" PRIx64 " picks=0x%016" PRIx64 " (%" PRIu64 " picks, FULL-RAM REFERENCE)\n",
++                       mr.name, lhash, pstate.hash, pstate.seen);
 +            }
 +        }
 +
@@ -2140,7 +2615,7 @@ index 02bc1ab..e6b9e19 100644
  } // namespace
  
  int main(int argc, char ** argv) {
-@@ -2176,6 +2762,7 @@ int main(int argc, char ** argv) {
+@@ -2176,6 +2869,7 @@ int main(int argc, char ** argv) {
      if (test_6_adversarial_regressions(tmp_dir) != 0) return 1;
      if (test_7_ram_cache_residency(tmp_dir) != 0) return 1;
      if (test_8_ram_cache_unified_s3_mtp_safety(tmp_dir) != 0) return 1;
@@ -2150,56 +2625,173 @@ index 02bc1ab..e6b9e19 100644
      return 0;
 diff --git a/tests/test_ts_expert_cache_sim.py b/tests/test_ts_expert_cache_sim.py
 new file mode 100644
-index 0000000..ef944d1
+index 0000000..755d611
 --- /dev/null
 +++ b/tests/test_ts_expert_cache_sim.py
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,839 @@
 +"""Trace-driven expert-cache simulator & unit tests for TritSpeed mFlashKV ideas.
 +
-+Models the exact `LockedS3FifoCache` eviction/admission behavior in
-+`src/llama-ts-residency.cpp` and evaluates the two exact mFlashKV adaptations:
-+  1. Residency bonus for keep/evict and speculative-prefetch admission only:
-+     per-layer adaptive bonus tuned from measured misses and hit-density vs
-+     target, applied to near-tie victim selection at Main head (bounded 4-slot
-+     scan, age-gated so domain shifts stay fast), resident hit credit (+1 freq
-+     cap on pressured high-reuse layers), fast-evict probation for low-reuse
-+     streaming misses, and hot-resident protection against speculative prefetch
-+     pollution.
-+  2. Earlier prefetch timing only:
-+     predict layer L from L-1, L-2, L-3 hidden states (`router_L @ h_{L-k}`) or
-+     from the previous token, issue async reads early, and still route 100%
-+     exactly at layer L.
++Drives the REAL C++ `LockedS3FifoCache` policy compiled into `libllama` via the
++thin `llama_ts_s3fifo_sim_*` C ABI (`src/llama-ts-residency.cpp`) — never a
++Python reimplementation or copy — and models async in-flight prefetch reads,
++slot locking, pending-prefetch protection, residency bonus keep/evict &
++admission, and exact `pf_used` / `pf_late` / `pf_wasted` / `pollution` /
++`soon_reused` counters.
 +
 +Run tests:
-+    /home/brewerm/claude-project/builds/neon-cache-Cd-20261225/venv-t05/bin/python -I -B ts-tree/tests/test_ts_expert_cache_sim.py -v
++    python3 -I -B tests/test_ts_expert_cache_sim.py -v
 +
 +Run full comparative report:
-+    /home/brewerm/claude-project/builds/neon-cache-Cd-20261225/venv-t05/bin/python -I -B ts-tree/tests/test_ts_expert_cache_sim.py --report
++    python3 -I -B tests/test_ts_expert_cache_sim.py --report
++
++Optional library path override:
++    LLAMA_LIB_PATH=/path/to/libllama.so python3 -I -B tests/test_ts_expert_cache_sim.py -v
 +"""
 +
 +from __future__ import annotations
 +
 +import argparse
-+from collections import deque
++import ctypes
 +from dataclasses import dataclass, field
 +import hashlib
 +import math
++import os
++from pathlib import Path
++import struct
 +import unittest
 +from typing import Dict, List, Optional, Tuple
 +
 +import numpy as np
 +
++_UINT32_MAX = 0xFFFFFFFF
 +
-+@dataclass
-+class SimSlot:
-+    slot_id: int
-+    flat_id: int = -1
-+    freq: int = 0
-+    loc: str = "FREE"  # FREE, SMALL, MAIN
-+    was_prefetched: bool = False
-+    from_ghost: bool = False
-+    last_access_step: int = 0
-+    pf_evict_seq: int = 0
++
++class _CStats(ctypes.Structure):
++    _fields_ = [
++        ("evictions", ctypes.c_uint64),
++        ("evictions_soon_reused", ctypes.c_uint64),
++        ("prefetch_evictions_total", ctypes.c_uint64),
++        ("prefetch_pollution_evictions", ctypes.c_uint64),
++        ("bonus_evictions_saved", ctypes.c_uint64),
++        ("bonus_admit_declined", ctypes.c_uint64),
++        ("aging_passes", ctypes.c_uint64),
++    ]
++
++
++_LIB_CACHE: Optional[ctypes.CDLL] = None
++_LIB_PATH_OVERRIDE: Optional[str] = None
++
++
++def _find_llama_lib(explicit: Optional[str] = None) -> Path:
++    candidates: List[Path] = []
++    if explicit:
++        candidates.append(Path(explicit))
++    env_p = os.environ.get("LLAMA_LIB_PATH")
++    if env_p:
++        candidates.append(Path(env_p))
++
++    here = Path(__file__).resolve()
++    repo_root = here.parent.parent
++    parent_root = repo_root.parent
++    lib_names = ("libllama.so", "libllama.dylib", "llama.dll")
++    search_dirs = [
++        parent_root / "tmp" / "build-cpu" / "bin",
++        repo_root / "build" / "bin",
++        repo_root / "build-cpu" / "bin",
++        repo_root / "build-cuda" / "bin",
++        repo_root / "build-metal" / "bin",
++        parent_root / "build" / "bin",
++        Path.cwd() / "tmp" / "build-cpu" / "bin",
++        Path.cwd() / "build" / "bin",
++    ]
++    for d in search_dirs:
++        for name in lib_names:
++            candidates.append(d / name)
++
++    for cand in candidates:
++        if cand.is_file():
++            return cand
++    searched = ", ".join(str(c) for c in candidates[:10])
++    raise RuntimeError(
++        f"Could not locate compiled libllama shared library for real C++ policy sim "
++        f"(set LLAMA_LIB_PATH or --lib; searched: {searched})"
++    )
++
++
++def _load_llama_lib(explicit: Optional[str] = None) -> ctypes.CDLL:
++    global _LIB_CACHE
++    if _LIB_CACHE is not None and explicit is None:
++        return _LIB_CACHE
++    path = _find_llama_lib(explicit or _LIB_PATH_OVERRIDE)
++    lib = ctypes.CDLL(str(path))
++
++    lib.llama_ts_s3fifo_sim_create.argtypes = [
++        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint8, ctypes.c_bool
++    ]
++    lib.llama_ts_s3fifo_sim_create.restype = ctypes.c_void_p
++
++    lib.llama_ts_s3fifo_sim_free.argtypes = [ctypes.c_void_p]
++    lib.llama_ts_s3fifo_sim_free.restype = None
++
++    lib.llama_ts_s3fifo_sim_set_step_layer.argtypes = [
++        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32
++    ]
++    lib.llama_ts_s3fifo_sim_set_step_layer.restype = None
++
++    lib.llama_ts_s3fifo_sim_probe_any.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_probe_any.restype = ctypes.c_int32
++
++    lib.llama_ts_s3fifo_sim_probe_ready.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_probe_ready.restype = ctypes.c_int32
++
++    lib.llama_ts_s3fifo_sim_lookup_ready.argtypes = [
++        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_bool)
++    ]
++    lib.llama_ts_s3fifo_sim_lookup_ready.restype = ctypes.c_int32
++
++    lib.llama_ts_s3fifo_sim_lock_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_lock_slot.restype = None
++
++    lib.llama_ts_s3fifo_sim_unlock_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_unlock_slot.restype = None
++
++    lib.llama_ts_s3fifo_sim_reserve_for_load.argtypes = [
++        ctypes.c_void_p,
++        ctypes.c_uint32,
++        ctypes.c_bool,
++        ctypes.c_uint32,
++        ctypes.POINTER(ctypes.c_uint32),
++        ctypes.POINTER(ctypes.c_bool),
++    ]
++    lib.llama_ts_s3fifo_sim_reserve_for_load.restype = ctypes.c_bool
++
++    lib.llama_ts_s3fifo_sim_commit_loaded.argtypes = [
++        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint8
++    ]
++    lib.llama_ts_s3fifo_sim_commit_loaded.restype = None
++
++    lib.llama_ts_s3fifo_sim_abort_reserved.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_abort_reserved.restype = None
++
++    lib.llama_ts_s3fifo_sim_update_layer_feedback.argtypes = [
++        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32
++    ]
++    lib.llama_ts_s3fifo_sim_update_layer_feedback.restype = None
++
++    lib.llama_ts_s3fifo_sim_decay_frequencies.argtypes = [ctypes.c_void_p]
++    lib.llama_ts_s3fifo_sim_decay_frequencies.restype = None
++
++    lib.llama_ts_s3fifo_sim_get_stats.argtypes = [
++        ctypes.c_void_p, ctypes.POINTER(_CStats)
++    ]
++    lib.llama_ts_s3fifo_sim_get_stats.restype = None
++
++    lib.llama_ts_s3fifo_sim_layer_bonus.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
++    lib.llama_ts_s3fifo_sim_layer_bonus.restype = ctypes.c_float
++
++    if explicit is None:
++        _LIB_CACHE = lib
++    return lib
 +
 +
 +@dataclass
@@ -2212,6 +2804,7 @@ index 0000000..ef944d1
 +    evictions_soon_reused: int = 0
 +    prefetch_issued: int = 0
 +    prefetch_used: int = 0
++    prefetch_late: int = 0
 +    prefetch_wasted: int = 0
 +    prefetch_evictions_total: int = 0
 +    prefetch_pollution_evictions: int = 0
@@ -2238,8 +2831,8 @@ index 0000000..ef944d1
 +        return (self.gen_tokens * 1000.0 / self.sim_total_ms) if self.sim_total_ms > 0.0 else 0.0
 +
 +
-+class S3FifoExpertCacheSim:
-+    """1:1 model of `LockedS3FifoCache` in `src/llama-ts-residency.cpp`."""
++class RealLockedS3FifoCache:
++    """Direct ctypes handle to the production C++ `LockedS3FifoCache`."""
 +
 +    def __init__(
 +        self,
@@ -2248,339 +2841,95 @@ index 0000000..ef944d1
 +        capacity: int,
 +        bonus_enabled: bool = False,
 +        max_freq: int = 3,
-+        soon_reuse_window: int = 8,
-+        crf_half_life: float = 8.0,
-+        max_save_age: int = 6,
-+        bonus_window_k: int = 4,
-+        tie_margin: float = 0.25,
-+        bonus_max: float = 1.0,
-+        bonus_min: float = -0.5,
-+        pf_admit_max_age: int = 2,
++        lib_path: Optional[str] = None,
 +    ) -> None:
++        self._lib = _load_llama_lib(lib_path)
 +        self.n_layers = n_layers
 +        self.n_experts = n_experts
 +        self.cap = capacity
-+        self.bonus_enabled = bonus_enabled
-+        self.max_freq = max_freq
-+        self.soon_reuse_window = soon_reuse_window
-+        self.crf_half_life = crf_half_life
-+        self.max_save_age = max_save_age
-+        self.bonus_window_k = bonus_window_k
-+        self.tie_margin = tie_margin
-+        self.bonus_max = bonus_max
-+        self.bonus_min = bonus_min
-+        self.pf_admit_max_age = pf_admit_max_age
++        self._handle = self._lib.llama_ts_s3fifo_sim_create(
++            n_layers, n_experts, capacity, max_freq, bonus_enabled
++        )
++        if not self._handle:
++            raise RuntimeError("llama_ts_s3fifo_sim_create returned null")
 +
-+        self.small_cap = max(1, capacity // 10) if capacity >= 2 else capacity
-+        self.main_cap = capacity - self.small_cap
-+        self.ghost_cap = max(1, capacity)
++    def close(self) -> None:
++        if self._handle:
++            self._lib.llama_ts_s3fifo_sim_free(self._handle)
++            self._handle = None
 +
-+        self.slots: List[SimSlot] = [SimSlot(i) for i in range(capacity)]
-+        self.free_stack: List[int] = list(reversed(range(capacity)))
-+        self.flat_to_slot: Dict[int, int] = {}
-+        self.small_q: deque[int] = deque()
-+        self.main_q: deque[int] = deque()
++    def __enter__(self) -> "RealLockedS3FifoCache":
++        return self
 +
-+        self.ghost_ring: List[int] = [-1] * self.ghost_cap
-+        self.ghost_pos: Dict[int, int] = {}
-+        self.ghost_head: int = 0
++    def __exit__(self, exc_type, exc, tb) -> None:
++        self.close()
 +
-+        self.cur_step: int = 1
-+        self.locked_slots: set[int] = set()
-+
-+        # Short-horizon decayed expert heat (CRF), retained across evictions
-+        self.crf: List[float] = [0.0] * (n_layers * n_experts)
-+        self.crf_last_step: List[int] = [0] * (n_layers * n_experts)
-+
-+        # Per-layer adaptive residency bonus tuned from measured misses & hit-density vs target
-+        self.layer_bonus: List[float] = [0.0] * n_layers
-+        self.layer_hit_ema: List[float] = [0.0] * n_layers
-+        self.layer_miss_ema: List[float] = [0.0] * n_layers
-+
-+        # Eviction regret & exact prefetched-but-unused cache pollution tracking
-+        self.evicted_at_step: Dict[int, int] = {}
-+        self.evicted_by_pf_seq: Dict[int, int] = {}
-+        self.pf_evict_seq: int = 0
-+        self.pf_seq_used: List[int] = [0] * 4096
-+
-+        self.stats = SimStats()
++    def __del__(self) -> None:
++        self.close()
 +
 +    def flat_id(self, layer: int, expert: int) -> int:
 +        return layer * self.n_experts + expert
 +
-+    def layer_of(self, flat_id: int) -> int:
-+        return flat_id // self.n_experts
++    def set_step_layer(self, step: int, layer_ord: int) -> None:
++        self._lib.llama_ts_s3fifo_sim_set_step_layer(self._handle, step, layer_ord)
 +
-+    def _decayed_crf(self, fid: int) -> float:
-+        c = self.crf[fid]
-+        if c <= 0.0:
-+            return 0.0
-+        dt = max(0, self.cur_step - self.crf_last_step[fid])
-+        if dt == 0:
-+            return c
-+        return c * (0.5 ** (dt / self.crf_half_life))
++    def probe_any(self, layer: int, expert: int) -> int:
++        return int(self._lib.llama_ts_s3fifo_sim_probe_any(self._handle, self.flat_id(layer, expert)))
 +
-+    def _touch_crf(self, fid: int) -> None:
-+        self.crf[fid] = self._decayed_crf(fid) + 1.0
-+        self.crf_last_step[fid] = self.cur_step
++    def probe_ready(self, layer: int, expert: int) -> int:
++        return int(self._lib.llama_ts_s3fifo_sim_probe_ready(self._handle, self.flat_id(layer, expert)))
 +
-+    def _keep_score(self, sl: SimSlot) -> float:
-+        layer = self.layer_of(sl.flat_id)
-+        heat = math.log2(1.0 + self._decayed_crf(sl.flat_id))
-+        age = max(0, self.cur_step - sl.last_access_step)
-+        rec = 0.5 / (1.0 + 0.25 * age)
-+        pf_pen = -1.0 if sl.was_prefetched else 0.0
-+        l_bonus = self.layer_bonus[layer] * (1.0 / (1.0 + 0.1 * age)) if 0 <= layer < self.n_layers else 0.0
-+        return heat + rec + l_bonus + pf_pen
++    def lookup_ready(self, layer: int, expert: int) -> Tuple[int, bool]:
++        consumed = ctypes.c_bool(False)
++        slot = int(
++            self._lib.llama_ts_s3fifo_sim_lookup_ready(
++                self._handle, self.flat_id(layer, expert), ctypes.byref(consumed)
++            )
++        )
++        return slot, bool(consumed.value)
 +
-+    def _ghost_insert(self, fid: int) -> None:
-+        if fid in self.ghost_pos:
-+            return
-+        pos = self.ghost_head
-+        old = self.ghost_ring[pos]
-+        if old >= 0 and self.ghost_pos.get(old) == pos:
-+            del self.ghost_pos[old]
-+        self.ghost_ring[pos] = fid
-+        self.ghost_pos[fid] = pos
-+        self.ghost_head = (self.ghost_head + 1) % self.ghost_cap
++    def lock_slot(self, slot: int) -> None:
++        self._lib.llama_ts_s3fifo_sim_lock_slot(self._handle, slot)
 +
-+    def _ghost_consume(self, fid: int) -> bool:
-+        pos = self.ghost_pos.pop(fid, None)
-+        if pos is None:
-+            return False
-+        self.ghost_ring[pos] = -1
-+        return True
++    def unlock_slot(self, slot: int) -> None:
++        self._lib.llama_ts_s3fifo_sim_unlock_slot(self._handle, slot)
 +
-+    def _record_eviction(self, sl: SimSlot, is_prefetch_insert: bool) -> int:
-+        old_fid = sl.flat_id
-+        if sl.was_prefetched:
-+            self.stats.prefetch_wasted += 1
-+        if old_fid in self.flat_to_slot:
-+            del self.flat_to_slot[old_fid]
-+        self.evicted_at_step[old_fid] = self.cur_step
-+        seq = 0
-+        if is_prefetch_insert:
-+            self.stats.prefetch_evictions_total += 1
-+            self.pf_evict_seq += 1
-+            seq = self.pf_evict_seq
-+            self.pf_seq_used[seq & 4095] = 0
-+            self.evicted_by_pf_seq[old_fid] = seq
-+        else:
-+            self.evicted_by_pf_seq[old_fid] = 0
-+        sl.loc = "FREE"
-+        self.stats.evictions += 1
-+        return seq
++    def reserve_for_load(
++        self, layer: int, expert: int, is_prefetch: bool, pending_layer_ord: int = _UINT32_MAX
++    ) -> Tuple[Optional[int], bool]:
++        out_slot = ctypes.c_uint32(0)
++        out_wasted = ctypes.c_bool(False)
++        ok = bool(
++            self._lib.llama_ts_s3fifo_sim_reserve_for_load(
++                self._handle,
++                self.flat_id(layer, expert),
++                is_prefetch,
++                pending_layer_ord,
++                ctypes.byref(out_slot),
++                ctypes.byref(out_wasted),
++            )
++        )
++        return (int(out_slot.value) if ok else None), bool(out_wasted.value)
 +
-+    def _should_decline_prefetch(self, victim_sl: SimSlot, incoming_layer: int) -> bool:
-+        """Decline a speculative prefetch from a low-reuse streaming layer if it would
-+        evict a freshly-used demand-proven expert from a high-reuse layer."""
-+        if not self.bonus_enabled or victim_sl.was_prefetched:
-+            return False
-+        if incoming_layer < 0 or incoming_layer >= self.n_layers:
-+            return False
-+        if self.layer_bonus[incoming_layer] >= -0.2:
-+            return False
-+        v_layer = self.layer_of(victim_sl.flat_id)
-+        if v_layer < 0 or v_layer >= self.n_layers:
-+            return False
-+        age = max(0, self.cur_step - victim_sl.last_access_step)
-+        return self.layer_bonus[v_layer] >= 0.4 and age <= self.pf_admit_max_age
++    def commit_loaded(self, slot: int, force_main_warm: bool = False, warm_freq: int = 3) -> None:
++        self._lib.llama_ts_s3fifo_sim_commit_loaded(self._handle, slot, force_main_warm, warm_freq)
 +
-+    def _evict_from_small(self, is_prefetch_insert: bool, incoming_layer: int) -> Tuple[int, int]:
-+        limit = len(self.small_q)
-+        for _ in range(limit):
-+            idx = self.small_q.popleft()
-+            sl = self.slots[idx]
-+            if idx in self.locked_slots:
-+                self.small_q.append(idx)
-+                continue
-+            if sl.freq > 0 and self.main_cap > 0:
-+                sl.freq = 0
-+                sl.loc = "MAIN"
-+                self.main_q.append(idx)
-+                if len(self.main_q) > self.main_cap:
-+                    mv, mseq = self._evict_from_main(is_prefetch_insert, incoming_layer)
-+                    if mv >= 0:
-+                        return mv, mseq
-+            else:
-+                if is_prefetch_insert and self._should_decline_prefetch(sl, incoming_layer):
-+                    self.small_q.append(idx)
-+                    self.stats.bonus_admit_declined += 1
-+                    return -1, 0
-+                old_fid = sl.flat_id
-+                seq = self._record_eviction(sl, is_prefetch_insert)
-+                self._ghost_insert(old_fid)
-+                return idx, seq
-+        return -1, 0
-+
-+    def _evict_from_main(self, is_prefetch_insert: bool, incoming_layer: int) -> Tuple[int, int]:
-+        if not self.main_q:
-+            return -1, 0
-+        max_steps = len(self.main_q) * (self.max_freq + 3)
-+        for _ in range(max_steps):
-+            idx = self.main_q.popleft()
-+            sl = self.slots[idx]
-+            if idx in self.locked_slots:
-+                self.main_q.append(idx)
-+                continue
-+            if sl.freq > 0:
-+                sl.freq -= 1
-+                self.main_q.append(idx)
-+                continue
-+
-+            if not self.bonus_enabled:
-+                seq = self._record_eviction(sl, is_prefetch_insert)
-+                return idx, seq
-+
-+            # Residency bonus keep/evict: age-gated near-tie check across up to 4 freq==0 Main slots
-+            age0 = max(0, self.cur_step - sl.last_access_step)
-+            s0 = self._keep_score(sl)
-+            if (not sl.was_prefetched) and age0 <= self.max_save_age and len(self.main_q) > 0:
-+                alt = -1
-+                alt_score = s0
-+                checked = 0
-+                for cand in self.main_q:
-+                    if cand in self.locked_slots:
-+                        continue
-+                    csl = self.slots[cand]
-+                    if csl.freq == 0:
-+                        sc = self._keep_score(csl)
-+                        if sc < alt_score:
-+                            alt_score = sc
-+                            alt = cand
-+                        checked += 1
-+                        if checked >= self.bonus_window_k:
-+                            break
-+                if alt >= 0 and (alt_score + self.tie_margin) < s0:
-+                    alt_sl = self.slots[alt]
-+                    if is_prefetch_insert and self._should_decline_prefetch(alt_sl, incoming_layer):
-+                        self.main_q.append(idx)
-+                        self.stats.bonus_admit_declined += 1
-+                        return -1, 0
-+                    self.main_q.remove(alt)
-+                    self.main_q.append(idx)
-+                    self.stats.bonus_evictions_saved += 1
-+                    seq = self._record_eviction(alt_sl, is_prefetch_insert)
-+                    return alt, seq
-+
-+            if is_prefetch_insert and self._should_decline_prefetch(sl, incoming_layer):
-+                self.main_q.append(idx)
-+                self.stats.bonus_admit_declined += 1
-+                return -1, 0
-+
-+            seq = self._record_eviction(sl, is_prefetch_insert)
-+            return idx, seq
-+        return -1, 0
-+
-+    def _evict_one(self, is_prefetch_insert: bool, incoming_layer: int) -> Tuple[int, int]:
-+        if len(self.small_q) >= self.small_cap and len(self.small_q) > 0:
-+            decl_before = self.stats.bonus_admit_declined
-+            v, seq = self._evict_from_small(is_prefetch_insert, incoming_layer)
-+            if v >= 0:
-+                return v, seq
-+            if is_prefetch_insert and self.stats.bonus_admit_declined > decl_before:
-+                return -1, 0
-+        v, seq = self._evict_from_main(is_prefetch_insert, incoming_layer)
-+        if v >= 0:
-+            return v, seq
-+        if is_prefetch_insert and self.bonus_enabled:
-+            return -1, 0
-+        return self._evict_from_small(is_prefetch_insert, incoming_layer)
-+
-+    def decay_frequencies(self) -> None:
-+        for idx in self.small_q:
-+            self.slots[idx].freq >>= 1
-+        for idx in self.main_q:
-+            self.slots[idx].freq >>= 1
-+
-+    def contains(self, layer: int, expert: int) -> bool:
-+        return self.flat_id(layer, expert) in self.flat_to_slot
-+
-+    def lookup_demand(self, layer: int, expert: int) -> Optional[int]:
-+        fid = self.flat_id(layer, expert)
-+        idx = self.flat_to_slot.get(fid)
-+        if idx is None:
-+            return None
-+        sl = self.slots[idx]
-+        eff_max_freq = self.max_freq
-+        if self.bonus_enabled and sl.loc == "MAIN" and self.layer_bonus[layer] >= 0.4:
-+            eff_max_freq = self.max_freq + 1
-+        if sl.freq < eff_max_freq:
-+            sl.freq += 1
-+        sl.last_access_step = self.cur_step
-+        self._touch_crf(fid)
-+        if sl.was_prefetched:
-+            sl.was_prefetched = False
-+            self.stats.prefetch_used += 1
-+            if sl.pf_evict_seq > 0:
-+                self.pf_seq_used[sl.pf_evict_seq & 4095] = 1
-+        return idx
-+
-+    def insert(self, layer: int, expert: int, is_prefetch: bool) -> Tuple[Optional[int], bool]:
-+        fid = self.flat_id(layer, expert)
-+        if fid in self.flat_to_slot:
-+            return self.flat_to_slot[fid], False
-+
-+        soon_reused = False
-+        if not is_prefetch:
-+            self._touch_crf(fid)
-+            ev_step = self.evicted_at_step.get(fid, 0)
-+            if ev_step > 0 and (self.cur_step - ev_step) <= self.soon_reuse_window:
-+                soon_reused = True
-+                self.stats.evictions_soon_reused += 1
-+                pf_seq = self.evicted_by_pf_seq.get(fid, 0)
-+                if pf_seq > 0 and (self.pf_evict_seq - pf_seq) < 4096:
-+                    if self.pf_seq_used[pf_seq & 4095] == 0:
-+                        self.stats.prefetch_pollution_evictions += 1
-+                self.evicted_at_step[fid] = 0
-+
-+        pf_seq_out = 0
-+        if self.free_stack:
-+            victim = self.free_stack.pop()
-+        else:
-+            victim, pf_seq_out = self._evict_one(is_prefetch, layer)
-+            if victim < 0:
-+                return None, soon_reused
-+
-+        from_ghost = self._ghost_consume(fid)
-+        sl = self.slots[victim]
-+        sl.flat_id = fid
-+        sl.freq = 0
-+        sl.was_prefetched = is_prefetch
-+        sl.from_ghost = from_ghost
-+        sl.last_access_step = self.cur_step
-+        sl.pf_evict_seq = pf_seq_out
-+        self.flat_to_slot[fid] = victim
-+
-+        if (from_ghost or self.small_cap == 0) and self.main_cap > 0:
-+            sl.loc = "MAIN"
-+            self.main_q.append(victim)
-+        else:
-+            sl.loc = "SMALL"
-+            if self.bonus_enabled and (not from_ghost) and (not is_prefetch) and self.layer_bonus[layer] < -0.2:
-+                # Fast-evict streaming/low-reuse misses so they do not churn warm probation entries
-+                self.small_q.appendleft(victim)
-+            else:
-+                self.small_q.append(victim)
-+
-+        if is_prefetch:
-+            self.stats.prefetch_issued += 1
-+        return victim, soon_reused
++    def abort_reserved(self, slot: int) -> None:
++        self._lib.llama_ts_s3fifo_sim_abort_reserved(self._handle, slot)
 +
 +    def update_layer_feedback(self, layer: int, layer_hits: int, layer_misses: int) -> None:
-+        if not self.bonus_enabled:
-+            return
-+        nh = float(layer_hits)
-+        nm = float(layer_misses)
-+        self.layer_hit_ema[layer] = 0.9 * self.layer_hit_ema[layer] + 0.1 * nh
-+        self.layer_miss_ema[layer] = 0.9 * self.layer_miss_ema[layer] + 0.1 * nm
-+        hr = self.layer_hit_ema[layer] / (self.layer_hit_ema[layer] + self.layer_miss_ema[layer] + 1e-3)
-+        if hr >= 0.60 and nm > 0.25:
-+            self.layer_bonus[layer] = min(self.bonus_max, self.layer_bonus[layer] + 0.15 * min(2.0, nm))
-+        elif hr < 0.55:
-+            self.layer_bonus[layer] = max(self.bonus_min, self.layer_bonus[layer] - 0.10)
-+        else:
-+            self.layer_bonus[layer] = max(0.0, self.layer_bonus[layer] - 0.05)
++        self._lib.llama_ts_s3fifo_sim_update_layer_feedback(self._handle, layer, layer_hits, layer_misses)
++
++    def decay_frequencies(self) -> None:
++        self._lib.llama_ts_s3fifo_sim_decay_frequencies(self._handle)
++
++    def layer_bonus(self, layer: int) -> float:
++        return float(self._lib.llama_ts_s3fifo_sim_layer_bonus(self._handle, layer))
++
++    def get_c_stats(self) -> _CStats:
++        st = _CStats()
++        self._lib.llama_ts_s3fifo_sim_get_stats(self._handle, ctypes.byref(st))
++        return st
 +
 +
 +@dataclass
@@ -2687,100 +3036,185 @@ index 0000000..ef944d1
 +    ssd_read_ms_per_exp: float = 0.22,
 +    prefetch_bw_overhead_ms: float = 0.04,
 +) -> Tuple[SimStats, str]:
-+    cache = S3FifoExpertCacheSim(
++    """Run trace through the real C++ `LockedS3FifoCache` matching `fetch_layer_locked`."""
++    stats = SimStats()
++    aging_interval = max(1, wl.n_layers) * 256
++    layer_evals = 0
++    prev_picks: List[List[int]] = [[] for _ in range(wl.n_layers)]
++    # In-flight async prefetches: (layer, expert) -> (slot_idx, ready_ms)
++    inflight_pf: Dict[Tuple[int, int], Tuple[int, float]] = {}
++    pending_preds: Dict[int, List[int]] = {}
++    locked_slots: List[int] = []
++    # Track slot -> fid so we can verify every executed pick came from a slot holding that exact expert
++    slot_owner: Dict[int, int] = {}
++
++    now_ms = 0.0
++    hasher = hashlib.sha256()
++    prefetch_dist = int(prefetch_mode.split("_")[1]) if prefetch_mode.startswith("ahead_") else 0
++
++    with RealLockedS3FifoCache(
 +        n_layers=wl.n_layers,
 +        n_experts=wl.n_experts,
 +        capacity=cache_slots,
 +        bonus_enabled=bonus_enabled,
-+    )
-+    aging_interval = max(1, wl.n_layers) * 256
-+    layer_evals = 0
-+    prev_picks: List[List[int]] = [[] for _ in range(wl.n_layers)]
-+    inflight_ready_ms: Dict[Tuple[int, int], float] = {}
-+    pending_preds: Dict[int, List[int]] = {}
++    ) as cache:
 +
-+    now_ms = 0.0
-+    hasher = hashlib.sha256()
++        def poll_completions(cur_ms: float) -> None:
++            done_keys = [k for k, (_, r_ms) in inflight_pf.items() if r_ms <= cur_ms]
++            for k in done_keys:
++                pslot, _ = inflight_pf.pop(k)
++                cache.commit_loaded(pslot, force_main_warm=False)
 +
-+    prefetch_dist = int(prefetch_mode.split("_")[1]) if prefetch_mode.startswith("ahead_") else 0
++        for t, tok_layers in enumerate(wl.picks):
++            step = t + 1
++            stats.gen_tokens += 1
++            pending_preds.clear()
 +
-+    for t, tok_layers in enumerate(wl.picks):
-+        cache.cur_step = t + 1
-+        cache.stats.gen_tokens += 1
-+        pending_preds.clear()
++            for l, sel in enumerate(tok_layers):
++                # 1. Unlock slots from previous layer & reap completed background prefetches
++                for s in locked_slots:
++                    cache.unlock_slot(s)
++                locked_slots.clear()
++                poll_completions(now_ms)
 +
-+        for l, sel in enumerate(tok_layers):
-+            hasher.update(bytes([l & 0xFF]) + bytes(x & 0xFF for x in sel))
++                cache.set_step_layer(step, l)
 +
-+            if l in pending_preds:
-+                actual_set = set(sel)
-+                plist = pending_preds.pop(l)
-+                cache.stats.prefetch_pred_total += len(plist)
-+                cache.stats.prefetch_pred_hits += sum(1 for e in plist if e in actual_set)
++                if l in pending_preds:
++                    actual_set = set(sel)
++                    plist = pending_preds.pop(l)
++                    stats.prefetch_pred_total += len(plist)
++                    stats.prefetch_pred_hits += sum(1 for e in plist if e in actual_set)
 +
-+            cache.locked_slots.clear()
-+            misses: List[int] = []
-+            unhidden_pf_wait_ms = 0.0
++                # Pass 1: Lock all S3-FIFO hits and in-flight prefetch attachments FIRST
++                misses: List[Tuple[int, int]] = []
++                unhidden_pf_wait_ms = 0.0
++                executed_picks: List[int] = [-1] * len(sel)
 +
-+            for e in sel:
-+                cache.stats.picks_total += 1
-+                slot = cache.lookup_demand(l, e)
-+                if slot is not None:
-+                    cache.stats.hits += 1
-+                    cache.locked_slots.add(slot)
-+                    ready_t = inflight_ready_ms.pop((l, e), 0.0)
-+                    if ready_t > now_ms:
-+                        unhidden_pf_wait_ms = max(unhidden_pf_wait_ms, ready_t - now_ms)
-+                else:
-+                    misses.append(e)
++                for pos_k, e in enumerate(sel):
++                    stats.picks_total += 1
++                    fid = cache.flat_id(l, e)
++                    slot, consumed_pf = cache.lookup_ready(l, e)
++                    if slot >= 0:
++                        assert slot_owner.get(slot) == fid, f"Stale slot data for ({l}, {e})!"
++                        if consumed_pf:
++                            stats.prefetch_used += 1
++                        stats.hits += 1
++                        cache.lock_slot(slot)
++                        locked_slots.append(slot)
++                        executed_picks[pos_k] = slot_owner[slot] % wl.n_experts
++                        continue
 +
-+            for e in misses:
-+                cache.stats.misses += 1
-+                slot, _ = cache.insert(l, e, is_prefetch=False)
-+                if slot is not None:
-+                    cache.locked_slots.add(slot)
++                    pf_entry = inflight_pf.pop((l, e), None)
++                    if pf_entry is not None:
++                        pf_slot, ready_t = pf_entry
++                        if ready_t > now_ms:
++                            unhidden_pf_wait_ms = max(unhidden_pf_wait_ms, ready_t - now_ms)
++                        cache.commit_loaded(pf_slot, force_main_warm=False)
++                        slot2, _ = cache.lookup_ready(l, e)
++                        assert slot2 == pf_slot and slot_owner.get(pf_slot) == fid
++                        stats.prefetch_used += 1
++                        stats.prefetch_late += 1
++                        stats.hits += 1
++                        cache.lock_slot(pf_slot)
++                        locked_slots.append(pf_slot)
++                        executed_picks[pos_k] = slot_owner[pf_slot] % wl.n_experts
++                        continue
 +
-+            cache.update_layer_feedback(l, len(sel) - len(misses), len(misses))
++                    misses.append((pos_k, e))
 +
-+            demand_io_ms = len(misses) * ssd_read_ms_per_exp
-+            now_ms += max(demand_io_ms, unhidden_pf_wait_ms)
++                # Pass 2 & 3: Reserve & load demand misses
++                reserved_demand: List[Tuple[int, int]] = []
++                for pos_k, e in misses:
++                    stats.misses += 1
++                    fid = cache.flat_id(l, e)
++                    slot_opt, wasted_pf = cache.reserve_for_load(l, e, is_prefetch=False)
++                    if wasted_pf:
++                        stats.prefetch_wasted += 1
++                    if slot_opt is not None:
++                        slot_owner[slot_opt] = fid
++                        cache.lock_slot(slot_opt)
++                        locked_slots.append(slot_opt)
++                        reserved_demand.append((slot_opt, e))
++                        executed_picks[pos_k] = slot_owner[slot_opt] % wl.n_experts
++                    else:
++                        # Window fallback serves exact expert directly
++                        executed_picks[pos_k] = e
 +
-+            layer_evals += 1
-+            if (layer_evals % aging_interval) == 0:
-+                cache.decay_frequencies()
++                for dslot, _ in reserved_demand:
++                    cache.commit_loaded(dslot, force_main_warm=False)
 +
-+            if prefetch_mode == "prev_tok" and len(misses) == 0 and (l + 1) < wl.n_layers:
-+                cands = prev_picks[l + 1][:max_gen_prefetch]
-+                if cands:
-+                    pending_preds[l + 1] = list(cands)
++                # Digest covers EVERY executed expert pick in exact router order (full 32-bit IDs!)
++                assert all(ex >= 0 for ex in executed_picks)
++                hasher.update(struct.pack("<I", l))
++                for ex in executed_picks:
++                    hasher.update(struct.pack("<I", ex))
++
++                cache.update_layer_feedback(l, len(sel) - len(misses), len(misses))
++
++                demand_io_ms = len(misses) * ssd_read_ms_per_exp
++                now_ms += max(demand_io_ms, unhidden_pf_wait_ms)
++
++                layer_evals += 1
++                if (layer_evals % aging_interval) == 0:
++                    cache.decay_frequencies()
++
++                # Launch async prefetches while current layer's slots are STILL LOCKED
++                def launch_cands(target_l: int, cands: List[int]) -> None:
++                    if not cands:
++                        return
++                    pending_preds[target_l] = list(cands)
 +                    issued_n = 0
 +                    for pe in cands:
-+                        if not cache.contains(l + 1, pe):
-+                            pslot, _ = cache.insert(l + 1, pe, is_prefetch=True)
-+                            if pslot is not None:
-+                                issued_n += 1
-+                                inflight_ready_ms[(l + 1, pe)] = now_ms + issued_n * ssd_read_ms_per_exp
-+            elif prefetch_dist > 0 and (l + prefetch_dist) < wl.n_layers:
-+                target_l = l + prefetch_dist
-+                pred_all = wl.preds_by_dist[prefetch_dist][t][target_l]
-+                if pred_all:
-+                    pending_preds[target_l] = list(pred_all)
-+                    issued_n = 0
-+                    for pe in pred_all:
 +                        if issued_n >= max_gen_prefetch:
 +                            break
-+                        if not cache.contains(target_l, pe):
-+                            pslot, _ = cache.insert(target_l, pe, is_prefetch=True)
-+                            if pslot is not None:
-+                                issued_n += 1
-+                                inflight_ready_ms[(target_l, pe)] = now_ms + issued_n * ssd_read_ms_per_exp
++                        if cache.probe_any(target_l, pe) >= 0:
++                            continue
++                        if (target_l, pe) in inflight_pf:
++                            continue
++                        pslot_opt, wasted_pf = cache.reserve_for_load(
++                            target_l, pe, is_prefetch=True, pending_layer_ord=target_l
++                        )
++                        if wasted_pf:
++                            stats.prefetch_wasted += 1
++                        if pslot_opt is not None:
++                            slot_owner[pslot_opt] = cache.flat_id(target_l, pe)
++                            issued_n += 1
++                            stats.prefetch_issued += 1
++                            inflight_pf[(target_l, pe)] = (
++                                pslot_opt,
++                                now_ms + issued_n * ssd_read_ms_per_exp,
++                            )
 +
-+            prev_picks[l] = list(sel)
-+            now_ms += layer_compute_ms
++                if prefetch_mode == "prev_tok" and len(misses) == 0 and (l + 1) < wl.n_layers:
++                    launch_cands(l + 1, prev_picks[l + 1])
++                elif prefetch_dist > 0 and (l + prefetch_dist) < wl.n_layers:
++                    target_l = l + prefetch_dist
++                    pred_all = wl.preds_by_dist[prefetch_dist][t][target_l]
++                    if pred_all:
++                        launch_cands(target_l, pred_all)
 +
-+    now_ms += cache.stats.prefetch_wasted * prefetch_bw_overhead_ms
-+    cache.stats.sim_total_ms = now_ms
-+    return cache.stats, hasher.hexdigest()
++                prev_picks[l] = list(sel)
++                now_ms += layer_compute_ms
++
++        # Drain remaining in-flight prefetches & unlock
++        for s in locked_slots:
++            cache.unlock_slot(s)
++        locked_slots.clear()
++        for k, (pslot, _) in list(inflight_pf.items()):
++            cache.commit_loaded(pslot, force_main_warm=False)
++        inflight_pf.clear()
++
++        cst = cache.get_c_stats()
++        stats.evictions = int(cst.evictions)
++        stats.evictions_soon_reused = int(cst.evictions_soon_reused)
++        stats.prefetch_evictions_total = int(cst.prefetch_evictions_total)
++        stats.prefetch_pollution_evictions = int(cst.prefetch_pollution_evictions)
++        stats.bonus_evictions_saved = int(cst.bonus_evictions_saved)
++        stats.bonus_admit_declined = int(cst.bonus_admit_declined)
++
++    now_ms += stats.prefetch_wasted * prefetch_bw_overhead_ms
++    stats.sim_total_ms = now_ms
++    return stats, hasher.hexdigest()
 +
 +
 +def run_report() -> None:
@@ -2797,10 +3231,10 @@ index 0000000..ef944d1
 +            ("bonus + ahead k=2",        True,  "ahead_2"),
 +            ("bonus + ahead k=3",        True,  "ahead_3"),
 +        ]
-+        print(f"\nTrace: {wl.name}, cache_slots={cache_slots} / {wl.n_layers * wl.n_experts}")
++        print(f"\nTrace: {wl.name}, cache_slots={cache_slots} / {wl.n_layers * wl.n_experts} [REAL C++ LockedS3FifoCache]")
 +        header = (
 +            f"{'Policy':<26} | {'Miss/tok':>8} | {'Reads/tok':>9} | {'PredHit%':>8} | "
-+            f"{'PF iss/use/wst':>17} | {'SoonRe':>6} | {'Pollut':>6} | {'Saved':>5} | {'Decl':>5} | {'tok/s':>6}"
++            f"{'PF iss/use/lt/wst':>22} | {'SoonRe':>6} | {'Pollut':>6} | {'Saved':>5} | {'Decl':>5} | {'tok/s':>6}"
 +        )
 +        print(header)
 +        print("-" * len(header))
@@ -2811,25 +3245,30 @@ index 0000000..ef944d1
 +            if ref_hash is None:
 +                ref_hash = h
 +            assert h == ref_hash, f"Routing hash mismatch for {label}!"
-+            pf_str = f"{st.prefetch_issued}/{st.prefetch_used}/{st.prefetch_wasted}"
++            assert st.prefetch_pollution_evictions <= st.prefetch_wasted
++            assert st.prefetch_pollution_evictions <= st.evictions_soon_reused
++            pf_str = f"{st.prefetch_issued}/{st.prefetch_used}/{st.prefetch_late}/{st.prefetch_wasted}"
 +            print(
 +                f"{label:<26} | {st.misses_per_step:8.2f} | {st.ssd_reads_per_step:9.2f} | "
-+                f"{st.pred_hit_rate * 100.0:7.1f}% | {pf_str:>17} | {st.evictions_soon_reused:6d} | "
++                f"{st.pred_hit_rate * 100.0:7.1f}% | {pf_str:>22} | {st.evictions_soon_reused:6d} | "
 +                f"{st.prefetch_pollution_evictions:6d} | {st.bonus_evictions_saved:5d} | "
 +                f"{st.bonus_admit_declined:5d} | {st.tok_per_sec:6.2f}"
 +            )
-+        print(f"Bit-identity routing digest: {ref_hash[:16]} (100% identical across all {len(configs)} policies)")
++        print(f"Bit-identity executed-pick digest: {ref_hash[:16]} (100% identical across all {len(configs)} policies)")
 +
 +
 +class TestExpertCacheSimulator(unittest.TestCase):
-+    def test_bit_identity_across_all_policies(self) -> None:
-+        wl = generate_residual_stream_trace(n_tokens=120, n_layers=16, n_experts=64, top_k=4, seed=123)
++    def test_bit_identity_across_all_policies_and_large_expert_ids(self) -> None:
++        # Use n_experts=300 (>256) to ensure full 32-bit digest never truncates expert IDs
++        wl = generate_residual_stream_trace(n_tokens=100, n_layers=12, n_experts=300, top_k=4, seed=123)
 +        base_stats, base_hash = simulate_trace(wl, cache_slots=160, bonus_enabled=False, prefetch_mode="none")
 +        for bonus in (False, True):
 +            for pf in ("none", "prev_tok", "ahead_1", "ahead_2", "ahead_3"):
 +                st, h = simulate_trace(wl, cache_slots=160, bonus_enabled=bonus, prefetch_mode=pf)
-+                self.assertEqual(h, base_hash, f"Routing digest differed for bonus={bonus}, pf={pf}")
++                self.assertEqual(h, base_hash, f"Executed-pick digest differed for bonus={bonus}, pf={pf}")
 +                self.assertEqual(st.picks_total, base_stats.picks_total)
++                self.assertLessEqual(st.prefetch_pollution_evictions, st.prefetch_wasted)
++                self.assertLessEqual(st.prefetch_pollution_evictions, st.evictions_soon_reused)
 +
 +    def test_residency_bonus_reduces_misses_and_soon_reused_evictions(self) -> None:
 +        wl = generate_residual_stream_trace(n_tokens=300, n_layers=40, n_experts=256, top_k=8, seed=20261225)
@@ -2845,7 +3284,7 @@ index 0000000..ef944d1
 +                f"Residency bonus failed to cut soon-reused evictions at cap={cap}",
 +            )
 +
-+    def test_lookahead_prefetch_accuracy_and_pollution_counters(self) -> None:
++    def test_lookahead_prefetch_accuracy_late_and_pollution_counters(self) -> None:
 +        wl = generate_residual_stream_trace(n_tokens=200, n_layers=40, n_experts=256, top_k=8, seed=77)
 +        st_base, _ = simulate_trace(wl, cache_slots=768, bonus_enabled=False, prefetch_mode="none")
 +        st_k1, _ = simulate_trace(wl, cache_slots=768, bonus_enabled=False, prefetch_mode="ahead_1")
@@ -2854,23 +3293,178 @@ index 0000000..ef944d1
 +        self.assertGreater(st_k1.pred_hit_rate, st_k3.pred_hit_rate)
 +        self.assertGreater(st_k1.prefetch_issued, 0)
 +        self.assertGreater(st_k1.prefetch_used, 0)
++        # k=1 has 1 layer of compute (0.40 ms) vs up to 4*0.22=0.88 ms SSD read -> late stalls > 0;
++        # k=3 has 3 layers (1.20 ms) -> dramatically fewer late prefetches than k=1!
++        self.assertGreater(st_k1.prefetch_late, st_k3.prefetch_late)
 +        self.assertLess(st_k1.misses, st_base.misses)
 +        self.assertLess(st_k2.misses, st_base.misses)
 +        self.assertLess(st_k3.misses, st_base.misses)
 +        self.assertGreater(st_k2.tok_per_sec, st_base.tok_per_sec)
-+        # Bonus admission guard combined with lookahead prefetch cuts cache pollution
-+        st_k2_b, _ = simulate_trace(wl, cache_slots=768, bonus_enabled=True, prefetch_mode="ahead_2")
-+        self.assertLessEqual(st_k2_b.prefetch_pollution_evictions, st_k2.prefetch_pollution_evictions)
++        self.assertLessEqual(st_k2.prefetch_pollution_evictions, st_k2.prefetch_wasted)
++        self.assertLessEqual(st_k3.prefetch_pollution_evictions, st_k3.prefetch_wasted)
++
++    def test_pending_prefetch_not_evicted_and_exact_pollution_semantics(self) -> None:
++        """Directly verify the real C++ LockedS3FifoCache invariants:
++        1. A pending prefetch for layer L+3 is NEVER evicted by a prefetch at L+1.
++        2. A USEFUL prefetch that evicts an intervening layer's expert has pollution == 0.
++        3. A WASTED prefetch that evicts a soon-reused expert has pollution == 1.
++        """
++        # Case 1 & 2: cap=4, 6 layers, 8 experts/layer
++        with RealLockedS3FifoCache(n_layers=6, n_experts=8, capacity=4, bonus_enabled=True) as c:
++            c.set_step_layer(1, 0)
++            # Fill all 4 slots with demand experts from layers 1, 2
++            for l, e in [(1, 0), (1, 1), (2, 0), (2, 1)]:
++                sl, _ = c.reserve_for_load(l, e, is_prefetch=False)
++                self.assertIsNotNone(sl)
++                c.commit_loaded(sl)
++
++            # Layer 0 prefetches (3, 0) for target layer 3 (pending_layer_ord=3), evicting (1, 0)
++            pslot, _ = c.reserve_for_load(3, 0, is_prefetch=True, pending_layer_ord=3)
++            self.assertIsNotNone(pslot)
++            c.commit_loaded(pslot)
++
++            # Layer 1 runs: re-demands evicted (1, 0) BEFORE layer 3 runs!
++            c.set_step_layer(1, 1)
++            self.assertEqual(c.probe_ready(1, 0), -1)
++            sl_re, _ = c.reserve_for_load(1, 0, is_prefetch=False)
++            self.assertIsNotNone(sl_re)
++            c.commit_loaded(sl_re)
++            # Pending prefetch (3, 0) MUST still be resident (not evicted by layer 1!)
++            self.assertGreaterEqual(c.probe_ready(3, 0), 0)
++
++            # Layer 1 also tries to prefetch (4, 0) and (4, 1); pending (3, 0) must remain resident
++            p4, _ = c.reserve_for_load(4, 0, is_prefetch=True, pending_layer_ord=4)
++            if p4 is not None:
++                c.commit_loaded(p4)
++            self.assertGreaterEqual(c.probe_ready(3, 0), 0)
++
++            # Layer 3 runs and CONSUMES (3, 0) -> useful prefetch -> pollution MUST be 0!
++            c.set_step_layer(1, 3)
++            hit_sl, consumed = c.lookup_ready(3, 0)
++            self.assertGreaterEqual(hit_sl, 0)
++            self.assertTrue(consumed)
++            st = c.get_c_stats()
++            self.assertEqual(st.evictions_soon_reused, 1)
++            self.assertEqual(st.prefetch_pollution_evictions, 0)
++
++        # Case 3: Wasted prefetch evicts (1, 0), (1, 0) is re-demanded, then wasted prefetch is evicted unused -> pollution == 1
++        with RealLockedS3FifoCache(n_layers=6, n_experts=8, capacity=3, bonus_enabled=False) as c:
++            c.set_step_layer(1, 0)
++            for l, e in [(1, 0), (1, 1), (2, 0)]:
++                sl, _ = c.reserve_for_load(l, e, is_prefetch=False)
++                c.commit_loaded(sl)
++            # Prefetch (3, 7) for layer 3, evicting (1, 0)
++            pslot, _ = c.reserve_for_load(3, 7, is_prefetch=True, pending_layer_ord=3)
++            self.assertIsNotNone(pslot)
++            c.commit_loaded(pslot)
++            # Layer 1 re-demands (1, 0) within W=8 steps
++            c.set_step_layer(1, 1)
++            sl_re, _ = c.reserve_for_load(1, 0, is_prefetch=False)
++            c.commit_loaded(sl_re)
++            # Layer 3 runs WITHOUT using (3, 7); step 2 evicts (3, 7) unused -> pollution becomes 1!
++            c.set_step_layer(2, 0)
++            wasted_seen = False
++            for e in range(4):
++                sl, w = c.reserve_for_load(5, e, is_prefetch=False)
++                if w:
++                    wasted_seen = True
++                if sl is not None:
++                    c.commit_loaded(sl)
++            self.assertTrue(wasted_seen)
++            st = c.get_c_stats()
++            self.assertGreaterEqual(st.evictions_soon_reused, 1)
++            self.assertEqual(st.prefetch_pollution_evictions, 1)
++
++    def test_bonus_does_not_starve_quiet_layers_or_tight_cache(self) -> None:
++        """Verify:
++        1. Quiet high-reuse layers keep >= baseline hit rate (not starved by busy +1.0 layers or noisy layers).
++        2. Under a uniformly tight cache where ALL layers have low hit rate, bonus does not
++           break S3-FIFO probation or regress misses.
++        """
++        rng = np.random.default_rng(42)
++        # 12 layers:
++        #   0..3: quiet layers (small 3-expert hot set, only active on even tokens / low traffic)
++        #   4..7: pressured busy layers (6-expert working set -> climbs to +1.0 bonus)
++        #   8..11: noisy streaming layers (32-expert uniform -> -0.5 bonus)
++        n_layers, n_experts, top_k, n_tokens = 12, 32, 2, 180
++        picks: List[List[List[int]]] = []
++        for t in range(n_tokens):
++            tok: List[List[int]] = []
++            for l in range(n_layers):
++                if l < 4:
++                    e0 = (t + l) % 3
++                    e1 = (e0 + 1) % 3
++                    tok.append([e0, e1])
++                elif l < 8:
++                    es = rng.choice(6, size=top_k, replace=False)
++                    tok.append([int(es[0]), int(es[1])])
++                else:
++                    es = rng.choice(n_experts, size=top_k, replace=False)
++                    tok.append([int(es[0]), int(es[1])])
++            picks.append(tok)
++
++        def eval_quiet_misses(bonus_on: bool) -> Tuple[int, int, float]:
++            quiet_m = 0
++            total_m = 0
++            with RealLockedS3FifoCache(n_layers, n_experts, capacity=36, bonus_enabled=bonus_on) as c:
++                for t, tok in enumerate(picks):
++                    for l, sel in enumerate(tok):
++                        c.set_step_layer(t + 1, l)
++                        hits = 0
++                        misses = 0
++                        locked: List[int] = []
++                        miss_e: List[int] = []
++                        for e in sel:
++                            sl, _ = c.lookup_ready(l, e)
++                            if sl >= 0:
++                                hits += 1
++                                c.lock_slot(sl)
++                                locked.append(sl)
++                            else:
++                                misses += 1
++                                miss_e.append(e)
++                        for e in miss_e:
++                            sl, _ = c.reserve_for_load(l, e, is_prefetch=False)
++                            if sl is not None:
++                                c.lock_slot(sl)
++                                locked.append(sl)
++                                c.commit_loaded(sl)
++                        c.update_layer_feedback(l, hits, misses)
++                        for sl in locked:
++                            c.unlock_slot(sl)
++                        total_m += misses
++                        if l < 4:
++                            quiet_m += misses
++                quiet_bonus_avg = sum(c.layer_bonus(l) for l in range(4)) / 4.0
++            return quiet_m, total_m, quiet_bonus_avg
++
++        q_off, tot_off, _ = eval_quiet_misses(False)
++        q_on, tot_on, q_bon = eval_quiet_misses(True)
++        self.assertGreater(q_bon, 0.1, f"Quiet high-reuse layers should retain positive bonus floor (got {q_bon})")
++        self.assertLessEqual(q_on, q_off, f"Bonus starved quiet layers: {q_on} > {q_off}")
++        self.assertLessEqual(tot_on, tot_off, f"Bonus regressed total misses: {tot_on} > {tot_off}")
++
++        # Uniformly tight cache (all layers streaming/random): bonus must NOT collapse probation into LIFO
++        uniform_picks: List[List[List[int]]] = []
++        for _ in range(120):
++            uniform_picks.append([
++                [int(x) for x in rng.choice(32, size=2, replace=False)] for _ in range(8)
++            ])
++        wl_tight = TraceWorkload("tight_uniform", 8, 32, 2, uniform_picks)
++        st_u_off, _ = simulate_trace(wl_tight, cache_slots=24, bonus_enabled=False, prefetch_mode="none")
++        st_u_on, _ = simulate_trace(wl_tight, cache_slots=24, bonus_enabled=True, prefetch_mode="none")
++        # Must stay within ~1% of baseline (no probation collapse)
++        self.assertLessEqual(st_u_on.misses, int(st_u_off.misses * 1.02) + 2)
 +
 +
 +if __name__ == "__main__":
-+    parser = argparse.ArgumentParser(description="TritSpeed mFlashKV expert cache trace simulator")
++    parser = argparse.ArgumentParser(description="TritSpeed mFlashKV expert cache trace simulator (real C++ policy)")
 +    parser.add_argument("--report", action="store_true", help="Print comparative policy table")
++    parser.add_argument("--lib", type=str, default=None, help="Path to compiled libllama shared library")
 +    args, remaining = parser.parse_known_args()
++    if args.lib:
++        _LIB_PATH_OVERRIDE = args.lib
 +    if args.report:
 +        run_report()
 +    else:
 +        unittest.main(argv=[__file__] + remaining)
--- 
-2.56.0
-
