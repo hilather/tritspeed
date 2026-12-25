@@ -1,0 +1,1801 @@
+From c59bc2a5a8f7fb17f01bc5fa5732985467e57df7 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:12:23 -0500
+Subject: [PATCH] V2-52: two-stage ternary-proxy output head shortlist
+ (--ts-lm-head-shortlist / --ts-lm-head-proxy)
+
+---
+ common/arg.cpp                      |  24 +
+ common/common.cpp                   |  13 +
+ common/common.h                     |   3 +
+ include/llama.h                     |   4 +
+ scripts/ts-build-lm-head-proxy.py   | 261 ++++++++++
+ src/llama-context.cpp               |   1 +
+ src/llama-graph.cpp                 |  97 ++++
+ src/llama-graph.h                   |   5 +
+ src/llama-model.cpp                 | 401 ++++++++++++++-
+ src/llama-model.h                   |  12 +
+ tests/CMakeLists.txt                |   2 +
+ tests/test-ts-lm-head-shortlist.cpp | 764 ++++++++++++++++++++++++++++
+ 12 files changed, 1583 insertions(+), 4 deletions(-)
+ create mode 100755 scripts/ts-build-lm-head-proxy.py
+ create mode 100644 tests/test-ts-lm-head-shortlist.cpp
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 48defec..b3dbb0f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3060,6 +3060,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.ts_svd_lm_head_force = true;
+         }
+     ));
++    add_opt(common_arg(
++        {"--ts-lm-head-shortlist"}, "N",
++        "two-stage output head shortlist size N (default: 0 = off; defaults to 2048 when --ts-lm-head-proxy is set).\n"
++        "Scores all vocab rows with an H128-rotated TS_PTQ1_0 ternary proxy, rescores the top-N rows with the exact head,\n"
++        "and sets all remaining logits to -inf. Greedy and top-k <= N are effectively exact; full-vocab temperature\n"
++        "sampling acts like a top-N cut, and n_probs / logprobs report only the N shortlisted tokens.\n"
++        "Incompatible with --ts-svd-lm-head, --ts-draft-lm-head, and X1_DRAFT_VOCAB",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("--ts-lm-head-shortlist must be >= 0");
++            }
++            params.ts_lm_head_shortlist     = value;
++            params.ts_lm_head_shortlist_set = true;
++        }
++    ).set_env("TRITSPEED_LM_HEAD_SHORTLIST"));
++    add_opt(common_arg(
++        {"--ts-lm-head-proxy"}, "FILE",
++        "optional GGUF sidecar containing TS_PTQ1_0 H128-rotated output_proxy.weight (built by scripts/ts-build-lm-head-proxy.py).\n"
++        "Enables --ts-lm-head-shortlist with default N=2048 unless --ts-lm-head-shortlist is also specified (0 disables).\n"
++        "If omitted while --ts-lm-head-shortlist N > 0 is set, looks for an embedded output_proxy.weight in the main GGUF",
++        [](common_params & params, const std::string & value) {
++            params.ts_lm_head_proxy_path = value;
++        }
++    ).set_env("TRITSPEED_LM_HEAD_PROXY"));
+     add_opt(common_arg(
+         {"--numa"}, "TYPE",
+         "attempt optimizations that help on some NUMA systems\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 2a13b32..9511beb 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1754,6 +1754,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.ts_expert_gpu_layers              = params.ts_expert_gpu_layers;
+     mparams.ts_vram_expert_gb_set             = params.ts_vram_expert_gb_set;
+     mparams.ts_ram_cache_unified_s3           = params.ts_ram_cache_unified_s3;
++    if (params.ts_lm_head_shortlist_set && params.ts_lm_head_shortlist == 0) {
++        mparams.ts_lm_head_shortlist  = -1; // explicit CLI disable overrides env vars
++        mparams.ts_lm_head_proxy_path = nullptr;
++    } else {
++        int32_t eff_shortlist = params.ts_lm_head_shortlist;
++        if (!params.ts_lm_head_shortlist_set && !params.ts_lm_head_proxy_path.empty()) {
++            eff_shortlist = 2048;
++        }
++        mparams.ts_lm_head_shortlist  = eff_shortlist;
++        mparams.ts_lm_head_proxy_path = (eff_shortlist > 0 && !params.ts_lm_head_proxy_path.empty())
++            ? params.ts_lm_head_proxy_path.c_str()
++            : nullptr;
++    }
+ 
+     // Auto-sync SVD lm_head pruning thresholds with active sampling parameters & guard against
+     // full-vocab features that are mathematically incompatible with -INF logit pruning.
+diff --git a/common/common.h b/common/common.h
+index 9a677bb..7c63a0a 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -552,6 +552,9 @@ struct common_params {
+     int32_t                 ts_expert_gpu_layers              = -1;
+     bool                    ts_vram_expert_gb_set             = false;
+     int32_t                 ts_ram_cache_unified_s3           = -1; // -1=auto (ON on <=4 GB discrete GPUs), 0=off, 1=on
++    int32_t                 ts_lm_head_shortlist              = 0;  // two-stage output head shortlist size N (0 = off; default 2048 when proxy path set)
++    bool                    ts_lm_head_shortlist_set          = false;
++    std::string             ts_lm_head_proxy_path;                  // optional GGUF sidecar for two-stage output head proxy (TS_PTQ1_0, H128)
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index ed29eee..e099525 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -429,6 +429,10 @@ extern "C" {
+         int32_t      ts_expert_gpu_layers;           // Keep routed MoE experts of first N layers in GPU VRAM, remaining layers on CPU (-1 = disabled)
+         bool         ts_vram_expert_gb_set;          // True when ts_vram_expert_gb was explicitly set (allows 0.0 GiB to offload all gears in RAM tier)
+         int32_t      ts_ram_cache_unified_s3;        // RAM_CACHE unified S3-FIFO pool (-1 = auto [ON on <=4 GB discrete GPUs], 0 = off/win=1, 1 = force on)
++
++        // TritSpeed two-stage ternary-proxy output head shortlist (off by default; appended at end to preserve positional init order)
++        int32_t      ts_lm_head_shortlist;           // Top-N shortlist size (0 = default off / env check; >0 = enabled with top-N; <0 = force off)
++        const char * ts_lm_head_proxy_path;          // Optional GGUF sidecar containing TS_PTQ1_0 H128-rotated output_proxy.weight (NULL = embedded tensor or off)
+     };
+ 
+     struct llama_sampler_seq_config {
+diff --git a/scripts/ts-build-lm-head-proxy.py b/scripts/ts-build-lm-head-proxy.py
+new file mode 100755
+index 0000000..0ad4c57
+--- /dev/null
++++ b/scripts/ts-build-lm-head-proxy.py
+@@ -0,0 +1,261 @@
++#!/usr/bin/env python3
++"""Build a TritSpeed two-stage output head proxy sidecar GGUF (TS_PTQ1_0, H128-rotated).
++
++Given an input GGUF model, reads `output.weight` (or `token_embd.weight` when tied, or `--tensor`),
++applies the normalized Sylvester Hadamard H128 rotation along the hidden axis D (blocks of 128),
++and quantizes each 128-wide block to plane-1 balanced ternary {-1, 0, +1} with threshold
++0.5 * absmean and least-squares FP16 scale, packed into `GGML_TYPE_TS_PTQ1_0` (28 B / 128 weights,
++1.75 bpw).
++
++The output is a compact standalone GGUF sidecar containing `output_proxy.weight` [D, V] plus
++self-describing `tritspeed.lm_head_proxy.*` metadata, loaded at runtime via:
++    --ts-lm-head-proxy <sidecar.gguf> [--ts-lm-head-shortlist 2048]
++"""
++
++from __future__ import annotations
++
++import argparse
++import math
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++
++# Prefer the in-repo gguf-py (includes TritSpeed v2 types 200-206 and TS_PTQ1_0 codec).
++_REPO_ROOT = Path(__file__).resolve().parents[1]
++_GGUF_PY = _REPO_ROOT / "gguf-py"
++if _GGUF_PY.is_dir():
++    sys.path.insert(0, str(_GGUF_PY))
++
++import gguf  # noqa: E402
++from gguf.constants import GGMLQuantizationType  # noqa: E402
++from gguf.quants import TS_PTQ1_0, dequantize  # noqa: E402
++
++
++BLOCK_SIZE = 128
++THRESHOLD_RATIO = 0.5
++PROXY_TENSOR_NAME = "output_proxy.weight"
++
++
++def build_h128() -> np.ndarray:
++    """Build normalized 128x128 Sylvester Hadamard matrix matching C++ build_hadamard_host(128)."""
++    h = np.array([[1.0]], dtype=np.float32)
++    for _ in range(7):
++        h = np.block([[h, h], [h, -h]])
++    return np.ascontiguousarray(h / np.float32(math.sqrt(BLOCK_SIZE)), dtype=np.float32)
++
++
++def rotate_h128(x: np.ndarray, h128: np.ndarray) -> np.ndarray:
++    """Apply H128 along the last dimension (must be a multiple of 128)."""
++    orig_shape = x.shape
++    return (x.reshape(*orig_shape[:-1], -1, BLOCK_SIZE) @ h128).reshape(orig_shape)
++
++
++def quantize_plane1_ptq1(
++    w_rot: np.ndarray,
++    threshold_ratio: float = THRESHOLD_RATIO,
++) -> tuple[np.ndarray, np.ndarray]:
++    """Quantize H128-rotated float32 rows [R, D] to TS_PTQ1_0 packed bytes and stats.
++
++    Per 128-weight block g:
++        a = mean(|g|)
++        t = sign(g) if |g| > threshold_ratio * a else 0
++        s = sum(g * t) / max(sum(|t|), 1)   (stored as FP16)
++    """
++    rows, dim = w_rot.shape
++    if dim % BLOCK_SIZE != 0:
++        raise ValueError(f"Hidden dimension {dim} is not a multiple of {BLOCK_SIZE}")
++
++    g = w_rot.reshape(rows, dim // BLOCK_SIZE, BLOCK_SIZE)
++    abs_g = np.abs(g)
++    absmean = abs_g.mean(axis=-1, keepdims=True)
++    mask = abs_g > (np.float32(threshold_ratio) * absmean)
++    trits = np.where(mask, np.where(g >= 0.0, np.int8(1), np.int8(-1)), np.int8(0))
++
++    nz_count = np.abs(trits).sum(axis=-1, dtype=np.int32)
++    denom = np.maximum(nz_count, 1).astype(np.float32)
++    # Note: where mask is True, g * trits == |g| >= 0, so scales are non-negative.
++    scales_f32 = (g * trits.astype(np.float32)).sum(axis=-1) / denom
++    scales_f32 = np.where(nz_count > 0, scales_f32, np.float32(0.0))
++    scales_f16 = np.clip(scales_f32, -65504.0, 65504.0).astype("<f2")
++
++    packed = TS_PTQ1_0.pack_from_trits(trits.reshape(rows, dim), scales_f16)
++    return packed, nz_count
++
++
++def find_source_tensor(reader: gguf.GGUFReader, explicit_name: str | None) -> gguf.ReaderTensor:
++    by_name = {t.name: t for t in reader.tensors}
++    if explicit_name is not None:
++        if explicit_name not in by_name:
++            raise KeyError(f"Tensor {explicit_name!r} not found in GGUF")
++        return by_name[explicit_name]
++    if "output.weight" in by_name:
++        return by_name["output.weight"]
++    if "token_embd.weight" in by_name:
++        print(
++            "Note: 'output.weight' not found; falling back to tied 'token_embd.weight'.",
++            file=sys.stderr,
++        )
++        return by_name["token_embd.weight"]
++    raise KeyError("Neither 'output.weight' nor 'token_embd.weight' found in GGUF")
++
++
++def build_proxy_sidecar(
++    input_path: Path,
++    output_path: Path,
++    tensor_name: str | None = None,
++    chunk_rows: int = 4096,
++    threshold_ratio: float = THRESHOLD_RATIO,
++    verify: bool = False,
++) -> dict[str, float | int | str]:
++    t0 = time.perf_counter()
++    reader = gguf.GGUFReader(str(input_path), "r")
++    src = find_source_tensor(reader, tensor_name)
++
++    if len(src.shape) != 2:
++        raise ValueError(f"Expected 2D weight tensor for {src.name!r}, got ggml shape {tuple(src.shape)}")
++
++    # GGUFReader reports tensor.shape in ggml order [ne0, ne1] = [D, V].
++    n_embd = int(src.shape[0])
++    n_vocab = int(src.shape[1])
++    if n_embd % BLOCK_SIZE != 0:
++        raise ValueError(f"{src.name} hidden dim D={n_embd} must be a multiple of {BLOCK_SIZE}")
++
++    src_type = src.tensor_type
++    raw_data = src.data
++    if raw_data.shape[0] != n_vocab:
++        raise ValueError(
++            f"Unexpected numpy leading dimension {raw_data.shape[0]} != n_vocab {n_vocab} for {src.name}"
++        )
++
++    h128 = build_h128()
++    row_packed_bytes = (n_embd // BLOCK_SIZE) * TS_PTQ1_0.type_size
++    packed_all = np.empty((n_vocab, row_packed_bytes), dtype=np.uint8)
++
++    total_nz = 0
++    total_blocks = 0
++    verify_cos_sum = 0.0
++    verify_rows = 0
++
++    for r0 in range(0, n_vocab, chunk_rows):
++        r1 = min(n_vocab, r0 + chunk_rows)
++        chunk_raw = raw_data[r0:r1]
++        if src_type == GGMLQuantizationType.F32:
++            w_f32 = np.asarray(chunk_raw, dtype=np.float32)
++        elif src_type == GGMLQuantizationType.F16:
++            w_f32 = np.asarray(chunk_raw, dtype=np.float16).astype(np.float32)
++        else:
++            w_f32 = dequantize(chunk_raw, src_type).astype(np.float32, copy=False)
++
++        if w_f32.shape != (r1 - r0, n_embd):
++            w_f32 = w_f32.reshape(r1 - r0, n_embd)
++
++        w_rot = rotate_h128(w_f32, h128)
++        packed_chunk, nz_chunk = quantize_plane1_ptq1(w_rot, threshold_ratio=threshold_ratio)
++        packed_all[r0:r1] = packed_chunk
++        total_nz += int(nz_chunk.sum())
++        total_blocks += int(nz_chunk.size)
++
++        if verify and verify_rows < 256:
++            take = min(256 - verify_rows, r1 - r0)
++            deq = TS_PTQ1_0.dequantize_blocks(packed_chunk[:take].reshape(-1, TS_PTQ1_0.type_size)).reshape(take, n_embd)
++            ref = w_rot[:take]
++            num = np.sum(deq * ref, axis=-1)
++            den = np.linalg.norm(deq, axis=-1) * np.linalg.norm(ref, axis=-1)
++            valid = den > 0
++            if np.any(valid):
++                verify_cos_sum += float(np.sum(num[valid] / den[valid]))
++                verify_rows += int(np.sum(valid))
++
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    writer = gguf.GGUFWriter(str(output_path), arch="tritspeed.lm_head_proxy")
++    writer.add_uint32("tritspeed.lm_head_proxy.version", 1)
++    writer.add_string("tritspeed.lm_head_proxy.rotation", "h128")
++    writer.add_uint32("tritspeed.lm_head_proxy.block_size", BLOCK_SIZE)
++    writer.add_string("tritspeed.lm_head_proxy.source_tensor", src.name)
++    writer.add_string("tritspeed.lm_head_proxy.source_type", src_type.name)
++    writer.add_uint32("tritspeed.lm_head_proxy.n_embd", n_embd)
++    writer.add_uint32("tritspeed.lm_head_proxy.n_vocab", n_vocab)
++    writer.add_float32("tritspeed.lm_head_proxy.threshold_ratio", float(threshold_ratio))
++    writer.add_tensor(
++        PROXY_TENSOR_NAME,
++        packed_all,
++        raw_dtype=GGMLQuantizationType.TS_PTQ1_0,
++    )
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++
++    elapsed = time.perf_counter() - t0
++    nz_per_block = total_nz / max(total_blocks, 1)
++    size_mib = output_path.stat().st_size / (1024.0 * 1024.0)
++    stats: dict[str, float | int | str] = {
++        "source_tensor": src.name,
++        "source_type": src_type.name,
++        "n_embd": n_embd,
++        "n_vocab": n_vocab,
++        "proxy_type": "TS_PTQ1_0",
++        "size_mib": round(size_mib, 3),
++        "nz_per_128": round(nz_per_block, 2),
++        "elapsed_s": round(elapsed, 3),
++    }
++    if verify and verify_rows > 0:
++        stats["verify_mean_cosine"] = round(verify_cos_sum / verify_rows, 5)
++    return stats
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(
++        description="Build a TS_PTQ1_0 H128-rotated output head proxy sidecar GGUF for --ts-lm-head-shortlist.",
++    )
++    parser.add_argument("input_gguf", type=Path, help="Input model GGUF containing output.weight")
++    parser.add_argument(
++        "-o", "--output", type=Path, required=True,
++        help="Output sidecar GGUF path (contains TS_PTQ1_0 output_proxy.weight)",
++    )
++    parser.add_argument(
++        "--tensor", type=str, default=None,
++        help="Explicit source tensor name (default: output.weight, fallback: token_embd.weight)",
++    )
++    parser.add_argument(
++        "--chunk-rows", type=int, default=4096,
++        help="Rows processed per chunk to bound peak RAM (default: 4096)",
++    )
++    parser.add_argument(
++        "--threshold-ratio", type=float, default=THRESHOLD_RATIO,
++        help="Ternary threshold as multiple of per-128 absmean (default: 0.5)",
++    )
++    parser.add_argument(
++        "--verify", action="store_true",
++        help="Dequantize a 256-row sample and print mean cosine similarity vs H128-rotated source",
++    )
++    args = parser.parse_args(argv)
++    if args.chunk_rows < 1:
++        parser.error("--chunk-rows must be >= 1")
++    if args.threshold_ratio < 0.0:
++        parser.error("--threshold-ratio must be >= 0")
++
++    stats = build_proxy_sidecar(
++        input_path=args.input_gguf,
++        output_path=args.output,
++        tensor_name=args.tensor,
++        chunk_rows=args.chunk_rows,
++        threshold_ratio=args.threshold_ratio,
++        verify=args.verify,
++    )
++    msg = (
++        f"Wrote {args.output} ({stats['size_mib']:.2f} MiB): "
++        f"src={stats['source_tensor']} ({stats['source_type']}) "
++        f"[{stats['n_embd']} x {stats['n_vocab']}] -> {stats['proxy_type']} H128, "
++        f"nz/128={stats['nz_per_128']:.2f}, elapsed={stats['elapsed_s']:.2f}s"
++    )
++    if "verify_mean_cosine" in stats:
++        msg += f", verify_cos={stats['verify_mean_cosine']:.5f}"
++    print(msg)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e63c897..a6dcfeb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5547,6 +5547,7 @@ bool llama_context::ts_stage_eval_cb(struct ggml_tensor * t, bool ask, void * us
+                 has_any("attn_output") ||
+                 has_any("linear_attn_out") ||
+                 has_any("ffn_out") ||
++                has_any("lm_head") ||
+                 has_any("result_output") ||
+                 (s0n != nullptr && std::strcmp(s0n, "output.weight") == 0);
+             if (!is_boundary) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9deb5e7..8cc5405 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1923,9 +1923,106 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+     return s;
+ }
+ 
++ggml_tensor * llm_graph_context::build_lm_head_shortlist(
++          ggml_tensor * w,
++          ggml_tensor * cur) const {
++    if (model.ts.lm_head_shortlist_n <= 0 ||
++        model.ts.lm_head_proxy == nullptr ||
++        model.ts.lm_head_proxy_hadamard == nullptr ||
++        w != model.ts.lm_head_proxy_src) {
++        return nullptr;
++    }
++
++    // Do not drop a LoRA adapter attached directly to output.weight (adapters on body layers work normally).
++    if (loras) {
++        for (const auto & lora : *loras) {
++            if (lora.first && lora.first->get_weight(w) != nullptr) {
++                if (model.ts.lm_head_shortlist_lora_warned &&
++                    !model.ts.lm_head_shortlist_lora_warned->exchange(true)) {
++                    LLAMA_LOG_WARN("%s: LoRA adapts '%s'; falling back to exact dense output head\n",
++                        __func__, w->name);
++                }
++                return nullptr;
++            }
++        }
++    }
++
++    // Guard against external weight/input scales or Hadamard-folded output.weight
++    if (get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr) {
++        return nullptr;
++    }
++    if (hdmd && (hdmd->rot.count(w) > 0 || hdmd->inv.count(w) > 0)) {
++        return nullptr;
++    }
++
++    if (cur->type != GGML_TYPE_F32 || cur->ne[2] != 1 || cur->ne[3] != 1) {
++        return nullptr;
++    }
++
++    const int64_t D     = w->ne[0];
++    const int64_t V     = w->ne[1];
++    const int64_t n_out = cur->ne[1];
++    const int32_t N     = model.ts.lm_head_shortlist_n;
++
++    if (cur->ne[0] != D || (D % 128) != 0 || N < 1 || (int64_t) N >= V) {
++        return nullptr;
++    }
++
++    // Keep CUDA on zero-sync k_ts_ptq_mul_mat_vec (<= 8 cols) and cap gathered F32 w_sub memory.
++    // Larger batches (e.g. --logits-all / perplexity) fall back to the exact dense matmul.
++    constexpr int64_t  k_max_shortlist_batch = 8;
++    constexpr uint64_t k_max_gather_bytes    = 256ull * 1024ull * 1024ull;
++    if (n_out < 1 || n_out > k_max_shortlist_batch || (int64_t) N * n_out >= V) {
++        return nullptr;
++    }
++    if (n_out > 1 && (uint64_t) D * (uint64_t) N * (uint64_t) n_out * sizeof(float) > k_max_gather_bytes) {
++        return nullptr;
++    }
++
++    if (!ggml_is_contiguous(cur)) {
++        cur = ggml_cont(ctx0, cur);
++    }
++
++    // Stage 1: H128 rotation -> TS_PTQ1_0 proxy scoring -> GPU top-N selection (zero host sync)
++    ggml_tensor * h_rot = llama_mul_mat_hadamard(ctx0, cur, model.ts.lm_head_proxy_hadamard); // [D, n_out] F32
++    ggml_set_name(h_rot, "lm_head_rot");
++
++    ggml_tensor * proxy_logits = ggml_mul_mat(ctx0, model.ts.lm_head_proxy, h_rot);           // [V, n_out] F32
++    ggml_set_name(proxy_logits, "lm_head_proxy");
++
++    ggml_tensor * top_ids = ggml_top_k(ctx0, proxy_logits, N);                                // [N, n_out] I32
++    ggml_set_name(top_ids, "lm_head_topk");
++
++    // Stage 2: Gather top-N exact rows of output.weight and compute exact FP32 dot products
++    ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, top_ids, (int64_t) N * n_out);             // [N * n_out] I32
++    ggml_tensor * w_sub    = ggml_get_rows(ctx0, w, ids_flat);                                // [D, N * n_out] F32
++    ggml_set_name(w_sub, "lm_head_gather");
++
++    w_sub = ggml_reshape_3d(ctx0, w_sub, D, N, n_out);                                        // [D, N, n_out] F32
++    ggml_tensor * h_3d   = ggml_reshape_3d(ctx0, cur, D, 1, n_out);                           // [D, 1, n_out] F32
++    ggml_tensor * scores = ggml_mul_mat(ctx0, w_sub, h_3d);                                   // [N, 1, n_out] F32
++    ggml_set_name(scores, "lm_head_rescore");
++
++    // Stage 3: Scatter exact top-N scores into -inf full-vocab logit tensor (stays on head backend)
++    ggml_tensor * full_base = ggml_reshape_3d(ctx0, proxy_logits, 1, V, n_out);               // [1, V, n_out] F32
++    ggml_tensor * full      = ggml_fill(ctx0, full_base, -INFINITY);                          // [1, V, n_out] F32
++    ggml_set_name(full, "lm_head_fill");
++
++    ggml_tensor * scores_3d = ggml_reshape_3d(ctx0, scores, 1, N, n_out);                     // [1, N, n_out] F32
++    ggml_tensor * ids_2d    = ggml_reshape_2d(ctx0, top_ids, N, n_out);                       // [N, n_out] I32
++    ggml_tensor * scattered = ggml_set_rows(ctx0, full, scores_3d, ids_2d);                   // [1, V, n_out] F32
++    ggml_set_name(scattered, "lm_head_scatter");
++
++    return ggml_reshape_2d(ctx0, scattered, V, n_out);                                        // [V, n_out] F32
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
++    if (ggml_tensor * shortlisted = build_lm_head_shortlist(w, cur)) {
++        return shortlisted;
++    }
++
+     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 35173fa..b96e9b4 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1252,6 +1252,11 @@ struct llm_graph_context {
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
+ 
++    // optional two-stage ternary-proxy output head shortlist (returns nullptr to fall back to dense build_lora_mm)
++    ggml_tensor * build_lm_head_shortlist(
++              ggml_tensor * w,
++              ggml_tensor * cur) const;
++
+     // do mat_mul_id, while optionally apply lora and the weight scale
+     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+     ggml_tensor * build_lora_mm_id(
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 53153a5..c6ad7c2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#include "gguf.h"
+ 
+ #include "tritspeed_common.h"
+ #include "tritspeed_direct_io.h"
+@@ -1658,6 +1659,44 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+     ts.expert_gpu_layers              = params.ts_expert_gpu_layers;
+     ts.vram_expert_gb_set             = params.ts_vram_expert_gb_set;
+     ts.ram_cache_unified_s3           = params.ts_ram_cache_unified_s3;
++    if (params.ts_lm_head_shortlist < 0) {
++        // Explicit force-off (e.g. CLI --ts-lm-head-shortlist 0 overriding environment)
++        ts.lm_head_shortlist_n = 0;
++        ts.lm_head_proxy_path.clear();
++    } else {
++        ts.lm_head_shortlist_n = params.ts_lm_head_shortlist;
++        if (params.ts_lm_head_proxy_path != nullptr && params.ts_lm_head_proxy_path[0] != '\0') {
++            ts.lm_head_proxy_path = params.ts_lm_head_proxy_path;
++            if (ts.lm_head_shortlist_n == 0) {
++                ts.lm_head_shortlist_n = 2048;
++            }
++        } else if (ts.lm_head_shortlist_n == 0) {
++            const char * env_n = std::getenv("TRITSPEED_LM_HEAD_SHORTLIST");
++            bool env_n_explicit_zero = false;
++            if (env_n != nullptr && env_n[0] != '\0') {
++                char * endp = nullptr;
++                errno = 0;
++                const long v = std::strtol(env_n, &endp, 10);
++                if (errno != 0 || endp == env_n || *endp != '\0' || v < 0 || v > INT32_MAX) {
++                    throw std::runtime_error(format("invalid TRITSPEED_LM_HEAD_SHORTLIST='%s' (expected integer >= 0)", env_n));
++                }
++                if (v == 0) {
++                    env_n_explicit_zero = true;
++                } else {
++                    ts.lm_head_shortlist_n = (int32_t) v;
++                }
++            }
++            if (!env_n_explicit_zero) {
++                const char * env_p = std::getenv("TRITSPEED_LM_HEAD_PROXY");
++                if (env_p != nullptr && env_p[0] != '\0') {
++                    ts.lm_head_proxy_path = env_p;
++                    if (ts.lm_head_shortlist_n == 0) {
++                        ts.lm_head_shortlist_n = 2048;
++                    }
++                }
++            }
++        }
++    }
+     {
+         const char * env_legacy = std::getenv("TRITSPEED_LEGACY_CPU_COLD_OP");
+         const bool force_legacy = (env_legacy != nullptr && env_legacy[0] != '\0' && std::strcmp(env_legacy, "0") != 0);
+@@ -2233,6 +2272,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         post_arch_tensors(ml);
+     }
+ 
++    // Account for optional embedded two-stage output head proxy tensor (loaded only when --ts-lm-head-shortlist is active)
++    if (const auto * w_proxy = ml.get_weight("output_proxy.weight"); w_proxy != nullptr && w_proxy->tensor != nullptr) {
++        ml.size_data -= ggml_nbytes(w_proxy->tensor);
++        ml.n_created++;
++    }
++
+     ml.done_getting_tensors();
+ 
+     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+@@ -2387,6 +2432,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         load_tensors_hadamard(/*no_alloc =*/ true);
+         load_tensors_tritspeed(/*no_alloc =*/ true);
+         load_tensors_x1_draft_head(ml);
++        load_tensors_lm_head_shortlist(ml);
+         return true;
+     }
+ 
+@@ -2453,6 +2499,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     load_tensors_tritspeed();
+ 
+     load_tensors_x1_draft_head(ml);
++    load_tensors_lm_head_shortlist(ml);
+ 
+     return true;
+ }
+@@ -2819,6 +2866,349 @@ void llama_model_base::load_tensors_x1_draft_head(llama_model_loader & ml) {
+                    ggml_nbytes(w) / 1048576.0);
+ }
+ 
++static ggml_backend_buffer_type_t ts_normalize_buft(ggml_backend_buffer_type_t buft);
++
++void llama_model_base::load_tensors_lm_head_shortlist(llama_model_loader & ml) {
++    ts.lm_head_proxy          = nullptr;
++    ts.lm_head_proxy_hadamard = nullptr;
++    ts.lm_head_proxy_src      = nullptr;
++
++    if (ts.lm_head_shortlist_n <= 0) {
++        return;
++    }
++
++    // Refuse disallowed / competing head acceleration combinations cleanly at load time.
++    if (!ts.svd_lm_head_path.empty() || ts.svd_lm_head != nullptr) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist cannot be combined with --ts-svd-lm-head; choose one output head acceleration");
++    }
++    if (!ts.draft_lm_head_path.empty() || ts.draft_lm_head != nullptr || ts.draft_lm_head_approx) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist cannot be combined with --ts-draft-lm-head / --ts-draft-lm-head-approx; "
++            "the two-stage proxy shortlist already accelerates MTP drafting");
++    }
++    {
++        const char * x1_env = std::getenv("X1_DRAFT_VOCAB");
++        const bool x1_active = x1_dh.ready() || (x1_env != nullptr && x1_env[0] != '\0' && std::atoi(x1_env) > 0);
++        if (x1_active) {
++            throw std::runtime_error(
++                "--ts-lm-head-shortlist cannot be combined with X1_DRAFT_VOCAB; "
++                "the dynamic ternary proxy shortlist already accelerates MTP drafting");
++        }
++    }
++    if (d2t != nullptr) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist does not support models with d2t vocabulary remapping");
++    }
++
++    ggml_tensor * head_w = output ? output : tok_embd;
++    if (head_w == nullptr) {
++        throw std::runtime_error(
++            "--ts-lm-head-shortlist: model has neither output.weight nor token_embd.weight");
++    }
++    if (hdmd.rot.count(head_w) > 0 || hdmd.inv.count(head_w) > 0) {
++        throw std::runtime_error(format(
++            "--ts-lm-head-shortlist cannot be used when '%s' has a prism.hadamard rotation", head_w->name));
++    }
++
++    const int64_t k_proxy_block = 128;
++    GGML_ASSERT(ggml_blck_size(GGML_TYPE_TS_PTQ1_0) == k_proxy_block);
++
++    const int64_t D = head_w->ne[0];
++    const int64_t V = head_w->ne[1];
++    if (D <= 0 || (D % k_proxy_block) != 0) {
++        throw std::runtime_error(format(
++            "--ts-lm-head-shortlist requires hidden dim D=%" PRId64 " divisible by %" PRId64, D, k_proxy_block));
++    }
++    if (V <= 1) {
++        throw std::runtime_error(format(
++            "--ts-lm-head-shortlist requires vocab size V=%" PRId64 " > 1", V));
++    }
++    if ((int64_t) ts.lm_head_shortlist_n >= V) {
++        LLAMA_LOG_WARN("%s: --ts-lm-head-shortlist=%d >= vocab size %" PRId64 "; disabling shortlist and using exact full head\n",
++            __func__, ts.lm_head_shortlist_n, V);
++        ts.lm_head_shortlist_n = 0;
++        return;
++    }
++
++    ggml_backend_buffer_type_t buft = head_w->buffer
++        ? ts_normalize_buft(ggml_backend_buffer_get_type(head_w->buffer))
++        : ggml_backend_cpu_buffer_type();
++    if (ggml_backend_buft_get_device(buft) == nullptr && ggml_backend_buft_is_host(buft)) {
++        buft = ggml_backend_cpu_buffer_type();
++    }
++
++    auto alloc_shortlist_tensor = [&](ggml_type ttype, const char * tname, int64_t ne0, int64_t ne1) -> ggml_tensor * {
++        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
++        ggml_context_ptr ctx { ggml_init(ip) };
++        if (!ctx) {
++            throw std::runtime_error(format("unable to init ggml context for %s", tname));
++        }
++        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), ttype, ne0, ne1);
++        ggml_set_name(t, tname);
++
++        ggml_backend_buffer_ptr buf;
++        if (ml.no_alloc) {
++            buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
++            if (!buf) {
++                throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++            }
++            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            t->buffer = buf.get();
++        } else {
++            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++            if (!buf) {
++                throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), tname));
++            }
++            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        }
++        std::vector<ggml_backend_buffer_ptr> bufs;
++        bufs.emplace_back(std::move(buf));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
++        return t;
++    };
++
++    const char * k_proxy_name = "output_proxy.weight";
++    ggml_tensor * proxy_w     = nullptr;
++    ggml_tensor * proxy_h128  = nullptr;
++    std::string   src_desc;
++
++    if (!ts.lm_head_proxy_path.empty()) {
++        struct ggml_context * meta_raw = nullptr;
++        struct gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta_raw };
++        struct gguf_context * gctx_raw = gguf_init_from_file(ts.lm_head_proxy_path.c_str(), gparams);
++        if (!gctx_raw) {
++            throw std::runtime_error(format(
++                "--ts-lm-head-proxy: failed to open GGUF sidecar '%s'", ts.lm_head_proxy_path.c_str()));
++        }
++        struct gguf_deleter {
++            void operator()(struct gguf_context * p) const { if (p) gguf_free(p); }
++        };
++        std::unique_ptr<struct gguf_context, gguf_deleter> gctx(gctx_raw);
++        ggml_context_ptr meta_ctx(meta_raw);
++
++        // Validate optional proxy metadata if present
++        if (const int64_t kid = gguf_find_key(gctx.get(), "tritspeed.lm_head_proxy.version"); kid >= 0) {
++            if (gguf_get_kv_type(gctx.get(), kid) != GGUF_TYPE_UINT32 || gguf_get_val_u32(gctx.get(), kid) != 1u) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy '%s': unsupported proxy version (expected uint32 1)",
++                    ts.lm_head_proxy_path.c_str()));
++            }
++        }
++        if (const int64_t kid = gguf_find_key(gctx.get(), "tritspeed.lm_head_proxy.rotation"); kid >= 0) {
++            if (gguf_get_kv_type(gctx.get(), kid) != GGUF_TYPE_STRING ||
++                std::strcmp(gguf_get_val_str(gctx.get(), kid), "h128") != 0) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy '%s': unsupported rotation (expected 'h128')",
++                    ts.lm_head_proxy_path.c_str()));
++            }
++        }
++        if (const int64_t kid = gguf_find_key(gctx.get(), "tritspeed.lm_head_proxy.block_size"); kid >= 0) {
++            if (gguf_get_kv_type(gctx.get(), kid) != GGUF_TYPE_UINT32 || gguf_get_val_u32(gctx.get(), kid) != (uint32_t) k_proxy_block) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy '%s': unsupported block_size (expected %" PRId64 ")",
++                    ts.lm_head_proxy_path.c_str(), k_proxy_block));
++            }
++        }
++
++        const int64_t tid = gguf_find_tensor(gctx.get(), k_proxy_name);
++        if (tid < 0) {
++            throw std::runtime_error(format(
++                "--ts-lm-head-proxy '%s': missing required tensor '%s'",
++                ts.lm_head_proxy_path.c_str(), k_proxy_name));
++        }
++        ggml_tensor * t_meta = meta_ctx ? ggml_get_tensor(meta_ctx.get(), k_proxy_name) : nullptr;
++        if (!t_meta) {
++            throw std::runtime_error(format(
++                "--ts-lm-head-proxy '%s': failed to resolve tensor metadata for '%s'",
++                ts.lm_head_proxy_path.c_str(), k_proxy_name));
++        }
++        if (t_meta->type != GGML_TYPE_TS_PTQ1_0) {
++            throw std::runtime_error(format(
++                "--ts-lm-head-proxy '%s': tensor '%s' must have type TS_PTQ1_0, got %s",
++                ts.lm_head_proxy_path.c_str(), k_proxy_name, ggml_type_name(t_meta->type)));
++        }
++        if (t_meta->ne[0] != D || t_meta->ne[1] != V || t_meta->ne[2] != 1 || t_meta->ne[3] != 1) {
++            throw std::runtime_error(format(
++                "--ts-lm-head-proxy '%s': tensor '%s' shape [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] "
++                "mismatches '%s' [%" PRId64 ", %" PRId64 "]",
++                ts.lm_head_proxy_path.c_str(), k_proxy_name,
++                t_meta->ne[0], t_meta->ne[1], t_meta->ne[2], t_meta->ne[3],
++                head_w->name, D, V));
++        }
++
++        const size_t data_off = gguf_get_data_offset(gctx.get()) + gguf_get_tensor_offset(gctx.get(), tid);
++        const size_t nbytes   = ggml_nbytes(t_meta);
++
++        proxy_w    = alloc_shortlist_tensor(GGML_TYPE_TS_PTQ1_0, "ts.lm_head_proxy", D, V);
++        proxy_h128 = alloc_shortlist_tensor(GGML_TYPE_F32, "ts.lm_head_proxy_h128", k_proxy_block, k_proxy_block);
++
++        if (!ml.no_alloc) {
++            std::ifstream in(ts.lm_head_proxy_path, std::ios::binary | std::ios::ate);
++            if (!in.is_open()) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy: unable to open '%s' for reading", ts.lm_head_proxy_path.c_str()));
++            }
++            const std::streampos fpos = in.tellg();
++            if (fpos < 0) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy: unable to determine file size of '%s'", ts.lm_head_proxy_path.c_str()));
++            }
++            const uint64_t fsize = (uint64_t) fpos;
++            if ((uint64_t) data_off > fsize || (uint64_t) nbytes > fsize - (uint64_t) data_off) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-proxy '%s': tensor '%s' [%zu + %zu B] exceeds file size %" PRIu64 " B",
++                    ts.lm_head_proxy_path.c_str(), k_proxy_name, data_off, nbytes, fsize));
++            }
++            in.seekg((std::streamoff) data_off, std::ios::beg);
++            constexpr size_t k_chunk = 4u * 1024u * 1024u;
++            std::vector<uint8_t> staging(std::min(k_chunk, nbytes));
++            size_t done = 0;
++            while (done < nbytes) {
++                const size_t todo = std::min(staging.size(), nbytes - done);
++                in.read(reinterpret_cast<char *>(staging.data()), (std::streamsize) todo);
++                if (!in) {
++                    throw std::runtime_error(format(
++                        "--ts-lm-head-proxy '%s': short read at offset %zu/%zu",
++                        ts.lm_head_proxy_path.c_str(), done, nbytes));
++                }
++                ggml_backend_tensor_set(proxy_w, staging.data(), done, todo);
++                done += todo;
++            }
++        }
++        src_desc = format("sidecar '%s'", ts.lm_head_proxy_path.c_str());
++    } else {
++        const auto * weight = ml.get_weight(k_proxy_name);
++        if (weight == nullptr || weight->tensor == nullptr) {
++            throw std::runtime_error(
++                "--ts-lm-head-shortlist enabled, but no --ts-lm-head-proxy sidecar was provided and "
++                "the main GGUF does not contain an embedded 'output_proxy.weight' tensor");
++        }
++        ggml_tensor * t_meta = weight->tensor;
++        if (t_meta->type != GGML_TYPE_TS_PTQ1_0) {
++            throw std::runtime_error(format(
++                "embedded '%s' must have type TS_PTQ1_0, got %s", k_proxy_name, ggml_type_name(t_meta->type)));
++        }
++        if (t_meta->ne[0] != D || t_meta->ne[1] != V || t_meta->ne[2] != 1 || t_meta->ne[3] != 1) {
++            throw std::runtime_error(format(
++                "embedded '%s' shape [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] mismatches '%s' [%" PRId64 ", %" PRId64 "]",
++                k_proxy_name, t_meta->ne[0], t_meta->ne[1], t_meta->ne[2], t_meta->ne[3], head_w->name, D, V));
++        }
++
++        proxy_w    = alloc_shortlist_tensor(GGML_TYPE_TS_PTQ1_0, "ts.lm_head_proxy", D, V);
++        proxy_h128 = alloc_shortlist_tensor(GGML_TYPE_F32, "ts.lm_head_proxy_h128", k_proxy_block, k_proxy_block);
++
++        if (!ml.no_alloc) {
++            if (weight->idx >= ml.files.size() || !ml.files[weight->idx]) {
++                throw std::runtime_error("embedded 'output_proxy.weight' file handle unavailable");
++            }
++            auto & file = ml.files[weight->idx];
++            const size_t nbytes = ggml_nbytes(t_meta);
++            if (weight->offs > file->size() || nbytes > file->size() - weight->offs) {
++                throw std::runtime_error("embedded 'output_proxy.weight' data exceeds GGUF file size");
++            }
++            file->seek(weight->offs, SEEK_SET);
++            constexpr size_t k_chunk = 4u * 1024u * 1024u;
++            std::vector<uint8_t> staging(std::min(k_chunk, nbytes));
++            size_t done = 0;
++            while (done < nbytes) {
++                const size_t todo = std::min(staging.size(), nbytes - done);
++                file->read_raw(staging.data(), todo);
++                ggml_backend_tensor_set(proxy_w, staging.data(), done, todo);
++                done += todo;
++            }
++        }
++        src_desc = "embedded GGUF 'output_proxy.weight'";
++    }
++
++    if (!ml.no_alloc) {
++        // Upload normalized 128x128 Sylvester Hadamard matrix (H_128 / sqrt(128))
++        std::vector<float> h128((size_t) k_proxy_block * k_proxy_block);
++        const float scale = 1.0f / sqrtf((float) k_proxy_block);
++        for (uint32_t r = 0; r < (uint32_t) k_proxy_block; ++r) {
++            for (uint32_t c = 0; c < (uint32_t) k_proxy_block; ++c) {
++                uint32_t par = r & c;
++                par ^= par >> 16; par ^= par >> 8; par ^= par >> 4; par ^= par >> 2; par ^= par >> 1;
++                h128[(size_t) r * k_proxy_block + c] = (par & 1u) ? -scale : scale;
++            }
++        }
++        ggml_backend_tensor_set(proxy_h128, h128.data(), 0, h128.size() * sizeof(float));
++
++        // Verify backend supports TS_PTQ1_0 MUL_MAT and head_w GET_ROWS on the head device
++        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++            ggml_tensor h_probe = {};
++            h_probe.type  = GGML_TYPE_F32;
++            h_probe.ne[0] = D; h_probe.ne[1] = 1; h_probe.ne[2] = 1; h_probe.ne[3] = 1;
++            h_probe.nb[0] = sizeof(float);
++            h_probe.nb[1] = h_probe.nb[0] * (size_t) D;
++            h_probe.nb[2] = h_probe.nb[1];
++            h_probe.nb[3] = h_probe.nb[2];
++
++            ggml_tensor mm_probe = {};
++            mm_probe.type   = GGML_TYPE_F32;
++            mm_probe.op     = GGML_OP_MUL_MAT;
++            mm_probe.ne[0]  = V; mm_probe.ne[1] = 1; mm_probe.ne[2] = 1; mm_probe.ne[3] = 1;
++            mm_probe.nb[0]  = sizeof(float);
++            mm_probe.nb[1]  = mm_probe.nb[0] * (size_t) V;
++            mm_probe.nb[2]  = mm_probe.nb[1];
++            mm_probe.nb[3]  = mm_probe.nb[2];
++            mm_probe.src[0] = proxy_w;
++            mm_probe.src[1] = &h_probe;
++
++            if (!ggml_backend_dev_supports_op(dev, &mm_probe)) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-shortlist: backend '%s' does not support TS_PTQ1_0 MUL_MAT for '%s'",
++                    ggml_backend_buft_name(buft), head_w->name));
++            }
++
++            ggml_tensor idx_probe = {};
++            idx_probe.type  = GGML_TYPE_I32;
++            idx_probe.ne[0] = ts.lm_head_shortlist_n; idx_probe.ne[1] = 1; idx_probe.ne[2] = 1; idx_probe.ne[3] = 1;
++            idx_probe.nb[0] = sizeof(int32_t);
++            idx_probe.nb[1] = idx_probe.nb[0] * (size_t) idx_probe.ne[0];
++            idx_probe.nb[2] = idx_probe.nb[1];
++            idx_probe.nb[3] = idx_probe.nb[2];
++
++            ggml_tensor gr_probe = {};
++            gr_probe.type   = GGML_TYPE_F32;
++            gr_probe.op     = GGML_OP_GET_ROWS;
++            gr_probe.ne[0]  = D; gr_probe.ne[1] = ts.lm_head_shortlist_n; gr_probe.ne[2] = 1; gr_probe.ne[3] = 1;
++            gr_probe.nb[0]  = sizeof(float);
++            gr_probe.nb[1]  = gr_probe.nb[0] * (size_t) D;
++            gr_probe.nb[2]  = gr_probe.nb[1] * (size_t) ts.lm_head_shortlist_n;
++            gr_probe.nb[3]  = gr_probe.nb[2];
++            gr_probe.src[0] = head_w;
++            gr_probe.src[1] = &idx_probe;
++
++            if (!ggml_backend_dev_supports_op(dev, &gr_probe)) {
++                throw std::runtime_error(format(
++                    "--ts-lm-head-shortlist: backend '%s' does not support GET_ROWS for '%s' (type %s)",
++                    ggml_backend_buft_name(buft), head_w->name, ggml_type_name(head_w->type)));
++            }
++        }
++    }
++
++    ts.lm_head_proxy          = proxy_w;
++    ts.lm_head_proxy_hadamard = proxy_h128;
++    ts.lm_head_proxy_src      = head_w;
++
++    if (!ml.no_alloc) {
++        LLAMA_LOG_INFO(
++            "%s: loaded two-stage output head proxy (%s, type=%s, shape=[%" PRId64 " x %" PRId64 "], %.2f MiB, "
++            "src=%s [%s], buft=%s, shortlist N=%d / %" PRId64 ")\n",
++            __func__, src_desc.c_str(), ggml_type_name(proxy_w->type), D, V,
++            ggml_nbytes(proxy_w) / 1048576.0,
++            head_w->name, ggml_type_name(head_w->type),
++            ggml_backend_buft_name(buft), ts.lm_head_shortlist_n, V);
++        LLAMA_LOG_WARN(
++            "%s: --ts-lm-head-shortlist=%d is approximate for temperature/full-vocab sampling "
++            "(acts as a top-%d shortlist cut; greedy and top-k <= %d are effectively exact; "
++            "n_probs and logprobs report only the %d shortlisted tokens; non-shortlisted logits are -inf)\n",
++            __func__, ts.lm_head_shortlist_n, ts.lm_head_shortlist_n,
++            ts.lm_head_shortlist_n, ts.lm_head_shortlist_n);
++    }
++}
++
+ // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     uint32_t hadamard_version = 0;
+@@ -5757,10 +6147,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+     // runs approx_only (never reading output.weight), so output.weight stays in CPU_REPACK
+     // for full-speed AVX2 dense/MTP-verify lm_head projections!
+     const bool need_unrepacked_output =
+-        !ts.svd_lm_head_path.empty() ||
+-        (!ts.draft_lm_head_path.empty() && !ts.draft_lm_head_approx);
+-    if (arch == LLM_ARCH_QWEN4EXP &&
+-        need_unrepacked_output &&
++        ts.lm_head_shortlist_n > 0 ||
++        (arch == LLM_ARCH_QWEN4EXP &&
++         (!ts.svd_lm_head_path.empty() ||
++          (!ts.draft_lm_head_path.empty() && !ts.draft_lm_head_approx)));
++    if (need_unrepacked_output &&
+         (tn.tensor == LLM_TENSOR_OUTPUT ||
+          (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & llama_model_loader::TENSOR_DUPLICATED)))) {
+         auto filter_no_repack = [](const buft_list_t * src, buft_list_t & dst) -> const buft_list_t * {
+@@ -7136,6 +7527,8 @@ llama_model_params llama_model_default_params() {
+         /*.ts_expert_gpu_layers               =*/ -1,
+         /*.ts_vram_expert_gb_set              =*/ false,
+         /*.ts_ram_cache_unified_s3            =*/ -1,
++        /*.ts_lm_head_shortlist               =*/ 0,
++        /*.ts_lm_head_proxy_path              =*/ nullptr,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index a0a2a44..a6e335b 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -11,6 +11,7 @@
+ #include "llama-ts-heretic.h"
+ #include "llama-vocab.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -923,6 +924,14 @@ struct llama_tritspeed_v2 {
+     std::shared_ptr<llama_ts_svd_lm_head> draft_lm_head;
+     bool                                  draft_lm_head_approx = false;
+ 
++    // Two-stage ternary-proxy output head shortlist (--ts-lm-head-shortlist / --ts-lm-head-proxy)
++    int32_t                               lm_head_shortlist_n    = 0;       // 0 = disabled; >0 = top-N shortlist size
++    std::string                           lm_head_proxy_path;               // optional external GGUF sidecar path
++    struct ggml_tensor *                  lm_head_proxy          = nullptr; // TS_PTQ1_0 [D, V] on head backend
++    struct ggml_tensor *                  lm_head_proxy_hadamard = nullptr; // F32 [128, 128] normalized H128 on head backend
++    struct ggml_tensor *                  lm_head_proxy_src      = nullptr; // exact head weight replaced (output or tied tok_embd)
++    mutable std::shared_ptr<std::atomic<bool>> lm_head_shortlist_lora_warned = std::make_shared<std::atomic<bool>>(false);
++
+     // Direct-NVMe PLE, Global S3-FIFO cold-expert streaming & Layer-Major Prefill
+     enum llama_ts_ple_mode  ple_mode                       = LLAMA_TS_PLE_MODE_AUTO;
+     int32_t                 ple_cache_mb                   = 256;
+@@ -1385,6 +1394,9 @@ struct llama_model_base : public llama_model {
+     // helper: build optional vocab-shortlisted MTP draft head (X1_DRAFT_VOCAB)
+     void load_tensors_x1_draft_head(llama_model_loader & ml);
+ 
++    // helper: load optional two-stage ternary-proxy output head shortlist (--ts-lm-head-shortlist / --ts-lm-head-proxy)
++    void load_tensors_lm_head_shortlist(llama_model_loader & ml);
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6c82a20..2a5c0f6 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -418,6 +418,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     target_include_directories(test-tritspeed-v2-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-tritspeed-v2-runtime.cpp  LABEL "main behavior backend"  LINK llama-common llama ggml)
+     target_include_directories(test-tritspeed-v2-runtime PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/tritspeed)
++    llama_build_and_test(test-ts-lm-head-shortlist.cpp  LABEL "main behavior backend"  LINK llama-common llama ggml)
++    target_include_directories(test-ts-lm-head-shortlist PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-ts-lm-head-shortlist.cpp b/tests/test-ts-lm-head-shortlist.cpp
+new file mode 100644
+index 0000000..29a4450
+--- /dev/null
++++ b/tests/test-ts-lm-head-shortlist.cpp
+@@ -0,0 +1,764 @@
++// Unit & E2E verification for TritSpeed two-stage ternary-proxy output head shortlist
++// (--ts-lm-head-shortlist / --ts-lm-head-proxy, TS_PTQ1_0 H128-rotated).
++
++#include "common.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-common.h"
++#include "ggml-quants.h"
++#include "gguf.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <string>
++#include <vector>
++
++#if defined(_WIN32)
++#    include <process.h>
++#    define TS_GETPID() ((long long) _getpid())
++#else
++#    include <unistd.h>
++#    define TS_GETPID() ((long long) getpid())
++#endif
++
++#define CHECK(cond, msg, ...) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
++        return 1; \
++    } \
++} while (0)
++
++static void set_env_var(const char * key, const char * val) {
++#if defined(_WIN32)
++    _putenv_s(key, val ? val : "");
++#else
++    if (val) {
++        setenv(key, val, 1);
++    } else {
++        unsetenv(key);
++    }
++#endif
++}
++
++static std::vector<float> build_h128_matrix() {
++    std::vector<float> h(128 * 128);
++    const float s = 1.0f / std::sqrt(128.0f);
++    for (uint32_t r = 0; r < 128; ++r) {
++        for (uint32_t c = 0; c < 128; ++c) {
++            uint32_t p = r & c;
++            p ^= p >> 16; p ^= p >> 8; p ^= p >> 4; p ^= p >> 2; p ^= p >> 1;
++            h[r * 128 + c] = (p & 1u) ? -s : s;
++        }
++    }
++    return h;
++}
++
++static void rot_h128_inplace(std::vector<float> & v, int64_t rows, int64_t dim) {
++    const float inv = 1.0f / std::sqrt(128.0f);
++    for (int64_t r = 0; r < rows; ++r) {
++        for (int64_t b = 0; b < dim; b += 128) {
++            float * p = v.data() + r * dim + b;
++            for (int len = 1; len < 128; len <<= 1) {
++                for (int i = 0; i < 128; i += 2 * len) {
++                    for (int j = 0; j < len; ++j) {
++                        const float x = p[i + j];
++                        const float y = p[i + len + j];
++                        p[i + j]       = x + y;
++                        p[i + len + j] = x - y;
++                    }
++                }
++            }
++            for (int i = 0; i < 128; ++i) {
++                p[i] *= inv;
++            }
++        }
++    }
++}
++
++static uint8_t pack5_trits(int8_t t0, int8_t t1, int8_t t2, int8_t t3, int8_t t4) {
++    const uint32_t q = (uint32_t)(t0 + 1) * 81u + (uint32_t)(t1 + 1) * 27u +
++                       (uint32_t)(t2 + 1) * 9u  + (uint32_t)(t3 + 1) * 3u +
++                       (uint32_t)(t4 + 1);
++    return (uint8_t)((q * 256u + 242u) / 243u);
++}
++
++static uint8_t pack4_trits(int8_t t0, int8_t t1, int8_t t2, int8_t t3) {
++    const uint32_t q = (uint32_t)(t0 + 1) * 81u + (uint32_t)(t1 + 1) * 27u +
++                       (uint32_t)(t2 + 1) * 9u  + (uint32_t)(t3 + 1) * 3u;
++    return (uint8_t)((q * 256u + 242u) / 243u);
++}
++
++static std::vector<block_ts_ptq1_0> quantize_h128_ptq1(const std::vector<float> & w_f32, int64_t rows, int64_t dim) {
++    std::vector<float> w_rot = w_f32;
++    rot_h128_inplace(w_rot, rows, dim);
++
++    const int64_t nb_row = dim / 128;
++    std::vector<block_ts_ptq1_0> out((size_t)(rows * nb_row));
++
++    for (int64_t r = 0; r < rows; ++r) {
++        for (int64_t ib = 0; ib < nb_row; ++ib) {
++            const float * g = w_rot.data() + r * dim + ib * 128;
++            float abs_sum = 0.0f;
++            for (int i = 0; i < 128; ++i) {
++                abs_sum += std::fabs(g[i]);
++            }
++            const float thresh = 0.5f * (abs_sum / 128.0f);
++
++            int8_t t[128];
++            int nz = 0;
++            float dot = 0.0f;
++            for (int i = 0; i < 128; ++i) {
++                if (std::fabs(g[i]) > thresh) {
++                    t[i] = (g[i] >= 0.0f) ? 1 : -1;
++                    dot += g[i] * (float) t[i];
++                    ++nz;
++                } else {
++                    t[i] = 0;
++                }
++            }
++            const float scale = (nz > 0) ? std::min(65504.0f, dot / (float) nz) : 0.0f;
++
++            block_ts_ptq1_0 blk = {};
++            for (int m = 0; m < 16; ++m) {
++                blk.qs[m] = pack5_trits(t[m], t[16 + m], t[32 + m], t[48 + m], t[64 + m]);
++            }
++            for (int m = 0; m < 8; ++m) {
++                blk.qs[16 + m] = pack5_trits(t[80 + m], t[88 + m], t[96 + m], t[104 + m], t[112 + m]);
++            }
++            for (int m = 0; m < 2; ++m) {
++                blk.qs[24 + m] = pack4_trits(t[120 + m], t[122 + m], t[124 + m], t[126 + m]);
++            }
++            blk.d = ggml_fp32_to_fp16(scale);
++            out[(size_t)(r * nb_row + ib)] = blk;
++        }
++    }
++    return out;
++}
++
++// -----------------------------------------------------------------------------
++// Test 1: Direct ggml op-chain unit test (BF16 head, batch=1 and batch=4)
++// -----------------------------------------------------------------------------
++static int test_op_chain_planted_top1(int64_t batch) {
++    const int64_t D = 256;
++    const int64_t V = 512;
++    const int32_t N = 64;
++
++    std::mt19937 rng(20261225u + (uint32_t) batch);
++    std::normal_distribution<float> nd(0.0f, 0.05f);
++
++    std::vector<float> w_f32((size_t)(V * D));
++    for (float & x : w_f32) x = nd(rng);
++
++    std::vector<float> h_f32((size_t)(batch * D));
++    for (float & x : h_f32) x = nd(rng) * 10.0f;
++
++    // Plant distinct clear top-1 rows for each batch item
++    std::vector<int32_t> planted_top1((size_t) batch);
++    for (int64_t b = 0; b < batch; ++b) {
++        const int32_t v_star = (int32_t)(37 + b * 97);
++        planted_top1[(size_t) b] = v_star;
++        for (int64_t j = 0; j < D; ++j) {
++            w_f32[(size_t)(v_star * D + j)] = 0.25f * h_f32[(size_t)(b * D + j)];
++        }
++    }
++
++    // Round W through BF16 (matching twinplane's BF16 output.weight)
++    std::vector<ggml_bf16_t> w_bf16((size_t)(V * D));
++    ggml_fp32_to_bf16_row(w_f32.data(), w_bf16.data(), V * D);
++    std::vector<float> w_bf16_f32((size_t)(V * D));
++    ggml_bf16_to_fp32_row(w_bf16.data(), w_bf16_f32.data(), V * D);
++
++    const std::vector<block_ts_ptq1_0> proxy_blks = quantize_h128_ptq1(w_bf16_f32, V, D);
++    const std::vector<float> h128 = build_h128_matrix();
++
++    ggml_backend_t backend = ggml_backend_cpu_init();
++    CHECK(backend != nullptr, "ggml_backend_cpu_init failed");
++
++    ggml_init_params w_params = { 16 * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * w_ctx = ggml_init(w_params);
++    ggml_tensor * t_w     = ggml_new_tensor_2d(w_ctx, GGML_TYPE_BF16,      D,   V);
++    ggml_tensor * t_proxy = ggml_new_tensor_2d(w_ctx, GGML_TYPE_TS_PTQ1_0, D,   V);
++    ggml_tensor * t_h128  = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32,       128, 128);
++    ggml_tensor * t_h     = ggml_new_tensor_2d(w_ctx, GGML_TYPE_F32,       D,   batch);
++    ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors(w_ctx, backend);
++    CHECK(w_buf != nullptr, "alloc weights failed");
++
++    ggml_backend_tensor_set(t_w,     w_bf16.data(),     0, ggml_nbytes(t_w));
++    ggml_backend_tensor_set(t_proxy, proxy_blks.data(), 0, ggml_nbytes(t_proxy));
++    ggml_backend_tensor_set(t_h128,  h128.data(),       0, ggml_nbytes(t_h128));
++    ggml_backend_tensor_set(t_h,     h_f32.data(),      0, ggml_nbytes(t_h));
++
++    // Build graph computing BOTH dense exact logits and 2-stage shortlisted logits
++    const size_t g_mem = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
++    std::vector<uint8_t> g_buf(g_mem);
++    ggml_init_params g_params = { g_mem, g_buf.data(), true };
++    ggml_context * g_ctx = ggml_init(g_params);
++
++    ggml_tensor * full_logits = ggml_mul_mat(g_ctx, t_w, t_h);
++
++    ggml_tensor * h_rot = ggml_reshape_2d(g_ctx, t_h, 128, (D * batch) / 128);
++    h_rot = ggml_mul_mat(g_ctx, t_h128, h_rot);
++    ggml_mul_mat_set_hint(h_rot, GGML_HINT_SRC0_IS_HADAMARD);
++    h_rot = ggml_reshape_2d(g_ctx, h_rot, D, batch);
++
++    ggml_tensor * proxy_logits = ggml_mul_mat(g_ctx, t_proxy, h_rot);
++    ggml_tensor * top_ids      = ggml_top_k(g_ctx, proxy_logits, N);
++    ggml_tensor * ids_flat     = ggml_reshape_1d(g_ctx, top_ids, (int64_t) N * batch);
++    ggml_tensor * w_sub        = ggml_get_rows(g_ctx, t_w, ids_flat);
++    w_sub                      = ggml_reshape_3d(g_ctx, w_sub, D, N, batch);
++    ggml_tensor * h_3d         = ggml_reshape_3d(g_ctx, t_h, D, 1, batch);
++    ggml_tensor * scores       = ggml_mul_mat(g_ctx, w_sub, h_3d);
++    ggml_tensor * full_base    = ggml_reshape_3d(g_ctx, proxy_logits, 1, V, batch);
++    ggml_tensor * filled       = ggml_fill(g_ctx, full_base, -INFINITY);
++    ggml_tensor * scattered    = ggml_set_rows(g_ctx, filled,
++                                               ggml_reshape_3d(g_ctx, scores, 1, N, batch),
++                                               ggml_reshape_2d(g_ctx, top_ids, N, batch));
++    ggml_tensor * short_logits = ggml_reshape_2d(g_ctx, scattered, V, batch);
++
++    ggml_cgraph * gf = ggml_new_graph(g_ctx);
++    ggml_build_forward_expand(gf, full_logits);
++    ggml_build_forward_expand(gf, short_logits);
++
++    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    CHECK(ggml_gallocr_alloc_graph(allocr, gf), "gallocr_alloc_graph failed");
++    CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "graph_compute failed");
++
++    std::vector<float> out_full((size_t)(V * batch));
++    std::vector<float> out_short((size_t)(V * batch));
++    ggml_backend_tensor_get(full_logits,  out_full.data(),  0, out_full.size() * sizeof(float));
++    ggml_backend_tensor_get(short_logits, out_short.data(), 0, out_short.size() * sizeof(float));
++
++    for (int64_t b = 0; b < batch; ++b) {
++        const float * frow = out_full.data()  + b * V;
++        const float * srow = out_short.data() + b * V;
++
++        int finite_cnt = 0;
++        int neginf_cnt = 0;
++        float max_ref_diff = 0.0f;
++        float max_full_diff = 0.0f;
++        int32_t argmax_f = 0, argmax_s = 0;
++        for (int64_t v = 0; v < V; ++v) {
++            if (frow[v] > frow[argmax_f]) argmax_f = (int32_t) v;
++            if (srow[v] > srow[argmax_s]) argmax_s = (int32_t) v;
++            if (std::isfinite(srow[v])) {
++                ++finite_cnt;
++                double ref = 0.0;
++                for (int64_t j = 0; j < D; ++j) {
++                    ref += (double) w_bf16_f32[(size_t)(v * D + j)] * (double) h_f32[(size_t)(b * D + j)];
++                }
++                max_ref_diff  = std::max(max_ref_diff,  std::fabs(srow[v] - (float) ref));
++                max_full_diff = std::max(max_full_diff, std::fabs(srow[v] - frow[v]));
++            } else if (std::isinf(srow[v]) && srow[v] < 0.0f) {
++                ++neginf_cnt;
++            } else {
++                CHECK(false, "unexpected NaN/+inf logit at batch=%lld v=%lld", (long long) b, (long long) v);
++            }
++        }
++        CHECK(finite_cnt == N, "batch=%lld finite_cnt=%d != N=%d", (long long) b, finite_cnt, N);
++        CHECK(neginf_cnt == V - N, "batch=%lld neginf_cnt=%d != V-N=%lld", (long long) b, neginf_cnt, (long long)(V - N));
++        CHECK(argmax_f == planted_top1[(size_t) b], "batch=%lld exact argmax=%d != planted=%d",
++              (long long) b, argmax_f, planted_top1[(size_t) b]);
++        CHECK(argmax_s == argmax_f, "batch=%lld shortlist argmax=%d != exact argmax=%d",
++              (long long) b, argmax_s, argmax_f);
++        // Shortlist rescores via get_rows(BF16->F32) x F32 (exact FP32 dot product);
++        // CPU dense BF16 mul_mat rounds src1 (h) to BF16 before dot, explaining O(1e-3) BF16 diff.
++        CHECK(max_ref_diff < 1e-4f, "batch=%lld max_ref_diff=%g >= 1e-4", (long long) b, max_ref_diff);
++        CHECK(max_full_diff < 5e-2f, "batch=%lld max_full_diff=%g >= 5e-2", (long long) b, max_full_diff);
++    }
++
++    ggml_gallocr_free(allocr);
++    ggml_free(g_ctx);
++    ggml_backend_buffer_free(w_buf);
++    ggml_free(w_ctx);
++    ggml_backend_free(backend);
++    printf("[PASS] test_op_chain_planted_top1 (BF16 head, batch=%lld, N=%d/%lld)\n",
++           (long long) batch, N, (long long) V);
++    return 0;
++}
++
++// -----------------------------------------------------------------------------
++// Helper: write a minimal valid tiny Llama GGUF + optional sidecar / embedded proxy
++// -----------------------------------------------------------------------------
++static bool write_tiny_llama_and_proxy(
++        const std::string & model_path,
++        const std::string & sidecar_path,
++        bool embed_proxy_in_model,
++        int64_t D,
++        int64_t V,
++        int32_t planted_tok) {
++    const int64_t n_head    = 4;
++    const int64_t n_head_kv = 4;
++    const int64_t n_ff      = 256;
++
++    std::mt19937 rng(424242);
++    std::normal_distribution<float> nd(0.0f, 0.03f);
++
++    auto make_f32 = [&](size_t n, float scale = 1.0f) {
++        std::vector<float> v(n);
++        for (float & x : v) x = nd(rng) * scale;
++        return v;
++    };
++
++    std::vector<float> tok_embd  = make_f32((size_t)(V * D), 1.0f);
++    std::vector<float> attn_norm((size_t) D, 1.0f);
++    std::vector<float> ffn_norm((size_t) D, 1.0f);
++    std::vector<float> out_norm((size_t) D, 1.0f);
++    std::vector<float> wq        = make_f32((size_t)(D * D), 0.1f);
++    std::vector<float> wk        = make_f32((size_t)(D * D), 0.1f);
++    std::vector<float> wv        = make_f32((size_t)(D * D), 0.1f);
++    std::vector<float> wo        = make_f32((size_t)(D * D), 0.1f);
++    std::vector<float> wgate     = make_f32((size_t)(n_ff * D), 0.1f);
++    std::vector<float> wup       = make_f32((size_t)(n_ff * D), 0.1f);
++    std::vector<float> wdown     = make_f32((size_t)(D * n_ff), 0.1f);
++    std::vector<float> out_w_f32 = make_f32((size_t)(V * D), 0.5f);
++
++    // Give planted_tok a strong positive alignment with all positive hidden coordinates
++    for (int64_t j = 0; j < D; ++j) {
++        tok_embd[(size_t)(1 * D + j)] = 0.5f; // token 1 embedding is uniform +0.5
++        out_w_f32[(size_t)(planted_tok * D + j)] = 0.5f;
++    }
++
++    std::vector<ggml_bf16_t> out_w_bf16((size_t)(V * D));
++    ggml_fp32_to_bf16_row(out_w_f32.data(), out_w_bf16.data(), V * D);
++    std::vector<float> out_w_bf16_f32((size_t)(V * D));
++    ggml_bf16_to_fp32_row(out_w_bf16.data(), out_w_bf16_f32.data(), V * D);
++
++    std::vector<block_ts_ptq1_0> proxy_blks = quantize_h128_ptq1(out_w_bf16_f32, V, D);
++
++    // Write minimal Llama GGUF
++    {
++        gguf_context * gctx = gguf_init_empty();
++        gguf_set_val_str(gctx, "general.architecture", "llama");
++        gguf_set_val_str(gctx, "general.name", "tiny-shortlist-test");
++        gguf_set_val_u32(gctx, "llama.block_count", 1);
++        gguf_set_val_u32(gctx, "llama.context_length", 64);
++        gguf_set_val_u32(gctx, "llama.embedding_length", (uint32_t) D);
++        gguf_set_val_u32(gctx, "llama.feed_forward_length", (uint32_t) n_ff);
++        gguf_set_val_u32(gctx, "llama.attention.head_count", (uint32_t) n_head);
++        gguf_set_val_u32(gctx, "llama.attention.head_count_kv", (uint32_t) n_head_kv);
++        gguf_set_val_f32(gctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++        gguf_set_val_f32(gctx, "llama.rope.freq_base", 10000.0f);
++        gguf_set_val_u32(gctx, "llama.vocab_size", (uint32_t) V);
++
++        std::vector<std::string> tok_strs((size_t) V);
++        std::vector<const char *> tok_ptrs((size_t) V);
++        std::vector<float> tok_scores((size_t) V, 0.0f);
++        std::vector<int32_t> tok_types((size_t) V, 1);
++        for (int64_t i = 0; i < V; ++i) {
++            tok_strs[(size_t) i] = "tok_" + std::to_string(i);
++            tok_ptrs[(size_t) i] = tok_strs[(size_t) i].c_str();
++        }
++        gguf_set_val_str(gctx, "tokenizer.ggml.model", "llama");
++        gguf_set_arr_str(gctx, "tokenizer.ggml.tokens", tok_ptrs.data(), (size_t) V);
++        gguf_set_arr_data(gctx, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tok_scores.data(), (size_t) V);
++        gguf_set_arr_data(gctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), (size_t) V);
++        gguf_set_val_u32(gctx, "tokenizer.ggml.bos_token_id", 1);
++        gguf_set_val_u32(gctx, "tokenizer.ggml.eos_token_id", 2);
++
++        ggml_init_params p = { 32 * ggml_tensor_overhead(), nullptr, true };
++        ggml_context * ctx = ggml_init(p);
++
++        auto add_t = [&](const char * name, ggml_type tp, int64_t ne0, int64_t ne1, void * data) {
++            ggml_tensor * t = (ne1 > 0) ? ggml_new_tensor_2d(ctx, tp, ne0, ne1)
++                                        : ggml_new_tensor_1d(ctx, tp, ne0);
++            ggml_set_name(t, name);
++            t->data = data;
++            gguf_add_tensor(gctx, t);
++        };
++
++        add_t("token_embd.weight",      GGML_TYPE_F32,  D, V, tok_embd.data());
++        add_t("blk.0.attn_norm.weight", GGML_TYPE_F32,  D, 0, attn_norm.data());
++        add_t("blk.0.attn_q.weight",    GGML_TYPE_F32,  D, D, wq.data());
++        add_t("blk.0.attn_k.weight",    GGML_TYPE_F32,  D, D, wk.data());
++        add_t("blk.0.attn_v.weight",    GGML_TYPE_F32,  D, D, wv.data());
++        add_t("blk.0.attn_output.weight", GGML_TYPE_F32, D, D, wo.data());
++        add_t("blk.0.ffn_norm.weight",  GGML_TYPE_F32,  D, 0, ffn_norm.data());
++        add_t("blk.0.ffn_gate.weight",  GGML_TYPE_F32,  D, n_ff, wgate.data());
++        add_t("blk.0.ffn_up.weight",    GGML_TYPE_F32,  D, n_ff, wup.data());
++        add_t("blk.0.ffn_down.weight",  GGML_TYPE_F32,  n_ff, D, wdown.data());
++        add_t("output_norm.weight",     GGML_TYPE_F32,  D, 0, out_norm.data());
++        add_t("output.weight",          GGML_TYPE_BF16, D, V, out_w_bf16.data());
++        if (embed_proxy_in_model) {
++            add_t("output_proxy.weight", GGML_TYPE_TS_PTQ1_0, D, V, proxy_blks.data());
++        }
++
++        const bool ok = gguf_write_to_file(gctx, model_path.c_str(), false);
++        ggml_free(ctx);
++        gguf_free(gctx);
++        if (!ok) return false;
++    }
++
++    // Write standalone GGUF sidecar
++    if (!sidecar_path.empty()) {
++        gguf_context * gctx = gguf_init_empty();
++        gguf_set_val_str(gctx, "general.architecture", "tritspeed.lm_head_proxy");
++        gguf_set_val_u32(gctx, "tritspeed.lm_head_proxy.version", 1);
++        gguf_set_val_str(gctx, "tritspeed.lm_head_proxy.rotation", "h128");
++        gguf_set_val_u32(gctx, "tritspeed.lm_head_proxy.block_size", 128);
++        gguf_set_val_u32(gctx, "tritspeed.lm_head_proxy.n_embd", (uint32_t) D);
++        gguf_set_val_u32(gctx, "tritspeed.lm_head_proxy.n_vocab", (uint32_t) V);
++
++        ggml_init_params p = { 4 * ggml_tensor_overhead(), nullptr, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_TS_PTQ1_0, D, V);
++        ggml_set_name(t, "output_proxy.weight");
++        t->data = proxy_blks.data();
++        gguf_add_tensor(gctx, t);
++
++        const bool ok = gguf_write_to_file(gctx, sidecar_path.c_str(), false);
++        ggml_free(ctx);
++        gguf_free(gctx);
++        if (!ok) return false;
++    }
++
++    return true;
++}
++
++// -----------------------------------------------------------------------------
++// Test 2: End-to-end llama_model + llama_decode + sampler + refusals + CLI params
++// -----------------------------------------------------------------------------
++static int test_e2e_synthetic_gguf() {
++    const int64_t D = 256;
++    const int64_t V = 512;
++    const int32_t N = 64;
++    const int32_t planted_tok = 313;
++
++    const std::string tag = std::to_string(TS_GETPID());
++    const std::string model_path   = "test_ts_sl_model_" + tag + ".gguf";
++    const std::string sidecar_path = "test_ts_sl_proxy_" + tag + ".gguf";
++    const std::string embed_path   = "test_ts_sl_embed_" + tag + ".gguf";
++    const std::string bad_sidecar  = "test_ts_sl_bad_" + tag + ".gguf";
++
++    CHECK(write_tiny_llama_and_proxy(model_path, sidecar_path, false, D, V, planted_tok), "write_tiny_llama_and_proxy failed");
++    CHECK(write_tiny_llama_and_proxy(embed_path, "", true, D, V, planted_tok), "write embedded model failed");
++    // Write a mismatched-shape sidecar (V=256 != 512)
++    CHECK(write_tiny_llama_and_proxy(bad_sidecar + ".m", bad_sidecar, false, D, 256, 17), "write bad sidecar failed");
++
++    auto run_decode_logits = [&](llama_model * model, const std::vector<llama_token> & toks,
++                                 std::vector<std::vector<float>> & out_logits) -> bool {
++        llama_context_params cp = llama_context_default_params();
++        cp.n_ctx     = 64;
++        cp.n_batch   = 32;
++        cp.n_ubatch  = 32;
++        cp.n_threads = 2;
++        cp.n_threads_batch = 2;
++        llama_context * ctx = llama_init_from_model(model, cp);
++        if (!ctx) return false;
++
++        llama_batch_ext * batch = llama_batch_ext_init(ctx);
++        for (size_t i = 0; i < toks.size(); ++i) {
++            const int32_t idx = llama_batch_ext_add_token(batch, 0, toks[i]);
++            const llama_pos pos = (llama_pos) i;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            llama_batch_ext_set_output_logits(batch, idx, true);
++        }
++        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
++        if (rc != 0) {
++            llama_batch_ext_free(batch);
++            llama_free(ctx);
++            return false;
++        }
++        out_logits.resize(toks.size());
++        for (size_t i = 0; i < toks.size(); ++i) {
++            const float * lp = llama_get_logits_ith(ctx, (int32_t) i);
++            out_logits[i].assign(lp, lp + V);
++        }
++        llama_batch_ext_free(batch);
++        llama_free(ctx);
++        return true;
++    };
++
++    // 2a. Default OFF baseline (exact full head)
++    llama_model_params mp_def = llama_model_default_params();
++    CHECK(mp_def.ts_lm_head_shortlist == 0, "default ts_lm_head_shortlist must be 0");
++    CHECK(mp_def.ts_lm_head_proxy_path == nullptr, "default ts_lm_head_proxy_path must be nullptr");
++    mp_def.n_gpu_layers = 0;
++
++    llama_model * m_full = llama_model_load_from_file(model_path.c_str(), mp_def);
++    CHECK(m_full != nullptr, "failed to load baseline model");
++
++    std::vector<std::vector<float>> logits_full_b1, logits_full_b4, logits_full_b10;
++    CHECK(run_decode_logits(m_full, { 1 }, logits_full_b1), "baseline b1 decode failed");
++    CHECK(run_decode_logits(m_full, { 1, 5, 9, 13 }, logits_full_b4), "baseline b4 decode failed");
++    CHECK(run_decode_logits(m_full, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, logits_full_b10), "baseline b10 decode failed");
++
++    const int32_t exact_top1_b1 = (int32_t)(std::max_element(logits_full_b1[0].begin(), logits_full_b1[0].end()) - logits_full_b1[0].begin());
++    CHECK(exact_top1_b1 == planted_tok, "baseline b1 argmax=%d != planted=%d", exact_top1_b1, planted_tok);
++
++    // 2b. Sidecar ON (N=64, batch=1, batch=4, and batch=10 fallback)
++    llama_model_params mp_sl = llama_model_default_params();
++    mp_sl.n_gpu_layers          = 0;
++    mp_sl.ts_lm_head_shortlist  = N;
++    mp_sl.ts_lm_head_proxy_path = sidecar_path.c_str();
++
++    llama_model * m_sl = llama_model_load_from_file(model_path.c_str(), mp_sl);
++    CHECK(m_sl != nullptr, "failed to load shortlist sidecar model");
++
++    std::vector<std::vector<float>> logits_sl_b1, logits_sl_b4, logits_sl_b10;
++    CHECK(run_decode_logits(m_sl, { 1 }, logits_sl_b1), "shortlist b1 decode failed");
++    CHECK(run_decode_logits(m_sl, { 1, 5, 9, 13 }, logits_sl_b4), "shortlist b4 decode failed");
++    CHECK(run_decode_logits(m_sl, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, logits_sl_b10), "shortlist b10 decode failed");
++
++    auto verify_shortlist_row = [&](const std::vector<float> & full, const std::vector<float> & sl, const char * label) -> int {
++        int fin = 0, ninf = 0;
++        float max_diff = 0.0f;
++        int32_t am_f = 0, am_s = 0;
++        for (int64_t v = 0; v < V; ++v) {
++            if (full[v] > full[am_f]) am_f = (int32_t) v;
++            if (sl[v]   > sl[am_s])   am_s = (int32_t) v;
++            if (std::isfinite(sl[v])) {
++                ++fin;
++                max_diff = std::max(max_diff, std::fabs(sl[v] - full[v]));
++            } else if (std::isinf(sl[v]) && sl[v] < 0.0f) {
++                ++ninf;
++            } else {
++                CHECK(false, "%s: unexpected non-finite non--inf at v=%lld", label, (long long) v);
++            }
++        }
++        CHECK(fin == N, "%s: finite=%d != N=%d", label, fin, N);
++        CHECK(ninf == V - N, "%s: -inf=%d != V-N=%lld", label, ninf, (long long)(V - N));
++        CHECK(am_s == am_f, "%s: shortlist argmax=%d != exact=%d", label, am_s, am_f);
++        // CPU dense BF16 mul_mat quantizes h to BF16 while get_rows+mul_mat keeps h in FP32.
++        CHECK(max_diff < 5e-2f, "%s: finite logit diff=%g >= 5e-2", label, max_diff);
++        return 0;
++    };
++
++    if (verify_shortlist_row(logits_full_b1[0], logits_sl_b1[0], "sidecar-b1") != 0) return 1;
++    for (size_t i = 0; i < 4; ++i) {
++        if (verify_shortlist_row(logits_full_b4[i], logits_sl_b4[i], "sidecar-b4") != 0) return 1;
++    }
++
++    // Batch=10 (> 8) must fall back to exact dense head (all V logits finite and equal to baseline)
++    for (size_t i = 0; i < 10; ++i) {
++        int fin = 0;
++        float max_diff = 0.0f;
++        for (int64_t v = 0; v < V; ++v) {
++            if (std::isfinite(logits_sl_b10[i][v])) ++fin;
++            max_diff = std::max(max_diff, std::fabs(logits_sl_b10[i][v] - logits_full_b10[i][v]));
++        }
++        CHECK(fin == V, "b10 fallback expected all %lld finite, got %d", (long long) V, fin);
++        CHECK(max_diff < 1e-4f, "b10 fallback diff=%g", max_diff);
++    }
++
++    // 2c. Sampler interaction check: greedy, top-k, presence penalty, softmax (zero NaNs)
++    {
++        std::vector<llama_token_data> cands((size_t) V);
++        for (int64_t v = 0; v < V; ++v) {
++            cands[(size_t) v] = { (llama_token) v, logits_sl_b1[0][(size_t) v], 0.0f };
++        }
++        llama_token_data_array arr = { cands.data(), (size_t) V, -1, false };
++
++        llama_sampler * s_pen = llama_sampler_init_penalties((int32_t) V, 64, 1.0f, 0.0f, 0.15f);
++        llama_sampler_accept(s_pen, 1);
++        llama_sampler_apply(s_pen, &arr);
++        llama_sampler_free(s_pen);
++
++        const char * breakers[] = { "\n" };
++        llama_sampler * s_dry = llama_sampler_init_dry(llama_model_get_vocab(m_sl), 0.8f, 1.75f, 2, 64, breakers, 1);
++        llama_sampler_accept(s_dry, 1);
++        llama_sampler_accept(s_dry, 5);
++        llama_sampler_apply(s_dry, &arr);
++        llama_sampler_free(s_dry);
++
++        llama_sampler * s_tk = llama_sampler_init_top_k(16);
++        llama_sampler_apply(s_tk, &arr);
++        llama_sampler_free(s_tk);
++        CHECK(arr.size == 16, "top_k(16) expected 16 candidates, got %zu", arr.size);
++        for (size_t i = 0; i < arr.size; ++i) {
++            CHECK(std::isfinite(arr.data[i].logit), "top_k candidate %zu is not finite", i);
++        }
++
++        llama_sampler * s_temp = llama_sampler_init_temp(0.7f);
++        llama_sampler_apply(s_temp, &arr);
++        llama_sampler_free(s_temp);
++
++        llama_sampler * s_dist = llama_sampler_init_dist(12345);
++        llama_sampler_apply(s_dist, &arr);
++        llama_sampler_free(s_dist);
++        CHECK(arr.selected >= 0 && arr.selected < (int64_t) arr.size, "dist sampler selected invalid index");
++    }
++
++    // 2d. Embedded GGUF output_proxy.weight: off by default (exact full head), on with shortlist=N
++    {
++        llama_model_params mp_emb_off = llama_model_default_params();
++        mp_emb_off.n_gpu_layers = 0;
++        llama_model * m_emb_off = llama_model_load_from_file(embed_path.c_str(), mp_emb_off);
++        CHECK(m_emb_off != nullptr, "embedded proxy model must load cleanly when shortlist is default-off");
++        std::vector<std::vector<float>> logits_emb_off;
++        CHECK(run_decode_logits(m_emb_off, { 1 }, logits_emb_off), "embedded proxy default-off decode failed");
++        for (int64_t v = 0; v < V; ++v) {
++            CHECK(std::isfinite(logits_emb_off[0][(size_t) v]), "default-off embedded model must output all finite logits");
++        }
++        llama_model_free(m_emb_off);
++    }
++    llama_model_params mp_emb = llama_model_default_params();
++    mp_emb.n_gpu_layers         = 0;
++    mp_emb.ts_lm_head_shortlist = N;
++    llama_model * m_emb = llama_model_load_from_file(embed_path.c_str(), mp_emb);
++    CHECK(m_emb != nullptr, "failed to load embedded proxy model");
++    std::vector<std::vector<float>> logits_emb_b1;
++    CHECK(run_decode_logits(m_emb, { 1 }, logits_emb_b1), "embedded proxy b1 decode failed");
++    for (int64_t v = 0; v < V; ++v) {
++        const float a = logits_sl_b1[0][(size_t) v];
++        const float b = logits_emb_b1[0][(size_t) v];
++        if (std::isinf(a) && std::isinf(b)) {
++            CHECK(a < 0.0f && b < 0.0f, "embedded proxy -inf sign mismatch");
++        } else {
++            CHECK(a == b, "embedded vs sidecar logit mismatch at v=%lld: %g vs %g", (long long) v, a, b);
++        }
++    }
++    llama_model_free(m_emb);
++
++    // 2e. Graceful disable when N >= V (e.g. default N=2048 on V=512)
++    llama_model_params mp_big = llama_model_default_params();
++    mp_big.n_gpu_layers          = 0;
++    mp_big.ts_lm_head_proxy_path = sidecar_path.c_str(); // defaults N=2048 >= V=512
++    llama_model * m_big = llama_model_load_from_file(model_path.c_str(), mp_big);
++    CHECK(m_big != nullptr, "expected N>=V to gracefully disable shortlist and load");
++    std::vector<std::vector<float>> logits_big_b1;
++    CHECK(run_decode_logits(m_big, { 1 }, logits_big_b1), "N>=V fallback decode failed");
++    for (int64_t v = 0; v < V; ++v) {
++        CHECK(std::isfinite(logits_big_b1[0][(size_t) v]), "N>=V fallback should produce full finite logits");
++    }
++    llama_model_free(m_big);
++
++    // 2f. Refusal checks: disallowed combinations & invalid inputs MUST fail load cleanly
++    {
++        llama_model_params mp_r = mp_sl;
++        mp_r.ts_svd_lm_head_path = "nonexistent_svd.bin";
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_r) == nullptr,
++              "shortlist + --ts-svd-lm-head must be refused");
++    }
++    {
++        llama_model_params mp_r = mp_sl;
++        mp_r.ts_draft_lm_head_path = "nonexistent_draft_svd.bin";
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_r) == nullptr,
++              "shortlist + --ts-draft-lm-head must be refused");
++    }
++    {
++        llama_model_params mp_r = mp_sl;
++        mp_r.ts_draft_lm_head_approx = true;
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_r) == nullptr,
++              "shortlist + --ts-draft-lm-head-approx must be refused");
++    }
++    {
++        set_env_var("X1_DRAFT_VOCAB", "64");
++        llama_model * m_x1 = llama_model_load_from_file(model_path.c_str(), mp_sl);
++        set_env_var("X1_DRAFT_VOCAB", nullptr);
++        CHECK(m_x1 == nullptr, "shortlist + X1_DRAFT_VOCAB must be refused");
++    }
++    {
++        llama_model_params mp_missing = llama_model_default_params();
++        mp_missing.n_gpu_layers         = 0;
++        mp_missing.ts_lm_head_shortlist = N;
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_missing) == nullptr,
++              "shortlist without sidecar or embedded tensor must be refused");
++    }
++    {
++        llama_model_params mp_bad = mp_sl;
++        mp_bad.ts_lm_head_proxy_path = bad_sidecar.c_str();
++        CHECK(llama_model_load_from_file(model_path.c_str(), mp_bad) == nullptr,
++              "shortlist with shape-mismatched sidecar must be refused");
++    }
++
++    // 2g. CLI common_params -> llama_model_params mapping checks
++    {
++        common_params cp_def;
++        llama_model_params lm_def = common_model_params_to_llama(cp_def);
++        CHECK(lm_def.ts_lm_head_shortlist == 0 && lm_def.ts_lm_head_proxy_path == nullptr,
++              "common_params default must leave shortlist off");
++
++        common_params cp_proxy_only;
++        cp_proxy_only.ts_lm_head_proxy_path = sidecar_path;
++        llama_model_params lm_po = common_model_params_to_llama(cp_proxy_only);
++        CHECK(lm_po.ts_lm_head_shortlist == 2048 && lm_po.ts_lm_head_proxy_path != nullptr,
++              "--ts-lm-head-proxy alone must default shortlist N=2048");
++
++        common_params cp_force_off;
++        cp_force_off.ts_lm_head_proxy_path     = sidecar_path;
++        cp_force_off.ts_lm_head_shortlist      = 0;
++        cp_force_off.ts_lm_head_shortlist_set  = true;
++        llama_model_params lm_off = common_model_params_to_llama(cp_force_off);
++        CHECK(lm_off.ts_lm_head_shortlist == -1 && lm_off.ts_lm_head_proxy_path == nullptr,
++              "--ts-lm-head-shortlist 0 must force off");
++    }
++
++    // 2h. no_alloc=true dry-run (llama_params_fit path)
++    {
++        llama_model_params mp_na = mp_sl;
++        mp_na.no_alloc  = true;
++        mp_na.load_mode = LLAMA_LOAD_MODE_NONE;
++        llama_model * m_na = llama_model_load_from_file(model_path.c_str(), mp_na);
++        CHECK(m_na != nullptr, "no_alloc=true dry-run load with sidecar must succeed");
++        llama_model_free(m_na);
++    }
++
++    // 2i. Environment variable activation (TRITSPEED_LM_HEAD_PROXY + TRITSPEED_LM_HEAD_SHORTLIST) and force-off (-1)
++    {
++        set_env_var("TRITSPEED_LM_HEAD_PROXY", sidecar_path.c_str());
++        set_env_var("TRITSPEED_LM_HEAD_SHORTLIST", "64");
++        llama_model_params mp_env = llama_model_default_params();
++        mp_env.n_gpu_layers = 0;
++        llama_model * m_env = llama_model_load_from_file(model_path.c_str(), mp_env);
++        CHECK(m_env != nullptr, "env-var shortlist load failed");
++        std::vector<std::vector<float>> logits_env;
++        CHECK(run_decode_logits(m_env, { 1 }, logits_env), "env-var shortlist decode failed");
++        int fin_env = 0;
++        for (int64_t v = 0; v < V; ++v) {
++            if (std::isfinite(logits_env[0][(size_t) v])) ++fin_env;
++        }
++        CHECK(fin_env == 64, "env-var shortlist expected 64 finite logits, got %d", fin_env);
++        llama_model_free(m_env);
++
++        // Force-off (-1) must ignore env vars and produce all V finite logits
++        llama_model_params mp_off = llama_model_default_params();
++        mp_off.n_gpu_layers        = 0;
++        mp_off.ts_lm_head_shortlist = -1;
++        llama_model * m_off = llama_model_load_from_file(model_path.c_str(), mp_off);
++        CHECK(m_off != nullptr, "force-off (-1) load failed");
++        std::vector<std::vector<float>> logits_off;
++        CHECK(run_decode_logits(m_off, { 1 }, logits_off), "force-off decode failed");
++        int fin_off = 0;
++        for (int64_t v = 0; v < V; ++v) {
++            if (std::isfinite(logits_off[0][(size_t) v])) ++fin_off;
++        }
++        CHECK(fin_off == V, "force-off (-1) expected all %lld finite logits, got %d", (long long) V, fin_off);
++        llama_model_free(m_off);
++
++        set_env_var("TRITSPEED_LM_HEAD_PROXY", nullptr);
++        set_env_var("TRITSPEED_LM_HEAD_SHORTLIST", nullptr);
++    }
++
++    llama_model_free(m_sl);
++    llama_model_free(m_full);
++
++    // Unlink temporary GGUF files created by this test via C++ stdio
++    std::remove(model_path.c_str());
++    std::remove(sidecar_path.c_str());
++    std::remove(embed_path.c_str());
++    std::remove(bad_sidecar.c_str());
++    std::remove((bad_sidecar + ".m").c_str());
++
++    printf("[PASS] test_e2e_synthetic_gguf (default-off, sidecar b1/b4/b10, embedded, samplers, refusals, CLI params)\n");
++    return 0;
++}
++
++int main() {
++    llama_backend_init();
++
++    if (test_op_chain_planted_top1(1) != 0) return 1;
++    if (test_op_chain_planted_top1(4) != 0) return 1;
++    if (test_e2e_synthetic_gguf()     != 0) return 1;
++
++    llama_backend_free();
++    printf("ALL test-ts-lm-head-shortlist TESTS PASSED\n");
++    return 0;
++}
+-- 
+2.56.0
+
