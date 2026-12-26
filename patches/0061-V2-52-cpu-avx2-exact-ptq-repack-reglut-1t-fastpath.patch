@@ -1,0 +1,1932 @@
+From bbcb5c080cbb91bab5327aa8cf262409d58c3f65 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:34:47 -0500
+Subject: [PATCH 61/62] tritspeed(cpu): bit-exact AVX2/F16C Coffee Lake CPU
+ optimizations (Waves 1-4)
+
+Implements four verified, 0-ULP bit-exact CPU-only optimization waves
+targeting AVX2+FMA+F16C hosts (tested on i7-8750H brewtop, -ngl 0):
+
+- Wave 1: Load-time 4-bit (TS_PTQ2_0) and 2-bit (TS_PTQ1_0) 4-row
+  interleaved repacking (ggml/src/ggml-cpu/ts_ptq_repack.h), parallel
+  AVX2 repacker with lock-free sorted registry, MemAvailable OOM guard,
+  MADV_HUGEPAGE, and TRITSPEED_PTQ_REPACK=0/1 toggle (default 1).
+- Wave 2: Hardware F16C (_cvtsh_ss / _mm_cvtph_ps) replacing the 256 KiB
+  ggml_table_f32_f16 LUT in PTQ & RegLUT hot loops, NTA + early-quad
+  prefetch, L2-friendly multi-token RegLUT (RB=1024, contiguous blk_buf,
+  16-token reuse), and expert-parallel GATE_UP prefill.
+- Wave 3: Single-pass TILE_ROWS=512 / TOK_CHUNK=64 DOWN_REDUCE prefill
+  with exact 0-ULP RegLUT/4b split; Q6_K(CPU_REPACK) next-column prefetch
+  for nb==1 (fixes hc_gate zero-prefetch bug) and register-resident GEMM
+  accumulators; consecutive-1T tiny-op fast path & barrier elimination.
+- Wave 4: Vectorized 4-row LUT builder (ts_ptq2_rp_make_lut4), 4-row
+  unrolled 2-plane RegLUT, LPT-sorted expert-parallel GATE_UP scheduling,
+  extended 1T barrier skipping (MUL/RMS_NORM/GLU, excluding SSM_CONV to
+  preserve strict 0-ULP parity), and opt-in TRITSPEED_STAGE_PROFILE_OPS=1.
+
+Verified bit-exact (0-ULP, identical SHA256 vs V2-51 baseline on both
+30pp+48tg and 946pp+32tg at -t 6) across both OpenMP and non-OpenMP
+builds; all SIMD, repack, and tritspeed-v2 unit tests pass.
+---
+ ggml/include/ggml-cpu.h               |  10 +
+ ggml/src/ggml-cpu/arch/x86/repack.cpp |  81 ++--
+ ggml/src/ggml-cpu/ggml-cpu.c          |  76 ++++
+ ggml/src/ggml-cpu/ops.cpp             | 300 +++++++++++++-
+ ggml/src/ggml-cpu/repack.cpp          | 249 ++++++++++++
+ ggml/src/ggml-cpu/ts_ptq_repack.h     | 554 ++++++++++++++++++++++++++
+ ggml/src/ggml-cpu/ts_reglut.h         | 210 +++++++++-
+ src/llama-context.cpp                 |  51 +++
+ src/llama-context.h                   |   8 +
+ src/llama-model.cpp                   |  43 ++
+ 10 files changed, 1532 insertions(+), 50 deletions(-)
+ create mode 100644 ggml/src/ggml-cpu/ts_ptq_repack.h
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index ebbcbc4..76a6b74 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -157,6 +157,16 @@ extern "C" {
+             int64_t        ne0,
+             int64_t        ne1);
+ 
++    // Bit-exact (0-ULP) load-time 4-bit / 2-bit 4-row-interleaved CPU repack for TS_PTQ2_0 / TS_PTQ1_0
++    GGML_BACKEND_API bool ggml_cpu_ts_ptq_repack_register(
++            const struct ggml_tensor * const * tensors,
++            size_t                             n_tensors,
++            int                                n_threads);
++
++    GGML_BACKEND_API void ggml_cpu_ts_ptq_repack_unregister(
++            const struct ggml_tensor * const * tensors,
++            size_t                             n_tensors);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index 5281d16..03bf543 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -7212,6 +7212,14 @@ static void ts_gemv_q6_K_8x8_q8_K_avx2_nr1(
+                 _mm_prefetch(pf +  256, _MM_HINT_NTA);
+                 _mm_prefetch(pf +  640, _MM_HINT_NTA);
+                 _mm_prefetch(pf + 1152, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1472, _MM_HINT_NTA);
++            } else if (x + 1 < nxg) {
++                const char * pf = (const char *) (b_start + (size_t) (x + 1) * nb);
++                _mm_prefetch(pf +    0, _MM_HINT_NTA);
++                _mm_prefetch(pf +  256, _MM_HINT_NTA);
++                _mm_prefetch(pf +  640, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1152, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1472, _MM_HINT_NTA);
+             }
+ 
+             __m256i iacc0 = _mm256_setzero_si256();
+@@ -7416,6 +7424,14 @@ static void ts_gemv_q6_K_8x8_q8_K_avx2_nr(
+                 _mm_prefetch(pf +  256, _MM_HINT_NTA);
+                 _mm_prefetch(pf +  640, _MM_HINT_NTA);
+                 _mm_prefetch(pf + 1152, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1472, _MM_HINT_NTA);
++            } else if (x + 1 < nxg) {
++                const char * pf = (const char *) (b_start + (size_t) (x + 1) * nb);
++                _mm_prefetch(pf +    0, _MM_HINT_NTA);
++                _mm_prefetch(pf +  256, _MM_HINT_NTA);
++                _mm_prefetch(pf +  640, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1152, _MM_HINT_NTA);
++                _mm_prefetch(pf + 1472, _MM_HINT_NTA);
+             }
+ 
+             const block_q8_K * a_b[NR];
+@@ -7488,37 +7504,38 @@ static TS_NOINLINE void ts_q6k_half_block_gemm4(
+         for (int p = 0; p < 2; ++p) {
+             const int g0 = 2 * p;
+             const int g1 = 2 * p + 1;
+-            const __m256i qh0 = _mm256_loadu_si256((const __m256i *) (b_cur->qh + (4 * h + g0) * 64 + c_off));
+-            const __m256i qh1 = _mm256_loadu_si256((const __m256i *) (b_cur->qh + (4 * h + g1) * 64 + c_off));
+-            const uint8_t * ql0_p0 = b_cur->ql + (8 * h + g0) * 64 + c_off;
+-            const uint8_t * ql0_p1 = b_cur->ql + (8 * h + g1) * 64 + c_off;
+-            const uint8_t * ql1_p0 = b_cur->ql + (8 * h + 4 + g0) * 64 + c_off;
+-            const uint8_t * ql1_p1 = b_cur->ql + (8 * h + 4 + g1) * 64 + c_off;
+-
+-            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i *) ql0_p0), m4),
++            const __m256i qh0   = _mm256_loadu_si256((const __m256i *) (b_cur->qh + (4 * h + g0) * 64 + c_off));
++            const __m256i qh1   = _mm256_loadu_si256((const __m256i *) (b_cur->qh + (4 * h + g1) * 64 + c_off));
++            const __m256i ql0_0 = _mm256_loadu_si256((const __m256i *) (b_cur->ql + (8 * h + g0) * 64 + c_off));
++            const __m256i ql0_1 = _mm256_loadu_si256((const __m256i *) (b_cur->ql + (8 * h + g1) * 64 + c_off));
++
++            mac4(_mm256_or_si256(_mm256_and_si256(ql0_0, m4),
+                                  _mm256_and_si256(_mm256_slli_epi16(qh0, 4), m2_hi)),
+-                 _mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i *) ql0_p1), m4),
++                 _mm256_or_si256(_mm256_and_si256(ql0_1, m4),
+                                  _mm256_and_si256(_mm256_slli_epi16(qh1, 4), m2_hi)),
+                  ts_q6k_scale4_i16(b_cur->scales + (8 * h + p) * 8 + sc_off, shuf4),
+                  a0->qs + 512 * h + 64 * p);
+ 
+-            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i *) ql0_p0), 4), m4),
++            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0_0, 4), m4),
+                                  _mm256_and_si256(qh0, m2_hi)),
+-                 _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i *) ql0_p1), 4), m4),
++                 _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0_1, 4), m4),
+                                  _mm256_and_si256(qh1, m2_hi)),
+                  ts_q6k_scale4_i16(b_cur->scales + (8 * h + 4 + p) * 8 + sc_off, shuf4),
+                  a0->qs + 512 * h + 256 + 64 * p);
+ 
+-            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i *) ql1_p0), m4),
++            const __m256i ql1_0 = _mm256_loadu_si256((const __m256i *) (b_cur->ql + (8 * h + 4 + g0) * 64 + c_off));
++            const __m256i ql1_1 = _mm256_loadu_si256((const __m256i *) (b_cur->ql + (8 * h + 4 + g1) * 64 + c_off));
++
++            mac4(_mm256_or_si256(_mm256_and_si256(ql1_0, m4),
+                                  _mm256_and_si256(_mm256_slli_epi16(qh0, 2), m2_hi)),
+-                 _mm256_or_si256(_mm256_and_si256(_mm256_loadu_si256((const __m256i *) ql1_p1), m4),
++                 _mm256_or_si256(_mm256_and_si256(ql1_1, m4),
+                                  _mm256_and_si256(_mm256_slli_epi16(qh1, 2), m2_hi)),
+                  ts_q6k_scale4_i16(b_cur->scales + (8 * h + 2 + p) * 8 + sc_off, shuf4),
+                  a0->qs + 512 * h + 128 + 64 * p);
+ 
+-            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i *) ql1_p0), 4), m4),
++            mac4(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1_0, 4), m4),
+                                  _mm256_and_si256(_mm256_srli_epi16(qh0, 2), m2_hi)),
+-                 _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256((const __m256i *) ql1_p1), 4), m4),
++                 _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1_1, 4), m4),
+                                  _mm256_and_si256(_mm256_srli_epi16(qh1, 2), m2_hi)),
+                  ts_q6k_scale4_i16(b_cur->scales + (8 * h + 6 + p) * 8 + sc_off, shuf4),
+                  a0->qs + 512 * h + 384 + 64 * p);
+@@ -7993,10 +8010,10 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+             const block_q8_Kx4 * a_ptr = a_start + (size_t) y * nb;
+             for (int x = x0; x < x1; ++x) {
+                 const block_q6_Kx8 * b_ptr = b_start + (size_t) x * nb;
+-                alignas(32) float acc_buf[4][8];
+-                for (int m = 0; m < 4; ++m) {
+-                    _mm256_store_ps(acc_buf[m], _mm256_setzero_ps());
+-                }
++                __m256 acc0 = _mm256_setzero_ps();
++                __m256 acc1 = _mm256_setzero_ps();
++                __m256 acc2 = _mm256_setzero_ps();
++                __m256 acc3 = _mm256_setzero_ps();
+ 
+                 for (int b = 0; b < nb; ++b) {
+                     const block_q6_Kx8 * b_cur = b_ptr + b;
+@@ -8007,6 +8024,14 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                         _mm_prefetch(pf +  256, _MM_HINT_T0);
+                         _mm_prefetch(pf +  640, _MM_HINT_T0);
+                         _mm_prefetch(pf + 1152, _MM_HINT_T0);
++                        _mm_prefetch(pf + 1472, _MM_HINT_T0);
++                    } else if (x + 1 < x1) {
++                        const char * pf = (const char *) (b_start + (size_t) (x + 1) * nb);
++                        _mm_prefetch(pf +    0, _MM_HINT_T0);
++                        _mm_prefetch(pf +  256, _MM_HINT_T0);
++                        _mm_prefetch(pf +  640, _MM_HINT_T0);
++                        _mm_prefetch(pf + 1152, _MM_HINT_T0);
++                        _mm_prefetch(pf + 1472, _MM_HINT_T0);
+                     }
+ 
+                     alignas(32) int32_t iacc0_mem[4][8];
+@@ -8035,20 +8060,24 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                     }
+ 
+                     const __m256 d_w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) b_cur->d));
+-                    for (int m = 0; m < 4; ++m) {
++                    auto acc_step = [&](int m, __m256 & acc_r) {
+                         const __m256i h   = _mm256_hadd_epi32(_mm256_load_si256((const __m256i *) iacc0_mem[m]),
+                                                               _mm256_load_si256((const __m256i *) iacc1_mem[m]));
+                         const __m256i p   = _mm256_permutevar8x32_epi32(h, perm_01452367);
+                         const __m256i net = _mm256_sub_epi32(p, _mm256_slli_epi32(iacc_bsum[m], 5));
+                         const __m256  d_a = _mm256_set1_ps(a_cur->d[m]);
+-                        const __m256  acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(net), _mm256_mul_ps(d_w, d_a), _mm256_load_ps(acc_buf[m]));
+-                        _mm256_store_ps(acc_buf[m], acc);
+-                    }
++                        acc_r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(net), _mm256_mul_ps(d_w, d_a), acc_r);
++                    };
++                    acc_step(0, acc0);
++                    acc_step(1, acc1);
++                    acc_step(2, acc2);
++                    acc_step(3, acc3);
+                 }
+ 
+-                for (int m = 0; m < 4; ++m) {
+-                    _mm256_storeu_ps(s + (size_t) (y * 4 + m) * bs + x * 8, _mm256_load_ps(acc_buf[m]));
+-                }
++                _mm256_storeu_ps(s + (size_t) (y * 4 + 0) * bs + x * 8, acc0);
++                _mm256_storeu_ps(s + (size_t) (y * 4 + 1) * bs + x * 8, acc1);
++                _mm256_storeu_ps(s + (size_t) (y * 4 + 2) * bs + x * 8, acc2);
++                _mm256_storeu_ps(s + (size_t) (y * 4 + 3) * bs + x * 8, acc3);
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 6577c72..7fe8cf8 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3455,6 +3455,53 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++// Deterministic predicate: nodes that are guaranteed unfused (not handled by x1/k6/try_fuse_ops),
++// have zero internal ggml_barrier calls, and are faster on 1 thread (eliminating false sharing & barriers
++// between consecutive tiny ops) with 0 bit diffs!
++static inline bool ggml_cpu_node_is_pure_1t(const struct ggml_tensor * node) {
++    const int64_t nel = ggml_nelements(node);
++    switch (node->op) {
++        case GGML_OP_SUB:
++        case GGML_OP_SQR:
++        case GGML_OP_SQRT:
++        case GGML_OP_LOG:
++        case GGML_OP_SIN:
++        case GGML_OP_COS:
++        case GGML_OP_SUM:
++        case GGML_OP_SUM_ROWS:
++        case GGML_OP_MEAN:
++        case GGML_OP_ARGMAX:
++        case GGML_OP_REPEAT:
++        case GGML_OP_LEAKY_RELU:
++        case GGML_OP_SCALE:
++        case GGML_OP_SET:
++        case GGML_OP_CLAMP:
++            return true;
++        case GGML_OP_UNARY:
++            return nel <= 8192 ||
++                (ggml_get_unary_op(node) != GGML_UNARY_OP_GELU &&
++                 ggml_get_unary_op(node) != GGML_UNARY_OP_GELU_ERF &&
++                 ggml_get_unary_op(node) != GGML_UNARY_OP_GELU_QUICK &&
++                 ggml_get_unary_op(node) != GGML_UNARY_OP_SILU &&
++                 ggml_get_unary_op(node) != GGML_UNARY_OP_XIELU);
++        case GGML_OP_ADD:
++        case GGML_OP_DIV:
++        case GGML_OP_CPY:
++        case GGML_OP_DUP:
++        case GGML_OP_CONT:
++        case GGML_OP_CONCAT:
++        case GGML_OP_SET_ROWS:
++        case GGML_OP_L2_NORM:
++        case GGML_OP_DSV4_HC_COMB:
++        case GGML_OP_DSV4_HC_PRE:
++        case GGML_OP_DSV4_HC_POST:
++        case GGML_OP_ROPE:
++            return nel <= 8192;
++        default:
++            return false;
++    }
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3483,6 +3530,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const bool allow_1t_skip = (params.nth > 1) && (cplan->abort_callback == NULL);
++    bool pending_1t = false;
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3495,6 +3545,21 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        if (allow_1t_skip && ggml_cpu_node_is_pure_1t(node)) {
++            if (state->ith == 0) {
++                struct ggml_compute_params p1 = params;
++                p1.nth = 1;
++                ggml_compute_forward(&p1, node);
++            }
++            pending_1t = true;
++            continue;
++        }
++
++        if (pending_1t) {
++            ggml_barrier(state->threadpool);
++            pending_1t = false;
++        }
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         // K6/X1 (openset-llm): -1 = not handled; 0 = zero-elem no-op (skip, no barrier); r > 0 = computed r nodes
+@@ -3507,6 +3572,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (n_fused > 0) {
+             node_n += n_fused;
+         } else if (k6r < 0) {
++            if (allow_1t_skip && ggml_nelements(node) <= 8192 &&
++                (node->op == GGML_OP_MUL || node->op == GGML_OP_RMS_NORM ||
++                 node->op == GGML_OP_GLU)) {
++                if (state->ith == 0) {
++                    struct ggml_compute_params p1 = params;
++                    p1.nth = 1;
++                    ggml_compute_forward(&p1, node);
++                }
++                pending_1t = true;
++                continue;
++            }
+             ggml_compute_forward(&params, node);
+         }
+ 
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 8fc63a1..88ecada 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -17,6 +17,7 @@
+ #endif
+ #include "ts_moe_ozaki3.h"
+ #include "ts_reglut.h"
++#include "ts_ptq_repack.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -13102,6 +13103,25 @@ static void ts_moe_3gear_eval_batch(
+     if (w->type == GGML_TYPE_TS_PTQ1_0 || w->type == GGML_TYPE_TS_PTQ2_0) {
+         const bool is_ptq2 = (w->type == GGML_TYPE_TS_PTQ2_0);
+         if (!fast_i8) {
++#if defined(TS_HAS_PTQ_REPACK_AVX2)
++            if ((r0 & 3) == 0 && (n_rows & 3) == 0 && nt >= 1 && nt <= 4) {
++                const ts_ptq_repack_entry * rp = ggml_cpu_ts_ptq_repack_lookup(w->data);
++                if (rp != nullptr && rp->type == (int) w->type && rp->ne0 == k_in && loc >= 0 && loc < rp->ne2) {
++                    const int64_t nb = k_in / 128;
++                    const char * exp_base = (const char *) rp->repacked_data + (size_t) loc * rp->expert_bytes;
++                    if (is_ptq2) {
++                        const block_ts_ptq2_4b_x4 * rp_sub =
++                            (const block_ts_ptq2_4b_x4 *) exp_base + (size_t) (r0 / 4) * (size_t) nb;
++                        ts_ptq2_4b_x4_nt_avx2(rp_sub, nb, x_ptrs, dst_sub, nt, n_rows);
++                    } else {
++                        const block_ts_ptq1_2b_x4 * rp_sub =
++                            (const block_ts_ptq1_2b_x4 *) exp_base + (size_t) (r0 / 4) * (size_t) nb;
++                        ts_ptq1_2b_x4_nt_avx2(rp_sub, nb, x_ptrs, dst_sub, nt, n_rows);
++                    }
++                    return;
++                }
++            }
++#endif
+ #if defined(TS_REGLUT_AVX2)
+             if (is_ptq2) ts_ptq2_0_rows_nt_f32_avx2(w_sub, w->nb[1], k_in, x_ptrs, dst_sub, nt, 0, n_rows);
+             else         ts_ptq1_0_rows_nt_f32_avx2(w_sub, w->nb[1], k_in, x_ptrs, dst_sub, nt, 0, n_rows);
+@@ -13901,6 +13921,173 @@ void ggml_compute_forward_ts_moe_3gear(
+         }
+ #endif
+ 
++        // Expert-parallel prefill path for full-slice GATE_UP (n_tok >= 8, !fast_i8, n_gu_slices == 1):
++        // Eliminates nth-fold redundant RegLUT table builds, ensures thread-count-invariant 0-ULP parity,
++        // and uses greedy grp_n load balancing across all nth threads (zero write conflicts, zero barriers!).
++#if defined(TS_REGLUT_AVX2)
++        if (n_tok >= 8 && !fast_i8 && n_gu_slices == 1 && nth > 1 && n_out >= 128) {
++            size_t n_act = 0;
++            for (int64_t tok = 0; tok < n_tok; ++tok) {
++                for (int64_t slot = 0; slot < k_used; ++slot) {
++                    const int32_t exp_id = *(const int32_t *)((const char *) sel_exps->data +
++                                           (size_t) slot * sel_exps->nb[0] + (size_t) tok * sel_exps->nb[1]);
++                    int gear_slot = -1;
++                    int32_t loc = -1;
++                    if (exp_id >= 0 && exp_id < n_exp) {
++                        int gid = -1;
++                        if (ts_moe_3gear_decode_map(exp_map, 0, exp_id, gid, loc)) {
++                            gear_slot = ts_moe_3gear_pick_slot(gid, gid_tq1, gid_lm9, gid_lm16, valid_mask);
++                            if (gear_slot >= 0) {
++                                const ggml_tensor * w_chk = nullptr;
++                                int loc_chk = -1;
++                                if (!resolve_weight_source(gear_slot, loc, w_chk, loc_chk)) {
++                                    gear_slot = -1;
++                                }
++                            }
++                        }
++                    }
++                    if (gear_slot < 0) {
++                        if ((tok % nth) == ith) {
++                            float * d_out = (float *)((char *) dst->data + (size_t) slot * dst->nb[1] + (size_t) tok * dst->nb[2]);
++                            memset(d_out, 0, (size_t) n_out * sizeof(float));
++                        }
++                        continue;
++                    }
++                    entries[n_act++] = { exp_id, (int32_t) tok, (int32_t) slot, loc, (uint8_t) gear_slot };
++                }
++            }
++            ts_moe_3gear_sort(entries, n_act);
++
++            // Deterministic LPT (Longest-Processing-Time-First) weighted load balancing across nth threads
++            struct gu_exp_grp {
++                size_t  idx;
++                size_t  end;
++                int64_t cost;
++            };
++            gu_exp_grp grps_stack[512];
++            std::vector<gu_exp_grp> grps_heap;
++            gu_exp_grp * grps = grps_stack;
++            size_t n_grps = 0;
++            for (size_t idx = 0; idx < n_act; ) {
++                const int32_t exp_id = entries[idx].exp_id;
++                size_t end = idx + 1;
++                while (end < n_act && entries[end].exp_id == exp_id) ++end;
++                const size_t grp_n = end - idx;
++                const ggml_tensor * w_chk = nullptr;
++                int loc_chk = -1;
++                resolve_weight_source((int) entries[idx].gear_slot, (int) entries[idx].loc, w_chk, loc_chk);
++                const int64_t pw = (w_chk && (w_chk->type == GGML_TYPE_TS_PTQ2_0 || w_chk->type == GGML_TYPE_TS_TQ2_0)) ? 2 : 1;
++                const int64_t c  = pw * ((grp_n >= 5) ? (((int64_t) grp_n + 7) / 8) * 6 + 3 : (int64_t) grp_n * 2);
++                if (n_grps < 512) {
++                    grps_stack[n_grps++] = { idx, end, c };
++                } else {
++                    if (grps_heap.empty()) {
++                        grps_heap.assign(grps_stack, grps_stack + 512);
++                    }
++                    grps_heap.push_back({ idx, end, c });
++                    grps = grps_heap.data();
++                    n_grps = grps_heap.size();
++                }
++                idx = end;
++            }
++            std::stable_sort(grps, grps + n_grps, [](const gu_exp_grp & a, const gu_exp_grp & b) {
++                return a.cost > b.cost;
++            });
++
++            int64_t th_load[128] = {};
++            const int nth_clamped = nth < 128 ? nth : 128;
++            std::vector<const float *> x_all;
++            std::vector<float *>       d_all;
++
++            for (size_t gi = 0; gi < n_grps; ++gi) {
++                const size_t idx   = grps[gi].idx;
++                const size_t end   = grps[gi].end;
++                const size_t grp_n = end - idx;
++
++                int owner = 0;
++                int64_t best_l = th_load[0];
++                for (int t = 1; t < nth_clamped; ++t) {
++                    if (th_load[t] < best_l) {
++                        best_l = th_load[t];
++                        owner  = t;
++                    }
++                }
++                th_load[owner] += grps[gi].cost;
++
++                if (owner != ith) {
++                    continue;
++                }
++
++                const int gear_slot = (int) entries[idx].gear_slot;
++                const int loc       = (int) entries[idx].loc;
++                const ggml_tensor * w = nullptr;
++                int w_loc = -1;
++                resolve_weight_source(gear_slot, loc, w, w_loc);
++                const bool use_q12 = (w->type == GGML_TYPE_TS_LM9) ? use_q12_lm9 : ((w->type == GGML_TYPE_TS_LM16) ? use_q12_lm16 : false);
++
++                const bool is_reglut_f32 = grp_n >= 5 &&
++                    (w->type == GGML_TYPE_TS_PTQ1_0 || w->type == GGML_TYPE_TS_PTQ2_0 ||
++                     (w->type == GGML_TYPE_TS_TQ2_0
++#if defined(TS_HAS_OZAKI3_SIMD)
++                      && !ts_cpu_ozaki3_enabled()
++#endif
++                     ));
++                if (is_reglut_f32) {
++                    const char * w_sub = (const char *) w->data + (size_t) w_loc * w->nb[2];
++                    if (w->type == GGML_TYPE_TS_PTQ1_0 || w->type == GGML_TYPE_TS_PTQ2_0) {
++                        x_all.resize(grp_n);
++                        d_all.resize(grp_n);
++                        for (size_t j = 0; j < grp_n; ++j) {
++                            const int32_t tok  = entries[idx + j].tok;
++                            const int32_t slot = entries[idx + j].slot;
++                            x_all[j] = x_is_3d
++                                ? (const float *)((const char *) x_in->data + (size_t)(slot % x_in->ne[1]) * x_in->nb[1] + (size_t) tok * x_in->nb[2])
++                                : (const float *)((const char *) x_in->data + (size_t) tok * x_in->nb[1]);
++                            d_all[j] = (float *)((char *) dst->data + (size_t) slot * dst->nb[1] + (size_t) tok * dst->nb[2]);
++                        }
++                        ts_reglut_ptq_f32_w8_multi_avx2(
++                            w_sub, w->nb[1], k_in, (w->type == GGML_TYPE_TS_PTQ2_0) ? 2 : 1,
++                            x_all.data(), d_all.data(), (int) grp_n, 0, n_out);
++                    } else {
++                        for (size_t p = idx; p < end; p += 8) {
++                            const int nt = (int) ((end - p) < 8 ? (end - p) : 8);
++                            const float * x_ptrs[8];
++                            float       * dst_sub[8];
++                            for (int j = 0; j < nt; ++j) {
++                                const int32_t tok  = entries[p + (size_t) j].tok;
++                                const int32_t slot = entries[p + (size_t) j].slot;
++                                x_ptrs[j] = x_is_3d
++                                    ? (const float *)((const char *) x_in->data + (size_t)(slot % x_in->ne[1]) * x_in->nb[1] + (size_t) tok * x_in->nb[2])
++                                    : (const float *)((const char *) x_in->data + (size_t) tok * x_in->nb[1]);
++                                dst_sub[j] = (float *)((char *) dst->data + (size_t) slot * dst->nb[1] + (size_t) tok * dst->nb[2]);
++                            }
++                            ts_reglut_tq2_f32_w8_avx2(w_sub, w->nb[1], k_in, x_ptrs, dst_sub, nt, 0, n_out);
++                        }
++                    }
++                    continue;
++                }
++
++                for (size_t p = idx; p < end; ) {
++                    const int nt = (int) ((end - p) < 4 ? (end - p) : 4);
++                    const float * x_ptrs[4];
++                    float       * dst_sub[4];
++                    for (int j = 0; j < nt; ++j) {
++                        const int32_t tok  = entries[p + (size_t) j].tok;
++                        const int32_t slot = entries[p + (size_t) j].slot;
++                        x_ptrs[j] = x_is_3d
++                            ? (const float *)((const char *) x_in->data + (size_t)(slot % x_in->ne[1]) * x_in->nb[1] + (size_t) tok * x_in->nb[2])
++                            : (const float *)((const char *) x_in->data + (size_t) tok * x_in->nb[1]);
++                        dst_sub[j] = (float *)((char *) dst->data + (size_t) slot * dst->nb[1] + (size_t) tok * dst->nb[2]);
++                    }
++                    ts_moe_3gear_eval_batch(w, gear_slot, w_loc, k_in, 0, n_out, x_ptrs,
++                                            nullptr, nullptr, nullptr, dst_sub, nt, false, use_q12);
++                    p += (size_t) nt;
++                }
++            }
++            return;
++        }
++#endif
++
+         for (int64_t sub_r0 = r0; sub_r0 < r1; ) {
+             const int64_t slice_id  = sub_r0 / slice_rows;
+             const int64_t sub_r1    = std::min<int64_t>(r1, (slice_id + 1) * slice_rows);
+@@ -14205,10 +14392,31 @@ void ggml_compute_forward_ts_moe_3gear(
+         }
+ 
+         // Prefill path (T > 1): chunked over tokens & rows -> expert-grouped NT=1..4 / RegLUT compute + strict k=0..K-1 combine!
++        // Keeping TOK_CHUNK = 64 with single-pass TILE_ROWS = 512 preserves exact 0-ULP parity with baseline TILE_ROWS=128
++        // (for grp_n >= 5, first floor(tlen/128)*128 rows use RegLUT-multi and remainder uses 0-ULP 4b/2b; for grp_n < 5, all rows use 0-ULP 4b/2b!).
+         constexpr int64_t TOK_CHUNK = 64;
+-        constexpr int64_t TILE_ROWS = 128;
++        constexpr int64_t TILE_ROWS = 512;
+         std::vector<float> tile_y;
+         std::vector<uint8_t> tile_valid;
++        const bool cache_dn_q12 = (use_q12_lm9 || use_q12_lm16);
++#if !defined(GGML_CPU_GENERIC) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++        const size_t dn_q12_rb = cache_dn_q12 ? ggml_ts_avx2_q12_row_bytes(k_in) : 0u;
++#else
++        const size_t dn_q12_rb = 0u;
++#endif
++        std::vector<uint8_t> dn_q12_buf;
++        std::vector<uint8_t> dn_q12_ready;
++        const bool cache_dn_q8k = fast_i8 && (k_in % 256 == 0);
++        const size_t dn_q8k_rb = cache_dn_q8k ? ggml_row_size(GGML_TYPE_Q8_K, k_in) : 0u;
++        const ggml_from_float_t dn_quant_q8k = cache_dn_q8k ? ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float : nullptr;
++        std::vector<uint8_t> dn_q8k_buf;
++        std::vector<uint8_t> dn_q8k_ready;
++#if defined(TS_HAS_OZAKI3_SIMD)
++        const bool cache_dn_oz3 = ts_cpu_ozaki3_enabled() && !fast_i8 && (k_in % 256 == 0);
++        const int64_t nb_dn_oz3 = k_in / 256;
++        std::vector<ts_act_ozaki3_blk> dn_oz3_buf;
++        std::vector<int8_t> dn_oz3_state;
++#endif
+ 
+         for (int64_t t_base = 0; t_base < n_tok; t_base += TOK_CHUNK) {
+             const int64_t t_cnt = std::min<int64_t>(TOK_CHUNK, n_tok - t_base);
+@@ -14236,35 +14444,15 @@ void ggml_compute_forward_ts_moe_3gear(
+ 
+             ts_moe_3gear_sort(entries, n_act);
+ 
+-            // Cache Q12 / Q8_K / Ozaki-3 activations ONCE per active (lt, slot) across all TILE_ROWS tiles!
+-            const bool cache_dn_q12 = (use_q12_lm9 || use_q12_lm16);
+-#if !defined(GGML_CPU_GENERIC) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+-            const size_t dn_q12_rb = cache_dn_q12 ? ggml_ts_avx2_q12_row_bytes(k_in) : 0u;
+-#else
+-            const size_t dn_q12_rb = 0u;
+-#endif
+-            std::vector<uint8_t> dn_q12_buf;
+-            std::vector<uint8_t> dn_q12_ready;
+             if (cache_dn_q12 && dn_q12_rb > 0u) {
+                 dn_q12_buf.resize((size_t) (t_cnt * k_used) * dn_q12_rb);
+                 dn_q12_ready.assign((size_t) (t_cnt * k_used), 0);
+             }
+-
+-            const bool cache_dn_q8k = fast_i8 && (k_in % 256 == 0);
+-            const size_t dn_q8k_rb = cache_dn_q8k ? ggml_row_size(GGML_TYPE_Q8_K, k_in) : 0u;
+-            const ggml_from_float_t dn_quant_q8k = cache_dn_q8k ? ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float : nullptr;
+-            std::vector<uint8_t> dn_q8k_buf;
+-            std::vector<uint8_t> dn_q8k_ready;
+             if (cache_dn_q8k && dn_q8k_rb > 0u) {
+                 dn_q8k_buf.resize((size_t) (t_cnt * k_used) * dn_q8k_rb);
+                 dn_q8k_ready.assign((size_t) (t_cnt * k_used), 0);
+             }
+-
+ #if defined(TS_HAS_OZAKI3_SIMD)
+-            const bool cache_dn_oz3 = ts_cpu_ozaki3_enabled() && !fast_i8 && (k_in % 256 == 0);
+-            const int64_t nb_dn_oz3 = k_in / 256;
+-            std::vector<ts_act_ozaki3_blk> dn_oz3_buf;
+-            std::vector<int8_t> dn_oz3_state;
+             if (cache_dn_oz3) {
+                 dn_oz3_buf.resize((size_t) (t_cnt * k_used) * (size_t) nb_dn_oz3);
+                 dn_oz3_state.assign((size_t) (t_cnt * k_used), 0);
+@@ -14290,6 +14478,76 @@ void ggml_compute_forward_ts_moe_3gear(
+                     }
+ 
+                     const size_t grp_n = end - idx;
++#if defined(TS_HAS_PTQ_REPACK_AVX2)
++                    // 0-ULP bit-exact DOWN_REDUCE PTQ dispatch:
++                    // - grp_n < 5 (95%+ of chunks): single-pass 4b/2b x4 NT=1..4 across all tlen rows (0 bit diffs to baseline NT1..4!).
++                    // - grp_n >= 5: exact baseline split: first floor(tlen/128)*128 rows via RegLUT-multi, tail rows via 4b/2b x4 (0 bit diffs!).
++                    if (!fast_i8 && (w->type == GGML_TYPE_TS_PTQ2_0 || w->type == GGML_TYPE_TS_PTQ1_0) &&
++                        (tr0 & 3) == 0 && (tlen & 3) == 0) {
++                        const ts_ptq_repack_entry * rp = ggml_cpu_ts_ptq_repack_lookup(w->data);
++                        if (rp != nullptr && rp->type == (int) w->type && rp->ne0 == k_in && w_loc >= 0 && w_loc < rp->ne2) {
++                            const int64_t nb = k_in / 128;
++                            const char * exp_base = (const char *) rp->repacked_data + (size_t) w_loc * rp->expert_bytes;
++                            const int64_t rl_rows = (grp_n >= 5) ? ((tlen / 128) * 128) : 0;
++                            if (rl_rows > 0) {
++                                const char * w_sub = (const char *) w->data + (size_t) w_loc * w->nb[2] + (size_t) tr0 * w->nb[1];
++                                const float * x_all_s[64];
++                                float       * y_all_s[64];
++                                std::vector<const float *> x_all_h;
++                                std::vector<float *>       y_all_h;
++                                const float ** x_all = x_all_s;
++                                float       ** y_all = y_all_s;
++                                if (grp_n > 64) {
++                                    x_all_h.resize(grp_n);
++                                    y_all_h.resize(grp_n);
++                                    x_all = x_all_h.data();
++                                    y_all = y_all_h.data();
++                                }
++                                for (size_t j = 0; j < grp_n; ++j) {
++                                    const int32_t lt   = entries[idx + j].tok;
++                                    const int32_t slot = entries[idx + j].slot;
++                                    const int64_t tok  = t_base + lt;
++                                    const size_t  pair = (size_t) (lt * k_used + slot);
++                                    x_all[j] = (const float *)((const char *) x_in->data +
++                                               (size_t) slot * x_in->nb[1] + (size_t) tok * x_in->nb[2]);
++                                    y_all[j] = tile_y.data() + pair * (size_t) tlen;
++                                }
++                                ts_reglut_ptq_f32_w8_multi_avx2(
++                                    w_sub, w->nb[1], k_in, (w->type == GGML_TYPE_TS_PTQ2_0) ? 2 : 1,
++                                    x_all, y_all, (int) grp_n, 0, rl_rows);
++                            }
++                            const int64_t rem_rows = tlen - rl_rows;
++                            if (rem_rows > 0) {
++                                const int64_t rem_tr0 = tr0 + rl_rows;
++                                for (size_t p = idx; p < end; p += 4) {
++                                    const int nt = (int) ((end - p) < 4 ? (end - p) : 4);
++                                    const float * x_ptrs[4];
++                                    float       * y_ptrs[4];
++                                    for (int j = 0; j < nt; ++j) {
++                                        const int32_t lt   = entries[p + (size_t) j].tok;
++                                        const int32_t slot = entries[p + (size_t) j].slot;
++                                        const int64_t tok  = t_base + lt;
++                                        const size_t  pair = (size_t) (lt * k_used + slot);
++                                        x_ptrs[j] = (const float *)((const char *) x_in->data +
++                                                    (size_t) slot * x_in->nb[1] + (size_t) tok * x_in->nb[2]);
++                                        y_ptrs[j] = tile_y.data() + pair * (size_t) tlen + rl_rows;
++                                    }
++                                    if (w->type == GGML_TYPE_TS_PTQ2_0) {
++                                        const block_ts_ptq2_4b_x4 * rp_sub =
++                                            (const block_ts_ptq2_4b_x4 *) exp_base + (size_t) (rem_tr0 / 4) * (size_t) nb;
++                                        ts_ptq2_4b_x4_nt_avx2(rp_sub, nb, x_ptrs, y_ptrs, nt, rem_rows);
++                                    } else {
++                                        const block_ts_ptq1_2b_x4 * rp_sub =
++                                            (const block_ts_ptq1_2b_x4 *) exp_base + (size_t) (rem_tr0 / 4) * (size_t) nb;
++                                        ts_ptq1_2b_x4_nt_avx2(rp_sub, nb, x_ptrs, y_ptrs, nt, rem_rows);
++                                    }
++                                }
++                            }
++                            idx = end;
++                            continue;
++                        }
++                    }
++#endif
+ #if defined(TS_REGLUT_AVX2) || defined(TS_REGLUT_NEON)
+                     const bool is_reglut_f32 = !fast_i8 && grp_n >= 5 && tlen >= 128 &&
+                         (w->type == GGML_TYPE_TS_PTQ1_0 || w->type == GGML_TYPE_TS_PTQ2_0 ||
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index bae234f..30dbf56 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -15,11 +15,18 @@
+ #include <cstring>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
++#include <cstdlib>
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <thread>
++#include <vector>
+ #if defined(__linux__)
+ #include <sys/mman.h>
+ #endif
+ 
+ #include "repack.h"
++#include "ts_ptq_repack.h"
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Woverlength-strings"
+@@ -7355,3 +7362,245 @@ extern "C" bool ggml_cpu_ts_repack_slice(
+     }
+     return false;
+ }
++
++// =========================================================================
++// Bit-exact (0-ULP) 4-bit / 2-bit 4-row-interleaved repack registry for TS_PTQ2_0 / TS_PTQ1_0
++// =========================================================================
++namespace {
++
++struct ts_ptq_repack_snapshot {
++    std::vector<ts_ptq_repack_entry> entries; // sorted by raw_data for O(log N) lock-free lookup
++};
++
++std::mutex g_ts_ptq_repack_mu;
++std::vector<ts_ptq_repack_entry> g_ts_ptq_repack_entries;
++std::vector<ts_ptq_repack_snapshot *> g_ts_ptq_retired_snaps;
++std::atomic<const ts_ptq_repack_snapshot *> g_ts_ptq_snap{nullptr};
++
++static void ts_ptq_publish_locked() {
++    auto * snap = new ts_ptq_repack_snapshot();
++    snap->entries = g_ts_ptq_repack_entries;
++    std::sort(snap->entries.begin(), snap->entries.end(),
++              [](const ts_ptq_repack_entry & a, const ts_ptq_repack_entry & b) {
++                  return a.raw_data < b.raw_data;
++              });
++    const ts_ptq_repack_snapshot * old = g_ts_ptq_snap.exchange(snap, std::memory_order_release);
++    if (old != nullptr) {
++        g_ts_ptq_retired_snaps.push_back(const_cast<ts_ptq_repack_snapshot *>(old));
++    }
++}
++
++static uint64_t ts_ptq_get_mem_available_bytes() {
++#if defined(__linux__)
++    FILE * f = std::fopen("/proc/meminfo", "r");
++    if (!f) return 0;
++    char line[256];
++    uint64_t kb = 0;
++    while (std::fgets(line, sizeof(line), f)) {
++        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
++            unsigned long long v = 0;
++            if (std::sscanf(line + 13, "%llu", &v) == 1) {
++                kb = (uint64_t) v;
++            }
++            break;
++        }
++    }
++    std::fclose(f);
++    return kb * 1024ull;
++#else
++    return 0;
++#endif
++}
++
++} // anonymous namespace
++
++const ts_ptq_repack_entry * ggml_cpu_ts_ptq_repack_lookup(const void * raw_data) {
++    const ts_ptq_repack_snapshot * snap = g_ts_ptq_snap.load(std::memory_order_acquire);
++    if (!snap || snap->entries.empty() || !raw_data) {
++        return nullptr;
++    }
++    const auto & v = snap->entries;
++    size_t lo = 0, hi = v.size();
++    while (lo < hi) {
++        const size_t mid = lo + ((hi - lo) >> 1);
++        if (v[mid].raw_data < raw_data) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    if (lo < v.size() && v[lo].raw_data == raw_data) {
++        return &v[lo];
++    }
++    return nullptr;
++}
++
++extern "C" bool ggml_cpu_ts_ptq_repack_register(
++        const struct ggml_tensor * const * tensors,
++        size_t                             n_tensors,
++        int                                n_threads) {
++#if defined(TS_HAS_PTQ_REPACK_AVX2)
++    if (!tensors || n_tensors == 0) return false;
++    if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() || !ggml_cpu_has_f16c()) return false;
++    const char * env = std::getenv("TRITSPEED_PTQ_REPACK");
++    if (env != nullptr && std::atoi(env) == 0) {
++        return false;
++    }
++
++    struct task_item {
++        const ggml_tensor * t;
++        size_t expert_bytes;
++        size_t total_bytes;
++    };
++    std::vector<task_item> items;
++    items.reserve(n_tensors);
++    size_t total_needed = 0;
++
++    for (size_t i = 0; i < n_tensors; ++i) {
++        const ggml_tensor * t = tensors[i];
++        if (!t || !t->data) continue;
++        if (t->type != GGML_TYPE_TS_PTQ2_0 && t->type != GGML_TYPE_TS_PTQ1_0) continue;
++        const int64_t ne0 = t->ne[0];
++        const int64_t ne1 = t->ne[1];
++        const int64_t ne2 = t->ne[2];
++        if (ne0 <= 0 || (ne0 % 128) != 0 || ne1 <= 0 || (ne1 % 4) != 0 || ne2 <= 0) continue;
++        const size_t nb = (size_t) (ne0 / 128);
++        const size_t blk_sz = (t->type == GGML_TYPE_TS_PTQ2_0) ? sizeof(block_ts_ptq2_4b_x4) : sizeof(block_ts_ptq1_2b_x4);
++        const size_t exp_bytes = (size_t) (ne1 / 4) * nb * blk_sz;
++        const size_t tot_bytes = exp_bytes * (size_t) ne2;
++        items.push_back({ t, exp_bytes, tot_bytes });
++        total_needed += tot_bytes;
++    }
++    if (items.empty()) return false;
++
++    const uint64_t avail = ts_ptq_get_mem_available_bytes();
++    const uint64_t reserve = 4ull * 1024ull * 1024ull * 1024ull; // keep >= 4 GiB headroom
++    if (avail > 0 && (total_needed + reserve) > avail) {
++        GGML_LOG_WARN("%s: skipping PTQ repack (need %.2f GiB + 4 GiB headroom > %.2f GiB MemAvailable)\n",
++            __func__, (double) total_needed / (1024.0 * 1024.0 * 1024.0), (double) avail / (1024.0 * 1024.0 * 1024.0));
++        return false;
++    }
++
++    std::vector<ts_ptq_repack_entry> new_entries;
++    new_entries.reserve(items.size());
++    bool alloc_ok = true;
++    for (const auto & it : items) {
++        void * mem = ggml_aligned_malloc(it.total_bytes);
++        if (!mem) {
++            alloc_ok = false;
++            break;
++        }
++#if defined(__linux__) && defined(MADV_HUGEPAGE)
++        (void) madvise(mem, it.total_bytes, MADV_HUGEPAGE);
++#endif
++        ts_ptq_repack_entry e{};
++        e.raw_data      = it.t->data;
++        e.repacked_data = mem;
++        e.expert_bytes  = it.expert_bytes;
++        e.ne0           = it.t->ne[0];
++        e.ne1           = it.t->ne[1];
++        e.ne2           = it.t->ne[2];
++        e.type          = (int) it.t->type;
++        new_entries.push_back(e);
++    }
++    if (!alloc_ok) {
++        for (auto & e : new_entries) {
++            ggml_aligned_free(e.repacked_data, e.expert_bytes * (size_t) e.ne2);
++        }
++        return false;
++    }
++
++    // Parallel repack across (tensor, expert) pairs
++    struct job_slice {
++        size_t entry_idx;
++        int64_t exp_idx;
++    };
++    std::vector<job_slice> jobs;
++    for (size_t i = 0; i < new_entries.size(); ++i) {
++        for (int64_t e = 0; e < new_entries[i].ne2; ++e) {
++            jobs.push_back({ i, e });
++        }
++    }
++
++    const int nth = std::max(1, std::min(n_threads > 0 ? n_threads : 4, (int) jobs.size()));
++    std::atomic<size_t> next_job{0};
++    auto worker = [&]() {
++        while (true) {
++            const size_t j = next_job.fetch_add(1, std::memory_order_relaxed);
++            if (j >= jobs.size()) break;
++            const auto & jb = jobs[j];
++            const auto & en = new_entries[jb.entry_idx];
++            const ggml_tensor * t = items[jb.entry_idx].t;
++            const int64_t nb = en.ne0 / 128;
++            const char * src_exp = (const char *) en.raw_data + (size_t) jb.exp_idx * t->nb[2];
++            char * dst_exp = (char *) en.repacked_data + (size_t) jb.exp_idx * en.expert_bytes;
++            if (en.type == GGML_TYPE_TS_PTQ2_0) {
++                ts_ptq2_repack_expert_4b_x4_avx2(
++                    (const block_ts_ptq2_0 *) src_exp,
++                    (block_ts_ptq2_4b_x4 *) dst_exp,
++                    en.ne1, nb);
++            } else {
++                ts_ptq1_repack_expert_2b_x4_avx2(
++                    (const block_ts_ptq1_0 *) src_exp,
++                    (block_ts_ptq1_2b_x4 *) dst_exp,
++                    en.ne1, nb);
++            }
++        }
++    };
++
++    std::vector<std::thread> threads;
++    threads.reserve((size_t) (nth - 1));
++    for (int t = 1; t < nth; ++t) {
++        threads.emplace_back(worker);
++    }
++    worker();
++    for (auto & th : threads) {
++        th.join();
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(g_ts_ptq_repack_mu);
++        for (const auto & e : new_entries) {
++            g_ts_ptq_repack_entries.push_back(e);
++        }
++        ts_ptq_publish_locked();
++    }
++
++    GGML_LOG_INFO("%s: repacked %zu PTQ tensors (%.2f GiB) into 0-ULP 4b/2b x4 AVX2 layout using %d threads\n",
++        __func__, new_entries.size(), (double) total_needed / (1024.0 * 1024.0 * 1024.0), nth);
++    return true;
++#else
++    GGML_UNUSED(tensors);
++    GGML_UNUSED(n_tensors);
++    GGML_UNUSED(n_threads);
++    return false;
++#endif
++}
++
++extern "C" void ggml_cpu_ts_ptq_repack_unregister(
++        const struct ggml_tensor * const * tensors,
++        size_t                             n_tensors) {
++    if (!tensors || n_tensors == 0) return;
++    std::vector<ts_ptq_repack_entry> to_free;
++    {
++        std::lock_guard<std::mutex> lk(g_ts_ptq_repack_mu);
++        for (size_t i = 0; i < n_tensors; ++i) {
++            const ggml_tensor * t = tensors[i];
++            if (!t || !t->data) continue;
++            for (auto it = g_ts_ptq_repack_entries.begin(); it != g_ts_ptq_repack_entries.end(); ) {
++                if (it->raw_data == t->data) {
++                    to_free.push_back(*it);
++                    it = g_ts_ptq_repack_entries.erase(it);
++                } else {
++                    ++it;
++                }
++            }
++        }
++        if (!to_free.empty()) {
++            ts_ptq_publish_locked();
++        }
++    }
++    for (const auto & e : to_free) {
++        ggml_aligned_free(e.repacked_data, e.expert_bytes * (size_t) e.ne2);
++    }
++}
+diff --git a/ggml/src/ggml-cpu/ts_ptq_repack.h b/ggml/src/ggml-cpu/ts_ptq_repack.h
+new file mode 100644
+index 0000000..bc49e1f
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ts_ptq_repack.h
+@@ -0,0 +1,554 @@
++// ts_ptq_repack.h: Bit-exact (0-ULP) 4-bit / 2-bit 4-row-interleaved CPU repack & AVX2 kernels
++// for TritSpeed TS_PTQ2_0 and TS_PTQ1_0 routed MoE weights.
++//
++// Mathematical guarantee:
++//   - TS_PTQ2_0: Each weight (t1, t2) in {-1, 0, +1}^2 has 9 combinations -> 5 magnitudes {0, d2, d1, d1+d2, d1-d2}
++//     plus 1 exact IEEE-754 sign bit (4 bits/weight, 272 bytes per 4 rows x 128 weights).
++//     Accumulates in the exact same 8-wide lane order as ts_ptq2_0_rows_nt_f32_avx2 -> 0 bit diffs (max |delta| == 0.0f).
++//   - TS_PTQ1_0: Each weight t1 in {-1, 0, +1} is stored as 2-bit code {0:-1, 1:0, 2:+1}
++//     (2 bits/weight, 136 bytes per 4 rows x 128 weights).
++//     Accumulates per-block bacc then fmadd(bacc, d, sum) in exact lane order -> 0 bit diffs (max |delta| == 0.0f).
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++#include "ggml-common.h"
++#include "ggml-cpu-impl.h"
++
++struct ts_ptq_repack_entry {
++    const void * raw_data;
++    void       * repacked_data;
++    size_t       expert_bytes;
++    int64_t      ne0; // K
++    int64_t      ne1; // N (rows per expert)
++    int64_t      ne2; // n_experts
++    int          type; // GGML_TYPE_TS_PTQ1_0 or GGML_TYPE_TS_PTQ2_0
++};
++
++// Lock-free hot-path lookup implemented in repack.cpp (returns nullptr if tensor not repacked).
++const ts_ptq_repack_entry * ggml_cpu_ts_ptq_repack_lookup(const void * raw_data);
++
++#if !defined(GGML_CPU_GENERIC) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#include <immintrin.h>
++
++#define TS_HAS_PTQ_REPACK_AVX2 1
++
++// 4-row interleaved 4-bit exact TS_PTQ2_0 block: 272 bytes per 4x128 weights
++struct block_ts_ptq2_4b_x4 {
++    ggml_half d1[4];
++    ggml_half d2[4];
++    uint8_t   nib[4][64];
++};
++static_assert(sizeof(block_ts_ptq2_4b_x4) == 272, "unexpected block_ts_ptq2_4b_x4 size");
++
++// 4-row interleaved 2-bit exact TS_PTQ1_0 block: 136 bytes per 4x128 weights
++struct block_ts_ptq1_2b_x4 {
++    ggml_half d[4];
++    uint8_t   q2[4][32];
++};
++static_assert(sizeof(block_ts_ptq1_2b_x4) == 136, "unexpected block_ts_ptq1_2b_x4 size");
++
++static inline __m128i ts_ptq_rp_u8_to_trit_128(__m128i x) {
++    // Exact floor(x * 3 / 256) in {0, 1, 2} for all uint8 x in 0..255
++    const __m128i bias = _mm_set1_epi8((char) 0x80);
++    const __m128i xs   = _mm_xor_si128(x, bias);
++    const __m128i c1   = _mm_cmpgt_epi8(xs, _mm_set1_epi8(-43)); // x >= 86
++    const __m128i c2   = _mm_cmpgt_epi8(xs, _mm_set1_epi8( 42)); // x >= 171
++    return _mm_sub_epi8(_mm_setzero_si128(), _mm_add_epi8(c1, c2));
++}
++
++static inline void ts_ptq_rp_unpack_128_bytes(const uint8_t * qs, __m128i out8[8]) {
++    const __m128i m8 = _mm_set1_epi8((char) 0xF8);
++    __m128i q0 = _mm_loadu_si128((const __m128i *) qs);
++    __m128i q1 = _mm_add_epi8(q0, _mm_add_epi8(q0, q0));
++    __m128i q2 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(q0, 3), m8), q0);
++    __m128i q3 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(q1, 3), m8), q1);
++    __m128i q4 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(q2, 3), m8), q2);
++    out8[0] = ts_ptq_rp_u8_to_trit_128(q0);
++    out8[1] = ts_ptq_rp_u8_to_trit_128(q1);
++    out8[2] = ts_ptq_rp_u8_to_trit_128(q2);
++    out8[3] = ts_ptq_rp_u8_to_trit_128(q3);
++    out8[4] = ts_ptq_rp_u8_to_trit_128(q4);
++
++    __m128i r0 = _mm_loadl_epi64((const __m128i *) (qs + 16));
++    __m128i r1 = _mm_add_epi8(r0, _mm_add_epi8(r0, r0));
++    __m128i r2 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(r0, 3), m8), r0);
++    __m128i r3 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(r1, 3), m8), r1);
++    __m128i r4 = _mm_add_epi8(_mm_and_si128(_mm_slli_epi16(r2, 3), m8), r2);
++    const uint8_t b0 = qs[24], b1 = qs[25];
++    const uint64_t t64 =
++        ((uint64_t) b0) | ((uint64_t) b1 << 8) |
++        ((uint64_t) (uint8_t) (b0 * 3u)  << 16) | ((uint64_t) (uint8_t) (b1 * 3u)  << 24) |
++        ((uint64_t) (uint8_t) (b0 * 9u)  << 32) | ((uint64_t) (uint8_t) (b1 * 9u)  << 40) |
++        ((uint64_t) (uint8_t) (b0 * 27u) << 48) | ((uint64_t) (uint8_t) (b1 * 27u) << 56);
++    __m128i rt = _mm_cvtsi64_si128((int64_t) t64);
++    out8[5] = ts_ptq_rp_u8_to_trit_128(_mm_unpacklo_epi64(r0, r1));
++    out8[6] = ts_ptq_rp_u8_to_trit_128(_mm_unpacklo_epi64(r2, r3));
++    out8[7] = ts_ptq_rp_u8_to_trit_128(_mm_unpacklo_epi64(r4, rt));
++}
++
++// Fast AVX2 repacker for one TS_PTQ2_0 expert [n_rows x K] -> block_ts_ptq2_4b_x4 [(n_rows/4) * nb]
++static inline void ts_ptq2_repack_expert_4b_x4_avx2(
++        const block_ts_ptq2_0 * GGML_RESTRICT src,
++        block_ts_ptq2_4b_x4   * GGML_RESTRICT dst,
++        int64_t n_rows, int64_t nb) {
++    // Map ((u1 << 2) | u2) with u1,u2 in {0:-1, 1:0, 2:+1} -> (idx3 | (sgn1 << 3))
++    const __m128i code_lut = _mm_setr_epi8(
++        11, 10, 12, 0,
++         9,  0,  1, 0,
++         4,  2,  3, 0,
++         0,  0,  0, 0);
++    for (int64_t r = 0; r < n_rows; r += 4) {
++        block_ts_ptq2_4b_x4 * out = dst + (size_t) (r / 4) * (size_t) nb;
++        for (int64_t ib = 0; ib < nb; ++ib) {
++            for (int row = 0; row < 4; ++row) {
++                const block_ts_ptq2_0 & s = src[(size_t) (r + row) * (size_t) nb + (size_t) ib];
++                out[ib].d1[row] = s.p1.d;
++                out[ib].d2[row] = s.p2.d;
++                __m128i u1[8], u2[8];
++                ts_ptq_rp_unpack_128_bytes(s.p1.qs, u1);
++                ts_ptq_rp_unpack_128_bytes(s.p2.qs, u2);
++                uint8_t * dn = out[ib].nib[row];
++                for (int g = 0; g < 8; ++g) {
++                    const __m128i key = _mm_or_si128(_mm_slli_epi16(u1[g], 2), u2[g]);
++                    const __m128i c   = _mm_shuffle_epi8(code_lut, key);
++                    const __m128i hi  = _mm_slli_epi16(_mm_srli_si128(c, 8), 4);
++                    _mm_storel_epi64((__m128i *) (dn + g * 8), _mm_or_si128(c, hi));
++                }
++            }
++        }
++    }
++}
++
++// Fast AVX2 repacker for one TS_PTQ1_0 expert [n_rows x K] -> block_ts_ptq1_2b_x4 [(n_rows/4) * nb]
++static inline void ts_ptq1_repack_expert_2b_x4_avx2(
++        const block_ts_ptq1_0 * GGML_RESTRICT src,
++        block_ts_ptq1_2b_x4   * GGML_RESTRICT dst,
++        int64_t n_rows, int64_t nb) {
++    for (int64_t r = 0; r < n_rows; r += 4) {
++        block_ts_ptq1_2b_x4 * out = dst + (size_t) (r / 4) * (size_t) nb;
++        for (int64_t ib = 0; ib < nb; ++ib) {
++            for (int row = 0; row < 4; ++row) {
++                const block_ts_ptq1_0 & s = src[(size_t) (r + row) * (size_t) nb + (size_t) ib];
++                out[ib].d[row] = s.d;
++                __m128i u[8];
++                ts_ptq_rp_unpack_128_bytes(s.qs, u);
++                uint8_t * dq = out[ib].q2[row];
++                // 4 groups of 32 weights -> 8 bytes per group (bits [1:0]=w0..7, [3:2]=w8..15, [5:4]=w16..23, [7:6]=w24..31)
++                for (int q = 0; q < 4; ++q) {
++                    const __m128i a = u[2 * q + 0]; // bytes 0..7 = w0..7, bytes 8..15 = w8..15
++                    const __m128i b = u[2 * q + 1]; // bytes 0..7 = w16..23, bytes 8..15 = w24..31
++                    const __m128i w0 = a;
++                    const __m128i w1 = _mm_slli_epi16(_mm_srli_si128(a, 8), 2);
++                    const __m128i w2 = _mm_slli_epi16(b, 4);
++                    const __m128i w3 = _mm_slli_epi16(_mm_srli_si128(b, 8), 6);
++                    const __m128i pk = _mm_or_si128(_mm_or_si128(w0, w1), _mm_or_si128(w2, w3));
++                    _mm_storel_epi64((__m128i *) (dq + q * 8), pk);
++                }
++            }
++        }
++    }
++}
++
++static inline float ts_ptq_rp_hsum8_ps(__m256 v) {
++    __m128 lo = _mm256_castps256_ps128(v);
++    __m128 hi = _mm256_extractf128_ps(v, 1);
++    __m128 s  = _mm_add_ps(lo, hi);
++    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
++    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
++    return _mm_cvtss_f32(s);
++}
++
++static inline float ts_ptq_rp_fp16_to_fp32(ggml_half h) {
++#if defined(__F16C__)
++    return _cvtsh_ss(h);
++#else
++    return GGML_CPU_FP16_TO_FP32(h);
++#endif
++}
++
++static inline __m256 ts_ptq2_rp_make_lut(ggml_half hd1, ggml_half hd2) {
++    const float d1 = ts_ptq_rp_fp16_to_fp32(hd1);
++    const float d2 = ts_ptq_rp_fp16_to_fp32(hd2);
++    const float sp = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(1.0f), _mm_set_ss(d1), _mm_set_ss(d2)));
++    const float sm = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(1.0f), _mm_set_ss(d1), _mm_set_ss(-d2)));
++    return _mm256_setr_ps(0.0f, d2, d1, sp, sm, 0.0f, 0.0f, 0.0f);
++}
++
++// Vectorized 4-row LUT builder: converts all 8 FP16 scales in 2 vcvtph2ps + 2 vector FMAs + 1 4x4 transpose!
++static inline void ts_ptq2_rp_make_lut4(
++        const ggml_half d1_4[4], const ggml_half d2_4[4],
++        __m256 & lut0, __m256 & lut1, __m256 & lut2, __m256 & lut3) {
++    const __m128 vd1 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) d1_4));
++    const __m128 vd2 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) d2_4));
++    const __m128 one = _mm_set1_ps(1.0f);
++    const __m128 z   = _mm_setzero_ps();
++    const __m128 vsp = _mm_fmadd_ps(one, vd1, vd2);
++    const __m128 vsm = _mm_fmadd_ps(one, vd1, _mm_xor_ps(vd2, _mm_set1_ps(-0.0f)));
++    // Transpose 4 rows: lo_r = [0, d2[r], d1[r], sp[r]], hi_r = [sm[r], 0, 0, 0]
++    __m128 t0 = _mm_unpacklo_ps(z, vd2);   // [0, d2_0, 0, d2_1]
++    __m128 t1 = _mm_unpacklo_ps(vd1, vsp); // [d1_0, sp_0, d1_1, sp_1]
++    __m128 t2 = _mm_unpackhi_ps(z, vd2);   // [0, d2_2, 0, d2_3]
++    __m128 t3 = _mm_unpackhi_ps(vd1, vsp); // [d1_2, sp_2, d1_3, sp_3]
++    __m128 lo0 = _mm_movelh_ps(t0, t1);
++    __m128 lo1 = _mm_movehl_ps(t1, t0);
++    __m128 lo2 = _mm_movelh_ps(t2, t3);
++    __m128 lo3 = _mm_movehl_ps(t3, t2);
++    __m128 hi0 = vsm;
++    __m128 hi1 = _mm_shuffle_ps(vsm, vsm, _MM_SHUFFLE(1, 1, 1, 1));
++    __m128 hi2 = _mm_shuffle_ps(vsm, vsm, _MM_SHUFFLE(2, 2, 2, 2));
++    __m128 hi3 = _mm_shuffle_ps(vsm, vsm, _MM_SHUFFLE(3, 3, 3, 3));
++    lut0 = _mm256_set_m128(hi0, lo0);
++    lut1 = _mm256_set_m128(hi1, lo1);
++    lut2 = _mm256_set_m128(hi2, lo2);
++    lut3 = _mm256_set_m128(hi3, lo3);
++}
++
++// =========================================================================
++// TS_PTQ2_0 0-BIT-DIFF DECODE (M=1): 4-row unrolled on 4-row interleaved blocks
++// =========================================================================
++static inline void ts_ptq2_4b_x4_m1_avx2(
++        const block_ts_ptq2_4b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * GGML_RESTRICT xp0,
++        float * GGML_RESTRICT dp0,
++        int64_t n_rows) {
++    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32((int) 0x80000000u));
++    const int64_t n_quads  = n_rows / 4;
++    for (int64_t q = 0; q < n_quads; ++q) {
++        const block_ts_ptq2_4b_x4 * w = base + (size_t) q * (size_t) nb;
++        __m256 acc0 = _mm256_setzero_ps();
++        __m256 acc1 = _mm256_setzero_ps();
++        __m256 acc2 = _mm256_setzero_ps();
++        __m256 acc3 = _mm256_setzero_ps();
++        if (nb <= 4 && q + 1 < n_quads) {
++            const char * pf = (const char *) (base + (size_t) (q + 1) * (size_t) nb);
++            _mm_prefetch(pf +   0, _MM_HINT_NTA);
++            _mm_prefetch(pf +  64, _MM_HINT_NTA);
++            _mm_prefetch(pf + 128, _MM_HINT_NTA);
++            _mm_prefetch(pf + 192, _MM_HINT_NTA);
++            _mm_prefetch(pf + 256, _MM_HINT_NTA);
++        }
++        for (int64_t ib = 0; ib < nb; ++ib) {
++            if (ib + 2 < nb) {
++                const char * pf = (const char *) (w + ib + 2);
++                _mm_prefetch(pf +   0, _MM_HINT_NTA);
++                _mm_prefetch(pf +  64, _MM_HINT_NTA);
++                _mm_prefetch(pf + 128, _MM_HINT_NTA);
++                _mm_prefetch(pf + 192, _MM_HINT_NTA);
++                _mm_prefetch(pf + 256, _MM_HINT_NTA);
++            } else if (q + 1 < n_quads && ib + 2 == nb) {
++                const char * pf = (const char *) (base + (size_t) (q + 1) * (size_t) nb);
++                _mm_prefetch(pf +   0, _MM_HINT_NTA);
++                _mm_prefetch(pf +  64, _MM_HINT_NTA);
++                _mm_prefetch(pf + 128, _MM_HINT_NTA);
++                _mm_prefetch(pf + 192, _MM_HINT_NTA);
++                _mm_prefetch(pf + 256, _MM_HINT_NTA);
++            }
++            __m256 lut0, lut1, lut2, lut3;
++            ts_ptq2_rp_make_lut4(w[ib].d1, w[ib].d2, lut0, lut1, lut2, lut3);
++            const float * xb = xp0 + ib * 128;
++            for (int g = 0; g < 8; ++g) {
++                const __m256 xlo = _mm256_loadu_ps(xb + g * 16 + 0);
++                const __m256 xhi = _mm256_loadu_ps(xb + g * 16 + 8);
++                auto step = [&](const uint8_t * np, const __m256 lut, __m256 & acc) {
++                    const __m256i b  = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (np + g * 8)));
++                    const __m256 wlo = _mm256_xor_ps(
++                        _mm256_permutevar8x32_ps(lut, b),
++                        _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(b, 28)), sign_mask));
++                    acc = _mm256_fmadd_ps(wlo, xlo, acc);
++                    const __m256 whi = _mm256_xor_ps(
++                        _mm256_permutevar8x32_ps(lut, _mm256_srli_epi32(b, 4)),
++                        _mm256_and_ps(_mm256_castsi256_ps(b), sign_mask));
++                    acc = _mm256_fmadd_ps(whi, xhi, acc);
++                };
++                step(w[ib].nib[0], lut0, acc0);
++                step(w[ib].nib[1], lut1, acc1);
++                step(w[ib].nib[2], lut2, acc2);
++                step(w[ib].nib[3], lut3, acc3);
++            }
++        }
++        const int64_t r = q * 4;
++        dp0[r + 0] = ts_ptq_rp_hsum8_ps(acc0);
++        dp0[r + 1] = ts_ptq_rp_hsum8_ps(acc1);
++        dp0[r + 2] = ts_ptq_rp_hsum8_ps(acc2);
++        dp0[r + 3] = ts_ptq_rp_hsum8_ps(acc3);
++    }
++}
++
++// =========================================================================
++// TS_PTQ2_0 0-BIT-DIFF MULTI-TOKEN (NT=2..8): K-tiled 2-row L1d-resident packed X
++// =========================================================================
++template <int NT>
++static inline void ts_ptq2_4b_x4_nt_ktiled_avx2(
++        const block_ts_ptq2_4b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * const * x_ptrs,
++        float * const * dst_ptrs,
++        int64_t n_rows) {
++    constexpr int64_t KB = 4;  // 4 blocks = 512 floats -> 512 * NT * 4 <= 16 KB (L1d resident!)
++    constexpr int64_t RB = 32; // 32 rows -> 32 * NT * 32 B <= 8 KB (L1d resident!)
++    alignas(64) float  x_pack[KB * 128 * NT];
++    alignas(64) __m256 r_acc[RB][NT];
++    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32((int) 0x80000000u));
++
++    for (int64_t rs = 0; rs < n_rows; rs += RB) {
++        const int64_t rn = (rs + RB <= n_rows) ? RB : (n_rows - rs);
++        for (int64_t r = 0; r < rn; ++r) {
++            for (int j = 0; j < NT; ++j) r_acc[r][j] = _mm256_setzero_ps();
++        }
++        for (int64_t ib0 = 0; ib0 < nb; ib0 += KB) {
++            const int64_t ib1 = (ib0 + KB <= nb) ? (ib0 + KB) : nb;
++            float * xo = x_pack;
++            for (int64_t k = ib0 * 128; k < ib1 * 128; k += 8) {
++                for (int j = 0; j < NT; ++j) {
++                    _mm256_store_ps(xo, _mm256_loadu_ps(x_ptrs[j] + k));
++                    xo += 8;
++                }
++            }
++            for (int64_t r = 0; r < rn; r += 4) {
++                const block_ts_ptq2_4b_x4 * w = base + (size_t) ((rs + r) / 4) * (size_t) nb;
++                if (r + 4 < rn) {
++                    const char * pf = (const char *) (base + (size_t) ((rs + r + 4) / 4) * (size_t) nb + ib0);
++                    _mm_prefetch(pf +   0, _MM_HINT_T0);
++                    _mm_prefetch(pf + 128, _MM_HINT_T0);
++                    _mm_prefetch(pf + 256, _MM_HINT_T0);
++                }
++                for (int pair = 0; pair < 4; pair += 2) {
++                    __m256 a[NT], b[NT];
++                    for (int j = 0; j < NT; ++j) {
++                        a[j] = r_acc[r + pair + 0][j];
++                        b[j] = r_acc[r + pair + 1][j];
++                    }
++                    const float * xp = x_pack;
++                    for (int64_t ib = ib0; ib < ib1; ++ib) {
++                        const __m256 lut0 = ts_ptq2_rp_make_lut(w[ib].d1[pair + 0], w[ib].d2[pair + 0]);
++                        const __m256 lut1 = ts_ptq2_rp_make_lut(w[ib].d1[pair + 1], w[ib].d2[pair + 1]);
++                        const uint8_t * n0 = w[ib].nib[pair + 0];
++                        const uint8_t * n1 = w[ib].nib[pair + 1];
++                        for (int g = 0; g < 8; ++g) {
++                            const __m256i p0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (n0 + g * 8)));
++                            const __m256i p1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (n1 + g * 8)));
++                            {
++                                const __m256 w0 = _mm256_xor_ps(_mm256_permutevar8x32_ps(lut0, p0),
++                                    _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(p0, 28)), sign_mask));
++                                const __m256 w1 = _mm256_xor_ps(_mm256_permutevar8x32_ps(lut1, p1),
++                                    _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(p1, 28)), sign_mask));
++                                for (int j = 0; j < NT; ++j) {
++                                    const __m256 xv = _mm256_load_ps(xp + j * 8);
++                                    a[j] = _mm256_fmadd_ps(w0, xv, a[j]);
++                                    b[j] = _mm256_fmadd_ps(w1, xv, b[j]);
++                                }
++                                xp += NT * 8;
++                            }
++                            {
++                                const __m256 w0 = _mm256_xor_ps(_mm256_permutevar8x32_ps(lut0, _mm256_srli_epi32(p0, 4)),
++                                    _mm256_and_ps(_mm256_castsi256_ps(p0), sign_mask));
++                                const __m256 w1 = _mm256_xor_ps(_mm256_permutevar8x32_ps(lut1, _mm256_srli_epi32(p1, 4)),
++                                    _mm256_and_ps(_mm256_castsi256_ps(p1), sign_mask));
++                                for (int j = 0; j < NT; ++j) {
++                                    const __m256 xv = _mm256_load_ps(xp + j * 8);
++                                    a[j] = _mm256_fmadd_ps(w0, xv, a[j]);
++                                    b[j] = _mm256_fmadd_ps(w1, xv, b[j]);
++                                }
++                                xp += NT * 8;
++                            }
++                        }
++                    }
++                    for (int j = 0; j < NT; ++j) {
++                        r_acc[r + pair + 0][j] = a[j];
++                        r_acc[r + pair + 1][j] = b[j];
++                    }
++                }
++            }
++        }
++        for (int64_t r = 0; r < rn; ++r) {
++            for (int j = 0; j < NT; ++j) dst_ptrs[j][rs + r] = ts_ptq_rp_hsum8_ps(r_acc[r][j]);
++        }
++    }
++}
++
++static inline void ts_ptq2_4b_x4_nt_avx2(
++        const block_ts_ptq2_4b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * const * x_ptrs,
++        float * const * dst_ptrs,
++        int nt,
++        int64_t n_rows) {
++    switch (nt) {
++        case 1: ts_ptq2_4b_x4_m1_avx2(base, nb, x_ptrs[0], dst_ptrs[0], n_rows); break;
++        case 2: ts_ptq2_4b_x4_nt_ktiled_avx2<2>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 3: ts_ptq2_4b_x4_nt_ktiled_avx2<3>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 4: ts_ptq2_4b_x4_nt_ktiled_avx2<4>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 5: ts_ptq2_4b_x4_nt_ktiled_avx2<5>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 6: ts_ptq2_4b_x4_nt_ktiled_avx2<6>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        default: break;
++    }
++}
++
++// =========================================================================
++// TS_PTQ1_0 0-BIT-DIFF DECODE (M=1) & MULTI-TOKEN (NT=2..6): 2-bit x4 blocks
++// =========================================================================
++static inline void ts_ptq1_2b_x4_m1_avx2(
++        const block_ts_ptq1_2b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * GGML_RESTRICT xp0,
++        float * GGML_RESTRICT dp0,
++        int64_t n_rows) {
++    const __m256  lut_t = _mm256_setr_ps(-1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
++    const __m256i m3    = _mm256_set1_epi32(3);
++    const int64_t n_quads = n_rows / 4;
++    for (int64_t q = 0; q < n_quads; ++q) {
++        const block_ts_ptq1_2b_x4 * w = base + (size_t) q * (size_t) nb;
++        __m256 sum0 = _mm256_setzero_ps();
++        __m256 sum1 = _mm256_setzero_ps();
++        __m256 sum2 = _mm256_setzero_ps();
++        __m256 sum3 = _mm256_setzero_ps();
++        for (int64_t ib = 0; ib < nb; ++ib) {
++            if (ib + 3 < nb) {
++                const char * pf = (const char *) (w + ib + 3);
++                _mm_prefetch(pf +  0, _MM_HINT_NTA);
++                _mm_prefetch(pf + 64, _MM_HINT_NTA);
++                _mm_prefetch(pf + 128, _MM_HINT_NTA);
++            } else if (q + 1 < n_quads && ib == 0 && nb <= 4) {
++                const char * pf = (const char *) (base + (size_t) (q + 1) * (size_t) nb);
++                _mm_prefetch(pf +  0, _MM_HINT_NTA);
++                _mm_prefetch(pf + 64, _MM_HINT_NTA);
++                _mm_prefetch(pf + 128, _MM_HINT_NTA);
++            }
++            __m256 b0 = _mm256_setzero_ps();
++            __m256 b1 = _mm256_setzero_ps();
++            __m256 b2 = _mm256_setzero_ps();
++            __m256 b3 = _mm256_setzero_ps();
++            const float * xb = xp0 + ib * 128;
++            for (int g = 0; g < 4; ++g) {
++                const __m256 x0 = _mm256_loadu_ps(xb + g * 32 +  0);
++                const __m256 x1 = _mm256_loadu_ps(xb + g * 32 +  8);
++                const __m256 x2 = _mm256_loadu_ps(xb + g * 32 + 16);
++                const __m256 x3 = _mm256_loadu_ps(xb + g * 32 + 24);
++                auto step = [&](const uint8_t * qp, __m256 & acc) {
++                    const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (qp + g * 8)));
++                    acc = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(lut_t, _mm256_and_si256(v, m3)), x0, acc);
++                    acc = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(lut_t, _mm256_and_si256(_mm256_srli_epi32(v, 2), m3)), x1, acc);
++                    acc = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(lut_t, _mm256_and_si256(_mm256_srli_epi32(v, 4), m3)), x2, acc);
++                    acc = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(lut_t, _mm256_srli_epi32(v, 6)), x3, acc);
++                };
++                step(w[ib].q2[0], b0);
++                step(w[ib].q2[1], b1);
++                step(w[ib].q2[2], b2);
++                step(w[ib].q2[3], b3);
++            }
++            sum0 = _mm256_fmadd_ps(b0, _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[0])), sum0);
++            sum1 = _mm256_fmadd_ps(b1, _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[1])), sum1);
++            sum2 = _mm256_fmadd_ps(b2, _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[2])), sum2);
++            sum3 = _mm256_fmadd_ps(b3, _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[3])), sum3);
++        }
++        const int64_t r = q * 4;
++        dp0[r + 0] = ts_ptq_rp_hsum8_ps(sum0);
++        dp0[r + 1] = ts_ptq_rp_hsum8_ps(sum1);
++        dp0[r + 2] = ts_ptq_rp_hsum8_ps(sum2);
++        dp0[r + 3] = ts_ptq_rp_hsum8_ps(sum3);
++    }
++}
++
++template <int NT>
++static inline void ts_ptq1_2b_x4_nt_ktiled_avx2(
++        const block_ts_ptq1_2b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * const * x_ptrs,
++        float * const * dst_ptrs,
++        int64_t n_rows) {
++    constexpr int64_t KB = 4;
++    constexpr int64_t RB = 32;
++    alignas(64) float  x_pack[KB * 128 * NT];
++    alignas(64) __m256 r_sum[RB][NT];
++    const __m256  lut_t = _mm256_setr_ps(-1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
++    const __m256i m3    = _mm256_set1_epi32(3);
++
++    for (int64_t rs = 0; rs < n_rows; rs += RB) {
++        const int64_t rn = (rs + RB <= n_rows) ? RB : (n_rows - rs);
++        for (int64_t r = 0; r < rn; ++r) {
++            for (int j = 0; j < NT; ++j) r_sum[r][j] = _mm256_setzero_ps();
++        }
++        for (int64_t ib0 = 0; ib0 < nb; ib0 += KB) {
++            const int64_t ib1 = (ib0 + KB <= nb) ? (ib0 + KB) : nb;
++            float * xo = x_pack;
++            for (int64_t k = ib0 * 128; k < ib1 * 128; k += 8) {
++                for (int j = 0; j < NT; ++j) {
++                    _mm256_store_ps(xo, _mm256_loadu_ps(x_ptrs[j] + k));
++                    xo += 8;
++                }
++            }
++            for (int64_t r = 0; r < rn; r += 4) {
++                const block_ts_ptq1_2b_x4 * w = base + (size_t) ((rs + r) / 4) * (size_t) nb;
++                for (int pair = 0; pair < 4; pair += 2) {
++                    __m256 s0[NT], s1[NT];
++                    for (int j = 0; j < NT; ++j) {
++                        s0[j] = r_sum[r + pair + 0][j];
++                        s1[j] = r_sum[r + pair + 1][j];
++                    }
++                    const float * xp = x_pack;
++                    for (int64_t ib = ib0; ib < ib1; ++ib) {
++                        __m256 b0[NT], b1[NT];
++                        for (int j = 0; j < NT; ++j) { b0[j] = _mm256_setzero_ps(); b1[j] = _mm256_setzero_ps(); }
++                        const uint8_t * q0 = w[ib].q2[pair + 0];
++                        const uint8_t * q1 = w[ib].q2[pair + 1];
++                        for (int g = 0; g < 4; ++g) {
++                            const __m256i v0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (q0 + g * 8)));
++                            const __m256i v1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (q1 + g * 8)));
++                            auto sub = [&](__m256i idx0, __m256i idx1) {
++                                const __m256 w0 = _mm256_permutevar8x32_ps(lut_t, idx0);
++                                const __m256 w1 = _mm256_permutevar8x32_ps(lut_t, idx1);
++                                for (int j = 0; j < NT; ++j) {
++                                    const __m256 xv = _mm256_load_ps(xp + j * 8);
++                                    b0[j] = _mm256_fmadd_ps(w0, xv, b0[j]);
++                                    b1[j] = _mm256_fmadd_ps(w1, xv, b1[j]);
++                                }
++                                xp += NT * 8;
++                            };
++                            sub(_mm256_and_si256(v0, m3), _mm256_and_si256(v1, m3));
++                            sub(_mm256_and_si256(_mm256_srli_epi32(v0, 2), m3), _mm256_and_si256(_mm256_srli_epi32(v1, 2), m3));
++                            sub(_mm256_and_si256(_mm256_srli_epi32(v0, 4), m3), _mm256_and_si256(_mm256_srli_epi32(v1, 4), m3));
++                            sub(_mm256_srli_epi32(v0, 6), _mm256_srli_epi32(v1, 6));
++                        }
++                        const __m256 vd0 = _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[pair + 0]));
++                        const __m256 vd1 = _mm256_set1_ps(ts_ptq_rp_fp16_to_fp32(w[ib].d[pair + 1]));
++                        for (int j = 0; j < NT; ++j) {
++                            s0[j] = _mm256_fmadd_ps(b0[j], vd0, s0[j]);
++                            s1[j] = _mm256_fmadd_ps(b1[j], vd1, s1[j]);
++                        }
++                    }
++                    for (int j = 0; j < NT; ++j) {
++                        r_sum[r + pair + 0][j] = s0[j];
++                        r_sum[r + pair + 1][j] = s1[j];
++                    }
++                }
++            }
++        }
++        for (int64_t r = 0; r < rn; ++r) {
++            for (int j = 0; j < NT; ++j) dst_ptrs[j][rs + r] = ts_ptq_rp_hsum8_ps(r_sum[r][j]);
++        }
++    }
++}
++
++static inline void ts_ptq1_2b_x4_nt_avx2(
++        const block_ts_ptq1_2b_x4 * GGML_RESTRICT base,
++        int64_t nb,
++        const float * const * x_ptrs,
++        float * const * dst_ptrs,
++        int nt,
++        int64_t n_rows) {
++    switch (nt) {
++        case 1: ts_ptq1_2b_x4_m1_avx2(base, nb, x_ptrs[0], dst_ptrs[0], n_rows); break;
++        case 2: ts_ptq1_2b_x4_nt_ktiled_avx2<2>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 3: ts_ptq1_2b_x4_nt_ktiled_avx2<3>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 4: ts_ptq1_2b_x4_nt_ktiled_avx2<4>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 5: ts_ptq1_2b_x4_nt_ktiled_avx2<5>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        case 6: ts_ptq1_2b_x4_nt_ktiled_avx2<6>(base, nb, x_ptrs, dst_ptrs, n_rows); break;
++        default: break;
++    }
++}
++
++#endif // AVX2 + FMA + F16C
+diff --git a/ggml/src/ggml-cpu/ts_reglut.h b/ggml/src/ggml-cpu/ts_reglut.h
+index 23de3fd..b7733ee 100644
+--- a/ggml/src/ggml-cpu/ts_reglut.h
++++ b/ggml/src/ggml-cpu/ts_reglut.h
+@@ -87,6 +87,14 @@ static inline float ts_reglut_hsum8_ps(__m256 v) {
+     return _mm_cvtss_f32(s);
+ }
+ 
++static inline float ts_reglut_fp16_to_fp32(ggml_half h) {
++#if defined(__F16C__)
++    return _cvtsh_ss(h);
++#else
++    return GGML_CPU_FP16_TO_FP32(h);
++#endif
++}
++
+ static inline __m256i ts_reglut_u8_to_trit_u8_256(__m256i q) {
+     const __m256i one  = _mm256_set1_epi8(1);
+     const __m256i zero = _mm256_setzero_si256();
+@@ -648,7 +656,7 @@ static inline void ts_reglut_ptq_f32_w8_avx2(
+                     __m256 a = bacc1[r];
+                     a = _mm256_add_ps(a, T81[0][((uint32_t) blk->qs[24] * 81u) >> 8]);
+                     a = _mm256_add_ps(a, T81[1][((uint32_t) blk->qs[25] * 81u) >> 8]);
+-                    out[r] = _mm256_fmadd_ps(a, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(blk->d)), out[r]);
++                    out[r] = _mm256_fmadd_ps(a, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->d)), out[r]);
+                 }
+             } else {
+                 for (int64_t r = 0; r < rn; ++r) {
+@@ -659,8 +667,8 @@ static inline void ts_reglut_ptq_f32_w8_avx2(
+                     __m256 a2 = _mm256_add_ps(bacc2[r], _mm256_add_ps(
+                         T81[0][((uint32_t) blk->p2.qs[24] * 81u) >> 8],
+                         T81[1][((uint32_t) blk->p2.qs[25] * 81u) >> 8]));
+-                    __m256 o = _mm256_fmadd_ps(a1, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(blk->p1.d)), out[r]);
+-                    out[r]   = _mm256_fmadd_ps(a2, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(blk->p2.d)), o);
++                    __m256 o = _mm256_fmadd_ps(a1, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->p1.d)), out[r]);
++                    out[r]   = _mm256_fmadd_ps(a2, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->p2.d)), o);
+                 }
+             }
+         }
+@@ -673,6 +681,202 @@ static inline void ts_reglut_ptq_f32_w8_avx2(
+     }
+ }
+ 
++// 0-BIT-DIFF optimized RegLUT for TS_PTQ1_0 / TS_PTQ2_0 (RB=1024, contiguous blk_buf gather,
++// 2x8=16 token blk_buf reuse per ib, hardware F16C scale conversion).
++static inline void ts_reglut_ptq_f32_w8_multi_avx2(
++        const char * GGML_RESTRICT w_base,
++        size_t                     nb01,
++        int64_t                    K,
++        int                        n_planes,
++        const float * const *      x_ptrs_all,
++        float * const *            dst_ptrs_all,
++        int                        n_total,
++        int64_t                    r0,
++        int64_t                    r1) {
++    const int64_t nb = K / QK_TS_PTQ1_0;
++    enum { TS_RL_RB = 1024, TS_RL_MAX_C = 2 };
++    __m256 T[3][256];
++    __m256 T81[2][81];
++    __m256 out[TS_RL_MAX_C][TS_RL_RB];
++    __m256 bacc1[TS_RL_RB];
++    __m256 bacc2[TS_RL_RB];
++    block_ts_ptq2_0 blk2_buf[TS_RL_RB];
++    block_ts_ptq1_0 blk1_buf[TS_RL_RB];
++
++    for (int p0 = 0; p0 < n_total; p0 += TS_RL_MAX_C * 8) {
++        const int rem_tok = n_total - p0;
++        const int n_chunks = (rem_tok > 8) ? 2 : 1;
++        int nt_c[TS_RL_MAX_C];
++        for (int c = 0; c < n_chunks; ++c) {
++            const int r_c = rem_tok - c * 8;
++            nt_c[c] = (r_c < 8) ? r_c : 8;
++        }
++
++        for (int64_t rs = r0; rs < r1; rs += (int64_t) TS_RL_RB) {
++            const int64_t rn = (rs + (int64_t) TS_RL_RB <= r1) ? (int64_t) TS_RL_RB : (r1 - rs);
++            for (int c = 0; c < n_chunks; ++c) {
++                for (int64_t r = 0; r < rn; ++r) out[c][r] = _mm256_setzero_ps();
++            }
++
++            for (int64_t ib = 0; ib < nb; ++ib) {
++                if (n_planes == 1) {
++                    for (int64_t r = 0; r < rn; ++r) {
++                        if (r + 4 < rn) {
++                            _mm_prefetch(w_base + (size_t) (rs + r + 4) * nb01 + (size_t) ib * sizeof(block_ts_ptq1_0), _MM_HINT_T0);
++                        }
++                        blk1_buf[r] = ((const block_ts_ptq1_0 *) (w_base + (size_t) (rs + r) * nb01))[ib];
++                    }
++                } else {
++                    for (int64_t r = 0; r < rn; ++r) {
++                        if (r + 4 < rn) {
++                            _mm_prefetch(w_base + (size_t) (rs + r + 4) * nb01 + (size_t) ib * sizeof(block_ts_ptq2_0), _MM_HINT_T0);
++                        }
++                        blk2_buf[r] = ((const block_ts_ptq2_0 *) (w_base + (size_t) (rs + r) * nb01))[ib];
++                    }
++                }
++
++                const int base_k = (int) (ib * QK_TS_PTQ1_0);
++                for (int c = 0; c < n_chunks; ++c) {
++                    const float * const * x_ptrs = x_ptrs_all + p0 + c * 8;
++                    const int nt = nt_c[c];
++
++                    for (int st = 0; st < 8; ++st) {
++                        const int b0 = st * 3;
++                        for (int g = 0; g < 3; ++g) {
++                            const int b = b0 + g;
++                            const int off = (b < 16) ? b : (80 + (b - 16));
++                            const int str = (b < 16) ? 16 : 8;
++                            ts_reglut_build5_f32_w8_avx2(
++                                T[g],
++                                ts_load_w8_f32(x_ptrs, nt, base_k + off + 0 * str),
++                                ts_load_w8_f32(x_ptrs, nt, base_k + off + 1 * str),
++                                ts_load_w8_f32(x_ptrs, nt, base_k + off + 2 * str),
++                                ts_load_w8_f32(x_ptrs, nt, base_k + off + 3 * str),
++                                ts_load_w8_f32(x_ptrs, nt, base_k + off + 4 * str));
++                        }
++                        if (n_planes == 1) {
++                            int64_t r = 0;
++                            for (; r + 4 <= rn; r += 4) {
++                                const uint8_t * q0 = blk1_buf[r + 0].qs + b0;
++                                const uint8_t * q1 = blk1_buf[r + 1].qs + b0;
++                                const uint8_t * q2 = blk1_buf[r + 2].qs + b0;
++                                const uint8_t * q3 = blk1_buf[r + 3].qs + b0;
++                                __m256 a0 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 0];
++                                __m256 a1 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 1];
++                                __m256 a2 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 2];
++                                __m256 a3 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 3];
++                                a0 = _mm256_add_ps(a0, T[0][q0[0]]);
++                                a1 = _mm256_add_ps(a1, T[0][q1[0]]);
++                                a2 = _mm256_add_ps(a2, T[0][q2[0]]);
++                                a3 = _mm256_add_ps(a3, T[0][q3[0]]);
++                                a0 = _mm256_add_ps(a0, T[1][q0[1]]);
++                                a1 = _mm256_add_ps(a1, T[1][q1[1]]);
++                                a2 = _mm256_add_ps(a2, T[1][q2[1]]);
++                                a3 = _mm256_add_ps(a3, T[1][q3[1]]);
++                                a0 = _mm256_add_ps(a0, T[2][q0[2]]);
++                                a1 = _mm256_add_ps(a1, T[2][q1[2]]);
++                                a2 = _mm256_add_ps(a2, T[2][q2[2]]);
++                                a3 = _mm256_add_ps(a3, T[2][q3[2]]);
++                                bacc1[r + 0] = a0; bacc1[r + 1] = a1; bacc1[r + 2] = a2; bacc1[r + 3] = a3;
++                            }
++                            for (; r < rn; ++r) {
++                                const uint8_t * qs = blk1_buf[r].qs + b0;
++                                __m256 a = (st == 0) ? _mm256_setzero_ps() : bacc1[r];
++                                a = _mm256_add_ps(a, T[0][qs[0]]);
++                                a = _mm256_add_ps(a, T[1][qs[1]]);
++                                a = _mm256_add_ps(a, T[2][qs[2]]);
++                                bacc1[r] = a;
++                            }
++                        } else {
++                            int64_t r = 0;
++                            for (; r + 4 <= rn; r += 4) {
++                                const uint8_t * q10 = blk2_buf[r + 0].p1.qs + b0, * q20 = blk2_buf[r + 0].p2.qs + b0;
++                                const uint8_t * q11 = blk2_buf[r + 1].p1.qs + b0, * q21 = blk2_buf[r + 1].p2.qs + b0;
++                                const uint8_t * q12 = blk2_buf[r + 2].p1.qs + b0, * q22 = blk2_buf[r + 2].p2.qs + b0;
++                                const uint8_t * q13 = blk2_buf[r + 3].p1.qs + b0, * q23 = blk2_buf[r + 3].p2.qs + b0;
++                                __m256 a10 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 0];
++                                __m256 a20 = (st == 0) ? _mm256_setzero_ps() : bacc2[r + 0];
++                                __m256 a11 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 1];
++                                __m256 a21 = (st == 0) ? _mm256_setzero_ps() : bacc2[r + 1];
++                                __m256 a12 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 2];
++                                __m256 a22 = (st == 0) ? _mm256_setzero_ps() : bacc2[r + 2];
++                                __m256 a13 = (st == 0) ? _mm256_setzero_ps() : bacc1[r + 3];
++                                __m256 a23 = (st == 0) ? _mm256_setzero_ps() : bacc2[r + 3];
++                                a10 = _mm256_add_ps(a10, T[0][q10[0]]); a20 = _mm256_add_ps(a20, T[0][q20[0]]);
++                                a11 = _mm256_add_ps(a11, T[0][q11[0]]); a21 = _mm256_add_ps(a21, T[0][q21[0]]);
++                                a12 = _mm256_add_ps(a12, T[0][q12[0]]); a22 = _mm256_add_ps(a22, T[0][q22[0]]);
++                                a13 = _mm256_add_ps(a13, T[0][q13[0]]); a23 = _mm256_add_ps(a23, T[0][q23[0]]);
++                                a10 = _mm256_add_ps(a10, T[1][q10[1]]); a20 = _mm256_add_ps(a20, T[1][q20[1]]);
++                                a11 = _mm256_add_ps(a11, T[1][q11[1]]); a21 = _mm256_add_ps(a21, T[1][q21[1]]);
++                                a12 = _mm256_add_ps(a12, T[1][q12[1]]); a22 = _mm256_add_ps(a22, T[1][q22[1]]);
++                                a13 = _mm256_add_ps(a13, T[1][q13[1]]); a23 = _mm256_add_ps(a23, T[1][q23[1]]);
++                                a10 = _mm256_add_ps(a10, T[2][q10[2]]); a20 = _mm256_add_ps(a20, T[2][q20[2]]);
++                                a11 = _mm256_add_ps(a11, T[2][q11[2]]); a21 = _mm256_add_ps(a21, T[2][q21[2]]);
++                                a12 = _mm256_add_ps(a12, T[2][q12[2]]); a22 = _mm256_add_ps(a22, T[2][q22[2]]);
++                                a13 = _mm256_add_ps(a13, T[2][q13[2]]); a23 = _mm256_add_ps(a23, T[2][q23[2]]);
++                                bacc1[r + 0] = a10; bacc2[r + 0] = a20;
++                                bacc1[r + 1] = a11; bacc2[r + 1] = a21;
++                                bacc1[r + 2] = a12; bacc2[r + 2] = a22;
++                                bacc1[r + 3] = a13; bacc2[r + 3] = a23;
++                            }
++                            for (; r < rn; ++r) {
++                                const uint8_t * q1 = blk2_buf[r].p1.qs + b0, * q2 = blk2_buf[r].p2.qs + b0;
++                                __m256 a1 = (st == 0) ? _mm256_setzero_ps() : bacc1[r];
++                                __m256 a2 = (st == 0) ? _mm256_setzero_ps() : bacc2[r];
++                                a1 = _mm256_add_ps(a1, T[0][q1[0]]); a2 = _mm256_add_ps(a2, T[0][q2[0]]);
++                                a1 = _mm256_add_ps(a1, T[1][q1[1]]); a2 = _mm256_add_ps(a2, T[1][q2[1]]);
++                                a1 = _mm256_add_ps(a1, T[2][q1[2]]); a2 = _mm256_add_ps(a2, T[2][q2[2]]);
++                                bacc1[r] = a1; bacc2[r] = a2;
++                            }
++                        }
++                    }
++
++                    for (int g = 0; g < 2; ++g) {
++                        const int off = 120 + g;
++                        ts_reglut_build4_f32_w8_avx2(
++                            T81[g],
++                            ts_load_w8_f32(x_ptrs, nt, base_k + off + 0),
++                            ts_load_w8_f32(x_ptrs, nt, base_k + off + 2),
++                            ts_load_w8_f32(x_ptrs, nt, base_k + off + 4),
++                            ts_load_w8_f32(x_ptrs, nt, base_k + off + 6));
++                    }
++                    if (n_planes == 1) {
++                        for (int64_t r = 0; r < rn; ++r) {
++                            const block_ts_ptq1_0 * blk = &blk1_buf[r];
++                            __m256 a = bacc1[r];
++                            a = _mm256_add_ps(a, T81[0][((uint32_t) blk->qs[24] * 81u) >> 8]);
++                            a = _mm256_add_ps(a, T81[1][((uint32_t) blk->qs[25] * 81u) >> 8]);
++                            out[c][r] = _mm256_fmadd_ps(a, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->d)), out[c][r]);
++                        }
++                    } else {
++                        for (int64_t r = 0; r < rn; ++r) {
++                            const block_ts_ptq2_0 * blk = &blk2_buf[r];
++                            __m256 a1 = _mm256_add_ps(bacc1[r], _mm256_add_ps(
++                                T81[0][((uint32_t) blk->p1.qs[24] * 81u) >> 8],
++                                T81[1][((uint32_t) blk->p1.qs[25] * 81u) >> 8]));
++                            __m256 a2 = _mm256_add_ps(bacc2[r], _mm256_add_ps(
++                                T81[0][((uint32_t) blk->p2.qs[24] * 81u) >> 8],
++                                T81[1][((uint32_t) blk->p2.qs[25] * 81u) >> 8]));
++                            __m256 o = _mm256_fmadd_ps(a1, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->p1.d)), out[c][r]);
++                            out[c][r] = _mm256_fmadd_ps(a2, _mm256_set1_ps(ts_reglut_fp16_to_fp32(blk->p2.d)), o);
++                        }
++                    }
++                }
++            }
++
++            for (int c = 0; c < n_chunks; ++c) {
++                float * const * dst_ptrs = dst_ptrs_all + p0 + c * 8;
++                const int nt = nt_c[c];
++                for (int64_t r = 0; r < rn; ++r) {
++                    float tmp[8];
++                    _mm256_storeu_ps(tmp, out[c][r]);
++                    for (int t = 0; t < nt; ++t) dst_ptrs[t][rs + r] = tmp[t];
++                }
++            }
++        }
++    }
++}
++
+ // Direct-Byte FP32 RegLUT for TS_TQ2_0, W=8 (__m256), RB=512 rows per build!
+ static inline void ts_reglut_tq2_f32_w8_avx2(
+         const char * GGML_RESTRICT w_base,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e63c897..313cc6f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1998,7 +1998,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             const char * e = std::getenv("TRITSPEED_STAGE_PROFILE_COARSE");
+             return (e != nullptr && std::atoi(e) != 0);
+         }();
++        static const bool s_ops_detail = []() {
++            const char * e = std::getenv("TRITSPEED_STAGE_PROFILE_OPS");
++            return (e != nullptr && std::atoi(e) != 0);
++        }();
+         ts_stage_prof.coarse_mode = s_coarse;
++        ts_stage_prof.ops_detail  = s_ops_detail;
+         ts_stage_prof.cur_bucket  = is_prompt_step ? &ts_stage_prof.prompt : &ts_stage_prof.gen;
+         ts_stage_prof.cur_bucket->calls  += 1;
+         ts_stage_prof.cur_bucket->tokens += (uint64_t) ubatch.n_tokens;
+@@ -5566,6 +5571,37 @@ bool llama_context::ts_stage_eval_cb(struct ggml_tensor * t, bool ask, void * us
+     auto & b = *ctx->ts_stage_prof.cur_bucket;
+     ctx->ts_stage_prof.cur_graph_op_sum_ns += dt;
+ 
++    if (ctx->ts_stage_prof.ops_detail) {
++        char kbuf[256];
++        const char * op_s = ggml_op_name(t->op);
++        const char * s0_t = (t->src[0] != nullptr) ? ggml_type_name(t->src[0]->type) : "-";
++        const char * s0_b = (t->src[0] != nullptr && t->src[0]->buffer != nullptr) ? ggml_backend_buffer_name(t->src[0]->buffer) : "-";
++        int64_t s0_n0 = (t->src[0] != nullptr) ? t->src[0]->ne[0] : 0;
++        int64_t s0_n1 = (t->src[0] != nullptr) ? t->src[0]->ne[1] : 0;
++        int64_t s0_n2 = (t->src[0] != nullptr) ? t->src[0]->ne[2] : 0;
++        // Strip layer digit prefix/suffix so ops across 40 layers aggregate cleanly
++        char nshort[48] = "-";
++        if (nm != nullptr && nm[0] != '\0') {
++            int j = 0;
++            for (int i = 0; nm[i] != '\0' && j < 44; ++i) {
++                if (nm[i] == '-' && nm[i + 1] >= '0' && nm[i + 1] <= '9') {
++                    nshort[j++] = '-'; nshort[j++] = 'L';
++                    while (nm[i + 1] >= '0' && nm[i + 1] <= '9') ++i;
++                } else {
++                    nshort[j++] = nm[i];
++                }
++            }
++            nshort[j] = '\0';
++        }
++        std::snprintf(kbuf, sizeof(kbuf), "%s | %s | %s(%s) [%lldx%lldx%lld] -> [%lldx%lld]",
++            op_s, nshort, s0_t, s0_b,
++            (long long) s0_n0, (long long) s0_n1, (long long) s0_n2,
++            (long long) t->ne[0], (long long) t->ne[1]);
++        auto & st = b.op_stats[kbuf];
++        st.ns += dt;
++        st.count += 1;
++    }
++
+     if (has_any("ffn_moe_exp_map_dyn") || has_any("exp_map_dyn")) {
+         b.upload_ns += dt;
+         ++b.upload_ops;
+@@ -5677,6 +5713,21 @@ void llama_context::perf_print_ts_stage_profile() const {
+             (double) b.oth_indexer_ns   * 1e-6 * inv_toks,
+             (double) b.oth_norm_elem_ns * 1e-6 * inv_toks,
+             (double) b.oth_misc_ns      * 1e-6 * inv_toks);
++        if (!b.op_stats.empty()) {
++            std::vector<std::pair<std::string, ts_stage_bucket::op_stat>> rows(b.op_stats.begin(), b.op_stats.end());
++            std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & c) {
++                return a.second.ns > c.second.ns;
++            });
++            LLAMA_LOG_WARN("  --- TOP OPS [%s] (ms/tok | %% | calls/step | op | name | src0 -> dst) ---\n", label);
++            const size_t nshow = std::min<size_t>(rows.size(), 30u);
++            for (size_t i = 0; i < nshow; ++i) {
++                const double oms = (double) rows[i].second.ns * 1e-6;
++                LLAMA_LOG_WARN("    %2zu. %7.3f ms/tok (%5.1f%%) | %6.1f ops/call | %s\n",
++                    i + 1, oms * inv_toks, oms * inv_tot,
++                    (double) rows[i].second.count * inv_calls,
++                    rows[i].first.c_str());
++            }
++        }
+     };
+ 
+     LLAMA_LOG_WARN("ts_stage_profile: per-stage breakdown (mode=%s; set TRITSPEED_STAGE_PROFILE_COARSE=1 for ~9x fewer syncs, or use nvprof/nsys + --ts-direct-io-telemetry without --ts-stage-profile for zero-sync timings)\n",
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 8ff59fb..729aa6c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -15,6 +15,8 @@
+ #include <array>
+ #include <atomic>
+ #include <map>
++#include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ struct llama_model;
+@@ -572,6 +574,11 @@ private:
+         uint64_t head_ops         = 0;
+         uint64_t ngram_ops        = 0;
+         uint64_t other_ops        = 0;
++        struct op_stat {
++            uint64_t ns    = 0;
++            uint64_t count = 0;
++        };
++        std::unordered_map<std::string, op_stat> op_stats;
+     };
+ 
+     struct ts_stage_profile_state {
+@@ -582,6 +589,7 @@ private:
+         uint64_t cur_graph_op_sum_ns   = 0;
+         bool     had_first_eval        = false;
+         bool     coarse_mode           = false;
++        bool     ops_detail            = false;
+         mutable bool printed           = false;
+     };
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 53153a5..303e47b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -52,6 +52,7 @@
+ #include <numeric>
+ #include <regex>
+ #include <sstream>
++#include <thread>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+@@ -1681,6 +1682,25 @@ llama_model::~llama_model() {
+     for (auto * lora : loras) {
+         delete lora;
+     }
++#if defined(LLAMA_TS_HAVE_CPU_VEC_DOT) && LLAMA_TS_HAVE_CPU_VEC_DOT
++    {
++        std::vector<const ggml_tensor *> ptq_tensors;
++        for (const auto & layer : layers) {
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                const ggml_tensor * ts_pair[2] = { layer.ffn_gate_up_exps_ts[g], layer.ffn_down_exps_ts[g] };
++                for (int k = 0; k < 2; ++k) {
++                    const ggml_tensor * t = ts_pair[k];
++                    if (t && (t->type == GGML_TYPE_TS_PTQ2_0 || t->type == GGML_TYPE_TS_PTQ1_0)) {
++                        ptq_tensors.push_back(t);
++                    }
++                }
++            }
++        }
++        if (!ptq_tensors.empty()) {
++            ggml_cpu_ts_ptq_repack_unregister(ptq_tensors.data(), ptq_tensors.size());
++        }
++    }
++#endif
+ }
+ 
+ void llama_model_base::load_stats(llama_model_loader & ml) {
+@@ -5733,6 +5753,29 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+             vram_free_mb, vram_total_mb);
+     }
+ 
++    if (!no_alloc) {
++#if defined(LLAMA_TS_HAVE_CPU_VEC_DOT) && LLAMA_TS_HAVE_CPU_VEC_DOT
++        std::vector<const ggml_tensor *> host_ptq_tensors;
++        for (const auto & layer : layers) {
++            for (int g = 0; g < LLAMA_TS_GEAR_COUNT; ++g) {
++                const ggml_tensor * ts_pair[2] = { layer.ffn_gate_up_exps_ts[g], layer.ffn_down_exps_ts[g] };
++                for (int k = 0; k < 2; ++k) {
++                    const ggml_tensor * t = ts_pair[k];
++                    if (t && t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer) &&
++                        (t->type == GGML_TYPE_TS_PTQ2_0 || t->type == GGML_TYPE_TS_PTQ1_0)) {
++                        host_ptq_tensors.push_back(t);
++                    }
++                }
++            }
++        }
++        if (!host_ptq_tensors.empty()) {
++            const int hc = (int) std::thread::hardware_concurrency();
++            const int nth = std::max(1, std::min(6, hc > 1 ? hc / 2 : 1));
++            ggml_cpu_ts_ptq_repack_register(host_ptq_tensors.data(), host_ptq_tensors.size(), nth);
++        }
++#endif
++    }
++
+     LLAMA_LOG_INFO("%s: initialized TritSpeed v2 runtime across %zu active buffer type(s)\n",
+         __func__, active_bufts.size());
+ }
+-- 
+2.43.0
+
