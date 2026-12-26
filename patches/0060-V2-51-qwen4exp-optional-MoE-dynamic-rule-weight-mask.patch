@@ -1,0 +1,561 @@
+From 4561276eb6b211dace1dbe889f0940b9567ec6bd Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:08:51 -0500
+Subject: [PATCH] V2-51: qwen4exp: optional MoE dynamic rule weight mask and
+ output affine
+
+---
+ src/llama-arch.cpp          |  17 ++++
+ src/llama-arch.h            |  13 +++
+ src/llama-graph.cpp         | 161 ++++++++++++++++++++++++++++++++++++
+ src/llama-graph.h           |   6 ++
+ src/llama-hparams.h         |  20 +++++
+ src/llama-model.cpp         |  35 ++++++++
+ src/llama-model.h           |   6 ++
+ src/models/qwen4exp.cpp     | 107 ++++++++++++++++++++----
+ tests/test-tritspeed-v2.cpp |   4 +-
+ 9 files changed, 353 insertions(+), 16 deletions(-)
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 3b86ff3..9ea1590 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -394,6 +394,15 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_PLE_EOS_TOKEN_ID,                       "%s.ple.eos_token_id"                       },
+     { LLM_KV_PLE_IMAGE_TOKEN_ID,                     "%s.ple.image_token_id"                     },
+ 
++    { LLM_KV_MOE_RULE,                               "%s.moe_rule"                               },
++    { LLM_KV_MOE_RULE_RENORM,                        "%s.moe_rule.renorm"                        },
++    { LLM_KV_MOE_RULE_K_MIN,                         "%s.moe_rule.k_min"                         },
++    { LLM_KV_MOE_RULE_K_MAX,                         "%s.moe_rule.k_max"                         },
++    { LLM_KV_MOE_RULE_BASE_K,                        "%s.moe_rule.base_k"                        },
++    { LLM_KV_MOE_RULE_K,                             "%s.moe_rule.k"                             },
++    { LLM_KV_MOE_RULE_TAU,                           "%s.moe_rule.tau"                           },
++    { LLM_KV_MOE_RULE_TAU_ADD,                       "%s.moe_rule.tau_add"                       },
++
+     { LLM_KV_HASH_LAYER_COUNT,                       "%s.hash_layer_count"                       },
+ 
+     { LLM_KV_ROPE_DIMENSION_COUNT,           "%s.rope.dimension_count"                 },
+@@ -992,6 +1001,10 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_FFN_UP_EXPS_CORR_B,                     "blk.%d.ffn_up_exps.corr_b" },
+     { LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,                   "blk.%d.ffn_down_exps.corr_a" },
+     { LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,                   "blk.%d.ffn_down_exps.corr_b" },
++    { LLM_TENSOR_FFN_MOE_K,                              "blk.%d.ffn_moe_k" },
++    { LLM_TENSOR_FFN_MOE_TAU,                            "blk.%d.ffn_moe_tau" },
++    { LLM_TENSOR_FFN_MOE_DAMAGE,                         "blk.%d.ffn_moe_damage" },
++    { LLM_TENSOR_FFN_MOE_AFFINE,                         "blk.%d.ffn_moe_affine" },
+ };
+ 
+ // declare information about the model weight tensors:
+@@ -1457,6 +1470,10 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_UP_EXPS_CORR_B,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_MOE_K,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_MOE_TAU,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_MOE_DAMAGE,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_FFN_MOE_AFFINE,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+ };
+ 
+ LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 80cf877..9b70eea 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -398,6 +398,15 @@ enum llm_kv {
+     LLM_KV_PLE_EOS_TOKEN_ID,
+     LLM_KV_PLE_IMAGE_TOKEN_ID,
+ 
++    LLM_KV_MOE_RULE,
++    LLM_KV_MOE_RULE_RENORM,
++    LLM_KV_MOE_RULE_K_MIN,
++    LLM_KV_MOE_RULE_K_MAX,
++    LLM_KV_MOE_RULE_BASE_K,
++    LLM_KV_MOE_RULE_K,
++    LLM_KV_MOE_RULE_TAU,
++    LLM_KV_MOE_RULE_TAU_ADD,
++
+     LLM_KV_HASH_LAYER_COUNT,
+ 
+     LLM_KV_ROPE_DIMENSION_COUNT,
+@@ -996,6 +1005,10 @@ enum llm_tensor {
+     LLM_TENSOR_FFN_UP_EXPS_CORR_B,
+     LLM_TENSOR_FFN_DOWN_EXPS_CORR_A,
+     LLM_TENSOR_FFN_DOWN_EXPS_CORR_B,
++    LLM_TENSOR_FFN_MOE_K,
++    LLM_TENSOR_FFN_MOE_TAU,
++    LLM_TENSOR_FFN_MOE_DAMAGE,
++    LLM_TENSOR_FFN_MOE_AFFINE,
+ };
+ 
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9deb5e7..fb392bc 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2590,6 +2590,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     if (norm_w) {
++        if (arch == LLM_ARCH_QWEN4EXP && hparams.moe_rule != LLAMA_MOE_RULE_NONE && selected_experts_in == nullptr) {
++            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
++            weights = build_moe_rule_mask(weights, selected_experts, il);
++            cb(weights, "ffn_moe_weights_norm", il);
++            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++        } else {
+         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+ 
+         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+@@ -2625,6 +2631,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(weights, "ffn_moe_weights_norm", il);
+ 
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++        }
+     }
+     if (w_scale != 0.0f && w_scale != 1.0f) {
+         weights = ggml_scale(ctx0, weights, w_scale);
+@@ -4006,6 +4013,160 @@ ggml_tensor * llm_graph_context::build_moe_keep_mask(ggml_tensor * scores, ggml_
+         : ggml_cont(ctx0, ggml_transpose(ctx0, masked_tr)); // [n_orig, n_tok]
+ }
+ 
++ggml_tensor * llm_graph_context::build_moe_rule_mask(
++        ggml_tensor * weights_2d,
++        ggml_tensor * selected_experts,
++                int   il) const {
++    GGML_ASSERT(weights_2d != nullptr && ggml_n_dims(weights_2d) <= 2);
++    const int64_t K      = weights_2d->ne[0];
++    const int64_t n_tok  = weights_2d->ne[1];
++    const auto    rule   = hparams.moe_rule;
++    const bool    renorm = hparams.moe_rule_renorm;
++
++    const int64_t raw_k_min = (il >= 0 && il < LLAMA_MAX_LAYERS && hparams.moe_rule_k_min_arr[il] > 0)
++        ? (int64_t) hparams.moe_rule_k_min_arr[il] : 1;
++    const int64_t raw_k_max = (il >= 0 && il < LLAMA_MAX_LAYERS && hparams.moe_rule_k_max_arr[il] > 0)
++        ? (int64_t) hparams.moe_rule_k_max_arr[il] : K;
++    const int64_t k_min = std::max<int64_t>(1, std::min<int64_t>(raw_k_min, K));
++    const int64_t k_max = std::max<int64_t>(k_min, std::min<int64_t>(raw_k_max, K));
++    const int64_t base_k = std::max<int64_t>(1, std::min<int64_t>((int64_t) hparams.moe_rule_base_k, K));
++    const int64_t k_l = (il >= 0 && il < LLAMA_MAX_LAYERS && hparams.moe_rule_k_arr[il] > 0)
++        ? std::max<int64_t>(1, std::min<int64_t>((int64_t) hparams.moe_rule_k_arr[il], K))
++        : k_max;
++    const float tau     = (il >= 0 && il < LLAMA_MAX_LAYERS) ? hparams.moe_rule_tau_arr[il]     : 0.0f;
++    const float tau_add = (il >= 0 && il < LLAMA_MAX_LAYERS) ? hparams.moe_rule_tau_add_arr[il] : 2.0f;
++
++    // Constant slot index [0, 1, ..., K-1] and static [k_min, k_max] bound masks
++    ggml_tensor * slot_idx = ggml_arange(ctx0, 0.0f, (float) K, 1.0f); // [K]
++    ggml_tensor * min_mask = ggml_step(ctx0, ggml_scale_bias(ctx0, slot_idx, -1.0f, (float) k_min - 0.5f)); // 1 iff slot < k_min
++    ggml_tensor * max_mask = ggml_step(ctx0, ggml_scale_bias(ctx0, slot_idx, -1.0f, (float) k_max - 0.5f)); // 1 iff slot < k_max
++
++    auto apply_bounds = [&](ggml_tensor * m) -> ggml_tensor * {
++        m = ggml_clamp(ctx0, ggml_add(ctx0, m, min_mask), 0.0f, 1.0f);
++        return ggml_mul(ctx0, m, max_mask);
++    };
++
++    ggml_tensor * mask = nullptr;
++    switch (rule) {
++        case LLAMA_MOE_RULE_FIXED_K: {
++            mask = ggml_step(ctx0, ggml_scale_bias(ctx0, slot_idx, -1.0f, (float) k_l - 0.5f)); // [K]
++        } break;
++
++        case LLAMA_MOE_RULE_TOP_P:
++        case LLAMA_MOE_RULE_TOP_P_RAW: {
++            if (tau >= 1.0f) {
++                mask = max_mask;
++            } else {
++                ggml_tensor * w_cap = (k_max < K) ? ggml_mul(ctx0, weights_2d, max_mask) : weights_2d;
++                ggml_tensor * w_rel = w_cap;
++                if (rule == LLAMA_MOE_RULE_TOP_P) {
++                    ggml_tensor * w_sum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, w_cap), 6.103515625e-5f, INFINITY);
++                    w_rel = ggml_div(ctx0, w_cap, w_sum);
++                }
++                ggml_tensor * cum      = ggml_cumsum(ctx0, w_rel);          // [K, n_tok]
++                ggml_tensor * cum_prev = ggml_sub(ctx0, cum, w_rel);        // [K, n_tok]
++                // keep iff cum_prev < tau  <=>  tau - cum_prev > 0
++                ggml_tensor * m_raw    = ggml_step(ctx0, ggml_scale_bias(ctx0, cum_prev, -1.0f, tau));
++                mask = apply_bounds(m_raw);
++            }
++        } break;
++
++        case LLAMA_MOE_RULE_RATIO: {
++            ggml_tensor * w0 = ggml_cont(ctx0, ggml_view_2d(ctx0, weights_2d, 1, n_tok, weights_2d->nb[1], 0)); // [1, n_tok]
++            ggml_tensor * drop_m = nullptr;
++            if (tau <= 0.0f) {
++                drop_m = ggml_fill(ctx0, weights_2d, 1.0f);
++            } else {
++                // keep iff w_i >= tau * w_0  <=>  (w_i - tau * w_0) + 1e-12 > 0
++                ggml_tensor * thresh = ggml_scale(ctx0, w0, tau);
++                drop_m = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, weights_2d, thresh), 1.0f, 1e-12f));
++            }
++            ggml_tensor * base_m = ggml_step(ctx0, ggml_scale_bias(ctx0, slot_idx, -1.0f, (float) base_k - 0.5f)); // 1 iff slot < base_k
++            ggml_tensor * m_comb = ggml_mul(ctx0, drop_m, base_m);
++            if (k_max > base_k && tau_add >= 0.0f && tau_add < 1.0f) {
++                ggml_tensor * w_bl = ggml_cont(ctx0, ggml_view_2d(
++                    ctx0, weights_2d, 1, n_tok, weights_2d->nb[1], (size_t)(base_k - 1) * weights_2d->nb[0]));
++                ggml_tensor * add_thresh = ggml_scale(ctx0, w_bl, tau_add);
++                // keep iff w_j > tau_add * w_{base_k - 1}
++                ggml_tensor * add_m = ggml_step(ctx0, ggml_sub(ctx0, weights_2d, add_thresh));
++                ggml_tensor * post_base_m = ggml_scale_bias(ctx0, base_m, -1.0f, 1.0f); // 1 iff slot >= base_k
++                m_comb = ggml_add(ctx0, m_comb, ggml_mul(ctx0, add_m, post_base_m));
++            }
++            mask = apply_bounds(m_comb);
++        } break;
++
++        case LLAMA_MOE_RULE_ELBOW: {
++            if (k_max <= 2 || tau >= 1.0f) {
++                mask = max_mask;
++            } else {
++                ggml_tensor * w0    = ggml_cont(ctx0, ggml_view_2d(ctx0, weights_2d, 1, n_tok, weights_2d->nb[1], 0));
++                ggml_tensor * w_end = ggml_cont(ctx0, ggml_view_2d(
++                    ctx0, weights_2d, 1, n_tok, weights_2d->nb[1], (size_t)(k_max - 1) * weights_2d->nb[0]));
++                ggml_tensor * span  = ggml_sub(ctx0, w_end, w0); // [1, n_tok]
++                ggml_tensor * span2 = ggml_repeat(ctx0, span, weights_2d);
++                ggml_tensor * frac  = ggml_scale(ctx0, slot_idx, 1.0f / float(k_max - 1)); // [K]
++                ggml_tensor * chord = ggml_add(ctx0, ggml_mul(ctx0, span2, frac), w0);     // [K, n_tok]
++                ggml_tensor * dist  = ggml_sub(ctx0, chord, weights_2d);                   // [K, n_tok]
++                if (k_max < K) {
++                    // Mask slots >= k_max to large negative so argmax only considers 0..k_max-1
++                    ggml_tensor * inv_max = ggml_scale_bias(ctx0, max_mask, 1.0f, -1.0f);  // 0 for <k_max, -1 for >=k_max
++                    dist = ggml_add(ctx0, dist, ggml_scale(ctx0, inv_max, 1e30f));
++                }
++                ggml_tensor * knee_i32 = ggml_argmax(ctx0, dist); // [n_tok] I32
++                ggml_tensor * knee_f32 = ggml_reshape_2d(ctx0, ggml_cast(ctx0, knee_i32, GGML_TYPE_F32), 1, n_tok);
++                ggml_tensor * knee_rep = ggml_repeat(ctx0, ggml_scale_bias(ctx0, knee_f32, 1.0f, 0.5f), weights_2d);
++                // keep iff slot <= knee  <=>  (knee + 0.5) - slot > 0
++                ggml_tensor * m_knee   = ggml_step(ctx0, ggml_sub(ctx0, knee_rep, slot_idx));
++                if (tau > 0.0f) {
++                    // Trigger pruning only when max_dist / (w0 - w_end + 1e-8) > tau
++                    ggml_tensor * dist_3d  = ggml_reshape_3d(ctx0, dist, 1, K, n_tok);
++                    ggml_tensor * knee_2d  = ggml_reshape_2d(ctx0, knee_i32, 1, n_tok);
++                    ggml_tensor * max_dist = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, dist_3d, knee_2d), 1, n_tok);
++                    ggml_tensor * span_pos = ggml_scale_bias(ctx0, ggml_sub(ctx0, w0, w_end), 1.0f, 1e-8f);
++                    ggml_tensor * trigger  = ggml_step(ctx0, ggml_sub(ctx0, max_dist, ggml_scale(ctx0, span_pos, tau))); // [1, n_tok]
++                    ggml_tensor * trig_2d  = ggml_repeat(ctx0, trigger, weights_2d);
++                    // keep = trigger * m_knee + (1 - trigger) * 1
++                    m_knee = ggml_add(ctx0, ggml_mul(ctx0, trig_2d, m_knee), ggml_scale_bias(ctx0, trig_2d, -1.0f, 1.0f));
++                }
++                mask = apply_bounds(m_knee);
++            }
++        } break;
++
++        case LLAMA_MOE_RULE_DAMAGE_DROP: {
++            ggml_tensor * dmg = (il >= 0 && (size_t) il < model.layers.size()) ? model.layers[il].ffn_moe_damage : nullptr;
++            if (dmg == nullptr || tau <= 0.0f) {
++                mask = max_mask;
++            } else {
++                ggml_tensor * exp_keep = (il >= 0 && (size_t) il < model.layers.size()) ? model.layers[il].ffn_exp_keep : nullptr;
++                if (exp_keep != nullptr && dmg->ne[0] != exp_keep->ne[0]) {
++                    dmg = build_moe_keep_gather(dmg, exp_keep);
++                }
++                ggml_tensor * dmg_2d   = ggml_reshape_2d(ctx0, dmg, 1, dmg->ne[0]);
++                ggml_tensor * sel_flat = ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), K * n_tok);
++                ggml_tensor * slot_dmg = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, dmg_2d, sel_flat), K, n_tok);
++                ggml_tensor * low_w    = ggml_step(ctx0, ggml_scale_bias(ctx0, weights_2d, -1.0f, tau));     // 1 iff w < tau
++                ggml_tensor * high_d   = ggml_step(ctx0, ggml_scale_bias(ctx0, slot_dmg, 1.0f, -0.5f));      // 1 iff dmg > 0.5
++                ggml_tensor * drop_m   = ggml_mul(ctx0, low_w, high_d);
++                ggml_tensor * keep_m   = ggml_scale_bias(ctx0, drop_m, -1.0f, 1.0f);                         // 1 - drop_m
++                mask = apply_bounds(keep_m);
++            }
++        } break;
++
++        default:
++            mask = ggml_fill(ctx0, weights_2d, 1.0f);
++            break;
++    }
++
++    ggml_tensor * masked_w = ggml_mul(ctx0, weights_2d, mask);
++    cb(masked_w, "ffn_moe_rule_weights_masked", il);
++    if (renorm) {
++        ggml_tensor * w_sum = ggml_sum_rows(ctx0, masked_w);
++        w_sum = ggml_clamp(ctx0, w_sum, 6.103515625e-5f, INFINITY);
++        masked_w = ggml_div(ctx0, masked_w, w_sum);
++    }
++    return masked_w;
++}
++
+ ggml_tensor * llm_graph_context::build_ts_sparse_corr(
+         ggml_tensor * x,
+         ggml_tensor * sel_ids,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 35173fa..b5c4096 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1397,6 +1397,12 @@ struct llm_graph_context {
+     ggml_tensor * build_moe_keep_gather(ggml_tensor * t, ggml_tensor * exp_keep) const;
+     ggml_tensor * build_moe_keep_mask(ggml_tensor * scores, ggml_tensor * exp_keep) const;
+ 
++    // Optional dynamic MoE rule weight mask + optional renorm (qwen4exp.moe_rule)
++    ggml_tensor * build_moe_rule_mask(
++            ggml_tensor * weights_2d,
++            ggml_tensor * selected_experts,
++                    int   il) const;
++
+     // TritSpeed v2 non-peel sparse per-expert low-rank/binary correction: scale * B(A x) over mapped slots (-1 skipped)
+     ggml_tensor * build_ts_sparse_corr(
+             ggml_tensor * x,
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index bc93fe5..103d7ba 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -21,6 +21,16 @@ enum llama_expert_gating_func_type {
+     LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS  = 4,
+ };
+ 
++enum llama_moe_rule_type {
++    LLAMA_MOE_RULE_NONE        = 0,
++    LLAMA_MOE_RULE_FIXED_K     = 1,
++    LLAMA_MOE_RULE_TOP_P       = 2,
++    LLAMA_MOE_RULE_TOP_P_RAW   = 3,
++    LLAMA_MOE_RULE_RATIO       = 4,
++    LLAMA_MOE_RULE_ELBOW       = 5,
++    LLAMA_MOE_RULE_DAMAGE_DROP = 6,
++};
++
+ enum llama_swa_type {
+     LLAMA_SWA_TYPE_NONE      = 0,
+     LLAMA_SWA_TYPE_STANDARD  = 1,
+@@ -419,6 +429,16 @@ struct llama_hparams {
+     // PLE conv history rows: (kernel - 1) * ngram_size; 0 without a PLE module
+     uint32_t ple_conv_state() const;
+ 
++    // Optional Qwen4Exp dynamic MoE rule mask parameters (all NONE / untouched when keys absent)
++    llama_moe_rule_type moe_rule        = LLAMA_MOE_RULE_NONE;
++    bool                moe_rule_renorm = true;
++    uint32_t            moe_rule_base_k = 8;
++    std::array<uint32_t, LLAMA_MAX_LAYERS> moe_rule_k_min_arr   = {};
++    std::array<uint32_t, LLAMA_MAX_LAYERS> moe_rule_k_max_arr   = {};
++    std::array<uint32_t, LLAMA_MAX_LAYERS> moe_rule_k_arr       = {};
++    std::array<float,    LLAMA_MAX_LAYERS> moe_rule_tau_arr     = {};
++    std::array<float,    LLAMA_MAX_LAYERS> moe_rule_tau_add_arr = {};
++
+     // qwen3vl deepstack
+     // When parsed from GGUF, this implies the first N layers consume the first
+     // N deepstack embeddings. Use deepstack_mapping_arr if you need a more
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 53153a5..de7e511 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4571,6 +4571,34 @@ void llama_model_base::load_tensors_tritspeed(bool no_alloc) {
+         ts.heretic = std::move(hpack);
+     }
+ 
++    // Optional per-layer MoE dynamic rule scalar/pair tensors (blk.N.ffn_moe_k, blk.N.ffn_moe_tau)
++    if (!no_alloc) {
++        for (size_t il = 0; il < layers.size() && il < LLAMA_MAX_LAYERS; ++il) {
++            if (ggml_tensor * tk = layers[il].ffn_moe_k) {
++                const int64_t n = tk->ne[0];
++                std::vector<int32_t> v((size_t) n, 0);
++                ggml_backend_tensor_get(tk, v.data(), 0, (size_t) n * sizeof(int32_t));
++                if (n == 1 && v[0] > 0) {
++                    hparams.moe_rule_k_arr[il] = (uint32_t) v[0];
++                } else if (n >= 2) {
++                    if (v[0] > 0) hparams.moe_rule_k_min_arr[il] = (uint32_t) v[0];
++                    if (v[1] > 0) hparams.moe_rule_k_max_arr[il] = (uint32_t) v[1];
++                }
++            }
++            if (ggml_tensor * tt = layers[il].ffn_moe_tau) {
++                const int64_t n = tt->ne[0];
++                std::vector<float> v((size_t) n, 0.0f);
++                ggml_backend_tensor_get(tt, v.data(), 0, (size_t) n * sizeof(float));
++                if (n >= 1) {
++                    hparams.moe_rule_tau_arr[il] = v[0];
++                }
++                if (n >= 2) {
++                    hparams.moe_rule_tau_add_arr[il] = v[1];
++                }
++            }
++        }
++    }
++
+     bool any_ts_layer = false;
+     for (const auto & layer : layers) {
+         if (layer.ffn_exp_map != nullptr || layer.ffn_exp_keep != nullptr || layer.ffn_exp_corr_map != nullptr) {
+@@ -5885,6 +5913,13 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+                 ne_adj[0] = n_kept;
+                 adjusted = true;
+             }
++        } else if (tn.tensor == LLM_TENSOR_FFN_MOE_DAMAGE) {
++            if (const ggml_tensor * meta = ml.get_tensor_meta(tn.str().c_str())) {
++                if (ne_adj.size() == 1 && ne_adj[0] == n_orig && meta->ne[0] == n_kept) {
++                    ne_adj[0] = n_kept;
++                    adjusted = true;
++                }
++            }
+         } else if (tn.tensor == LLM_TENSOR_FFN_GATE_INP || tn.tensor == LLM_TENSOR_FFN_EXP_PROBS_B) {
+             // Zero-runtime-gather path: if the GGUF already pre-sliced router/bias rows to E_kept, size directly to E_kept.
+             if (const ggml_tensor * meta = ml.get_tensor_meta(tn.str().c_str())) {
+diff --git a/src/llama-model.h b/src/llama-model.h
+index a0a2a44..1d7b70d 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -410,6 +410,12 @@ struct llama_layer {
+     // TritSpeed v2 optional per-layer kept expert IDs (I32 [E_kept]) for varying per-layer expert counts
+     struct ggml_tensor * ffn_exp_keep = nullptr;
+ 
++    // Optional dynamic MoE rule mask & per-layer output affine (Spec §6)
++    struct ggml_tensor * ffn_moe_k      = nullptr; // I32 [1] or [2]
++    struct ggml_tensor * ffn_moe_tau    = nullptr; // F32 [1] or [2]
++    struct ggml_tensor * ffn_moe_damage = nullptr; // F32 [E_layer] (>0.5 high-damage indicator)
++    struct ggml_tensor * ffn_moe_affine = nullptr; // F32 [n_embd, 2] (row 0 = scale, row 1 = bias)
++
+     // TritSpeed v2 non-peel sparse per-expert corrections (arbitrary subsets & Q1_0/F16/Q8_0 factors)
+     struct ggml_tensor * ffn_exp_corr_map         = nullptr; // I16 [E_layer, 2]
+     struct ggml_tensor * ffn_exp_corr_gu_i32      = nullptr; // I32 [1, E_layer] slot id or -1
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 2e993ab..674a49d 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -877,6 +877,43 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+         }
+     }
+ 
++    // Optional dynamic MoE rule parameters (qwen4exp.moe_rule*); absent -> LLAMA_MOE_RULE_NONE (byte-identical)
++    {
++        std::string rule_str;
++        ml.get_key(LLM_KV_MOE_RULE, rule_str, false);
++        if (rule_str.empty() || rule_str == "none") {
++            hparams.moe_rule = LLAMA_MOE_RULE_NONE;
++        } else if (rule_str == "fixed_k") {
++            hparams.moe_rule = LLAMA_MOE_RULE_FIXED_K;
++        } else if (rule_str == "top_p") {
++            hparams.moe_rule = LLAMA_MOE_RULE_TOP_P;
++        } else if (rule_str == "top_p_raw") {
++            hparams.moe_rule = LLAMA_MOE_RULE_TOP_P_RAW;
++        } else if (rule_str == "ratio") {
++            hparams.moe_rule = LLAMA_MOE_RULE_RATIO;
++        } else if (rule_str == "elbow") {
++            hparams.moe_rule = LLAMA_MOE_RULE_ELBOW;
++        } else if (rule_str == "damage_drop") {
++            hparams.moe_rule = LLAMA_MOE_RULE_DAMAGE_DROP;
++        } else {
++            throw std::runtime_error(format("unknown %s '%s'", ml.llm_kv(LLM_KV_MOE_RULE).c_str(), rule_str.c_str()));
++        }
++        hparams.moe_rule_renorm = true;
++        hparams.moe_rule_base_k = 8;
++        hparams.moe_rule_k_min_arr.fill(1);
++        hparams.moe_rule_k_max_arr.fill(0);
++        hparams.moe_rule_k_arr.fill(0);
++        hparams.moe_rule_tau_arr.fill(0.0f);
++        hparams.moe_rule_tau_add_arr.fill(2.0f);
++        ml.get_key(LLM_KV_MOE_RULE_RENORM, hparams.moe_rule_renorm, false);
++        ml.get_key(LLM_KV_MOE_RULE_BASE_K, hparams.moe_rule_base_k, false);
++        ml.get_key_or_arr(LLM_KV_MOE_RULE_K_MIN,   hparams.moe_rule_k_min_arr,   hparams.n_layer_all, false);
++        ml.get_key_or_arr(LLM_KV_MOE_RULE_K_MAX,   hparams.moe_rule_k_max_arr,   hparams.n_layer_all, false);
++        ml.get_key_or_arr(LLM_KV_MOE_RULE_K,       hparams.moe_rule_k_arr,       hparams.n_layer_all, false);
++        ml.get_key_or_arr(LLM_KV_MOE_RULE_TAU,     hparams.moe_rule_tau_arr,     hparams.n_layer_all, false);
++        ml.get_key_or_arr(LLM_KV_MOE_RULE_TAU_ADD, hparams.moe_rule_tau_add_arr, hparams.n_layer_all, false);
++    }
++
+     switch (hparams.n_layer()) {
+         case 40: type = LLM_TYPE_35B_A3B; break;
+         case 48: type = LLM_TYPE_A3B; break;
+@@ -1102,6 +1139,33 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
+         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
++
++        // Optional dynamic MoE rule tensors & per-layer output affine (absent -> nullptr, byte-identical)
++        {
++            const int opt_flags = flags | TENSOR_NOT_REQUIRED;
++            const auto tn_mk = tn(LLM_TENSOR_FFN_MOE_K, il);
++            if (const auto * wk = ml.get_weight(tn_mk.str().c_str())) {
++                if (wk->tensor->type != GGML_TYPE_I32 || wk->tensor->ne[0] < 1 || wk->tensor->ne[0] > 2 || wk->tensor->ne[1] != 1) {
++                    throw std::runtime_error(format("%s must be 1D I32 [1] or [2]", tn_mk.str().c_str()));
++                }
++                layer.ffn_moe_k = create_tensor(tn_mk, { wk->tensor->ne[0] }, opt_flags);
++            }
++            const auto tn_mt = tn(LLM_TENSOR_FFN_MOE_TAU, il);
++            if (const auto * wt = ml.get_weight(tn_mt.str().c_str())) {
++                if (wt->tensor->type != GGML_TYPE_F32 || wt->tensor->ne[0] < 1 || wt->tensor->ne[0] > 2 || wt->tensor->ne[1] != 1) {
++                    throw std::runtime_error(format("%s must be 1D F32 [1] or [2]", tn_mt.str().c_str()));
++                }
++                layer.ffn_moe_tau = create_tensor(tn_mt, { wt->tensor->ne[0] }, opt_flags);
++            }
++            layer.ffn_moe_damage = create_tensor(tn(LLM_TENSOR_FFN_MOE_DAMAGE, il), { n_expert }, opt_flags);
++            if (layer.ffn_moe_damage && layer.ffn_moe_damage->type != GGML_TYPE_F32) {
++                throw std::runtime_error(format("%s must be F32", layer.ffn_moe_damage->name));
++            }
++            layer.ffn_moe_affine = create_tensor(tn(LLM_TENSOR_FFN_MOE_AFFINE, il), { n_embd, 2 }, opt_flags);
++            if (layer.ffn_moe_affine && layer.ffn_moe_affine->type != GGML_TYPE_F32) {
++                throw std::runtime_error(format("%s must be F32", layer.ffn_moe_affine->name));
++            }
++        }
+     };
+ 
+     for (int il = 0; il < n_layer; ++il) {
+@@ -2246,23 +2310,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         ggml_tensor * weights = ggml_get_rows(ctx0, probs_3d, selected_experts); // [1, n_expert_used, n_tokens]
+         cb(weights, "ffn_moe_weights", il);
+ 
+-        // Normalize top-K weights (exact match to build_moe_ffn norm_w=true)
++        // Normalize top-K weights (exact match to build_moe_ffn norm_w=true), or apply optional MoE rule mask
+         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens_cur);
+-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
+-        // TRITSPEED_TOPK_NORM_K=K (K > n_expert_used, e.g. 8 when the expert count is overridden to 6): normalise the
+-        // kept weights by the sum of the top-K probabilities instead of the kept ones, clamped per layer to n_exp_eff
+-        // so pruned layers with fewer than K kept experts never assert in argsort_top_k.
+-        static const int topk_norm_k = [] { const char * e = getenv("TRITSPEED_TOPK_NORM_K"); return e ? atoi(e) : 0; }();
+-        const int k_norm_eff = std::min(topk_norm_k, (int) n_exp_eff);
+-        if (k_norm_eff > (int) n_expert_used) {
+-            ggml_tensor * sel_k = ggml_argsort_top_k(ctx0, probs, k_norm_eff);               // [K, n_tokens]
+-            ggml_tensor * w_k   = ggml_get_rows(ctx0, probs_3d, sel_k);                      // [1, K, n_tokens]
+-            w_k = ggml_reshape_2d(ctx0, w_k, k_norm_eff, n_tokens_cur);
+-            weights_sum = ggml_sum_rows(ctx0, w_k);
+-            cb(weights_sum, "ffn_moe_weights_sum_topk_norm", il);
++        if (hparams.moe_rule != LLAMA_MOE_RULE_NONE) {
++            weights = build_moe_rule_mask(weights, selected_experts, il);
++        } else {
++            ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
++            // TRITSPEED_TOPK_NORM_K=K (K > n_expert_used, e.g. 8 when the expert count is overridden to 6): normalise the
++            // kept weights by the sum of the top-K probabilities instead of the kept ones, clamped per layer to n_exp_eff
++            // so pruned layers with fewer than K kept experts never assert in argsort_top_k.
++            static const int topk_norm_k = [] { const char * e = getenv("TRITSPEED_TOPK_NORM_K"); return e ? atoi(e) : 0; }();
++            const int k_norm_eff = std::min(topk_norm_k, (int) n_exp_eff);
++            if (k_norm_eff > (int) n_expert_used) {
++                ggml_tensor * sel_k = ggml_argsort_top_k(ctx0, probs, k_norm_eff);               // [K, n_tokens]
++                ggml_tensor * w_k   = ggml_get_rows(ctx0, probs_3d, sel_k);                      // [1, K, n_tokens]
++                w_k = ggml_reshape_2d(ctx0, w_k, k_norm_eff, n_tokens_cur);
++                weights_sum = ggml_sum_rows(ctx0, w_k);
++                cb(weights_sum, "ffn_moe_weights_sum_topk_norm", il);
++            }
++            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
++            weights = ggml_div(ctx0, weights, weights_sum);
+         }
+-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
+-        weights = ggml_div(ctx0, weights, weights_sum);
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
+         if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+             weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
+@@ -2287,6 +2355,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         cb(moe_out, "ffn_moe_out", il);
+     }
+ 
++    // Optional per-layer MoE output affine (LDA scale fix: blk.N.ffn_moe_affine F32 [n_embd, 2])
++    if (model.layers[il].ffn_moe_affine != nullptr) {
++        ggml_tensor * aff       = model.layers[il].ffn_moe_affine;
++        ggml_tensor * aff_scale = ggml_view_1d(ctx0, aff, n_embd, 0);
++        ggml_tensor * aff_bias  = ggml_view_1d(ctx0, aff, n_embd, aff->nb[1]);
++        moe_out = ggml_add(ctx0, ggml_mul(ctx0, moe_out, aff_scale), aff_bias);
++        cb(moe_out, "ffn_moe_out_affine", il);
++    }
++
+     // shared experts, as in the Qwen3Next reference
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+         ggml_tensor * ffn_shexp =
+diff --git a/tests/test-tritspeed-v2.cpp b/tests/test-tritspeed-v2.cpp
+index 4896271..a2707c2 100644
+--- a/tests/test-tritspeed-v2.cpp
++++ b/tests/test-tritspeed-v2.cpp
+@@ -827,7 +827,9 @@ static bool ts_cb_eval_dump(struct ggml_tensor * t, bool ask, void * user_data)
+         name == "ffn_moe_swiglu-0" ||
+         name == "ffn_moe_rot_mid-0" ||
+         name == "ffn_moe_down-0" ||
+-        name == "ffn_moe_out-0";
++        name == "ffn_moe_weights_norm-0" ||
++        name == "ffn_moe_out-0" ||
++        name == "ffn_moe_out_affine-0";
+     auto save_tensor = [&](const std::string & fname, struct ggml_tensor * src) {
+         if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) return;
+         const size_t nb = ggml_nbytes(src);
+-- 
+2.56.0
+
