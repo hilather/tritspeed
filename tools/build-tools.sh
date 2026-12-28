@@ -19,3 +19,7 @@ echo "$bld/tritspeed/ts-pack-eval"
 g++ -O2 -std=c++17 -Wall -Wextra -Wno-deprecated-declarations -I"$src/include" -I"$src/ggml/include" "$here/ts_convert/llama-ts-capture.cpp" \
   -L"$bld/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$bld/bin" -o "$bld/tritspeed/llama-ts-capture"
 echo "$bld/tritspeed/llama-ts-capture"
+
+g++ -O2 -std=c++17 -Wall -Wextra -Wno-deprecated-declarations -I"$src/include" -I"$src/ggml/include" "$here/ts-decode-bench.cpp" \
+  -L"$bld/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$bld/bin" -o "$bld/tritspeed/ts-decode-bench"
+echo "$bld/tritspeed/ts-decode-bench"
