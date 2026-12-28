@@ -1,0 +1,628 @@
+From 771065370fc7adfdd89763a75d96295bb4dd2a5a Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:58:42 -0500
+Subject: [PATCH] V2-58: CUDA register-only Tensor Core kernel for 2..32-token
+ PTQ MoE batches (bit-exact)
+
+Batches of 2..32 tokens ran the 64x64 shared-memory Ozaki-3 kernel, although a decode step
+gives most experts one or two tokens. k_ts_moe_ptq_frag unpacks the packed trits straight
+into mma fragments (k order permuted per 128-weight block), 16 rows per warp, with no shared
+memory, no barriers and a whole 256-block of weight reads in flight. It serves gate_up and
+down. The fp32 fold order is that of the old kernel, so every output bit is the same.
+
+TRITSPEED_CUDA_PTQ_FRAG=N sets the largest batch on this path (default 32, 0 = off).
+Test 11 checks that outputs do not depend on the batch size.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ts-cuda.cu   | 443 +++++++++++++++++++++++++++++++-
+ tests/test-tritspeed-v2-gpu.cpp | 110 ++++++++
+ 2 files changed, 540 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ts-cuda.cu b/ggml/src/ggml-cuda/ts-cuda.cu
+index 14c52c2c4..b17bceefb 100644
+--- a/ggml/src/ggml-cuda/ts-cuda.cu
++++ b/ggml/src/ggml-cuda/ts-cuda.cu
+@@ -7863,6 +7863,398 @@ static __global__ void k_ts_moe_tq2_down_mma_nb_oz3(
+ #endif
+ }
+ 
++// ============================================================================
++// Small-batch PTQ expert matmul with register-only INT8 Tensor Core fragments (2..32 tokens)
++//   - The k order inside each 128-weight block follows the packed trits, so one packed word unpacks straight into
++//     mma A fragments: no shared memory, no barriers
++//   - Trits stay unsigned {0,1,2}: raw - sum(x) equals the signed dot product, exactly, in int32
++//   - The fp32 fold order (256-block, plane, 128-half) is the one of k_ts_moe_tq2_gate_up_mma_oz3<true>:
++//     bit-identical output. Weights are read in storage order (half, plane); plane 1 of half 0 waits in registers
++// ============================================================================
++
++struct alignas(16) ts_ptq_frag_meta {
++    float   s[4]; // Ozaki slice scales 0..2
++    int32_t n[4]; // sum of the 128 int8 values of slices 0..2
++};
++
++// Byte position inside the 128-weight block -> offset in the fragment order [thread 0..3][k word 0..7][byte 0..3]
++static __device__ __forceinline__ int ts_ptq_frag_pos(const int p) {
++    if (p < 80) {
++        return ((p >> 2) & 3) * 32 + (p >> 4) * 4 + (p & 3);
++    }
++    if (p < 120) {
++        const int q = p - 80;
++        const int n = q >> 3;
++        const int o = (q & 1) * 2;
++        return ((q >> 1) & 3) * 32 + (n < 3 ? (5 + n) * 4 : (2 + n) * 4 + 1) + o;
++    }
++    const int q = p - 120;
++    const int n = q >> 1;
++    return (((q & 1) << 1) | (n >> 1)) * 32 + 28 + ((n & 1) ? 3 : 1);
++}
++
++// Same quantization as k_ts_quantize_ozaki3_linear_128, stored in fragment order: q[v][half][slice][128], meta[v][half]
++__launch_bounds__(128, 8)
++static __global__ void k_ts_ptq_frag_quantize(
++        const float * __restrict__ x_in,
++        int8_t * __restrict__ oz_q,
++        ts_ptq_frag_meta * __restrict__ oz_m,
++        const int64_t nb,
++        const int64_t n_slots,
++        const int64_t total_blks,
++        const size_t  sx1,
++        const size_t  sx2) {
++    const int lane = (int)threadIdx.x;
++    const int64_t bg = (int64_t)blockIdx.x * 4 + (int64_t)threadIdx.y;
++    if (bg >= total_blks) return;
++
++    const int64_t v_idx = bg / nb;
++    const float * xb    = x_in + (size_t)(v_idx % n_slots) * sx1 + (size_t)(v_idx / n_slots) * sx2 + (size_t)(bg % nb) * 256;
++
++#pragma unroll
++    for (int half_idx = 0; half_idx < 2; ++half_idx) {
++        float vals[4];
++        float local_max = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            vals[k]   = xb[(half_idx * 4 + k) * 32 + lane];
++            local_max = fmaxf(local_max, fabsf(vals[k]));
++        }
++        const float amax = ts_warp_reduce_max_f32(local_max);
++        const bool  ok   = amax > 0.0f && isfinite(amax);
++
++        const float  s0   = ok ? (float)((double)amax / 127.0) : 0.0f;
++        const double d0   = (double)s0;
++        const double inv0 = (d0 > 0.0) ? (1.0 / d0) : 0.0;
++        const float  s1   = (float)(d0 * (1.0 / 250.0));
++        const double d1   = (double)s1;
++        const double inv1 = (d1 > 0.0) ? (1.0 / d1) : 0.0;
++        const float  s2   = (float)(d1 * (1.0 / 250.0));
++        const double d2   = (double)s2;
++        const double inv2 = (d2 > 0.0) ? (1.0 / d2) : 0.0;
++
++        int8_t * q = oz_q + (size_t)(bg * 2 + half_idx) * 384;
++        int32_t n0 = 0, n1 = 0, n2 = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            int q0 = 0, q1 = 0, q2 = 0;
++            if (ok) {
++                const double v  = (double)vals[k];
++                q0 = ts_round_clamp_s8(v * inv0);
++                const double r1 = v - (double)q0 * d0;
++                q1 = ts_round_clamp_s8(r1 * inv1);
++                const double r2 = r1 - (double)q1 * d1;
++                q2 = ts_round_clamp_s8(r2 * inv2);
++            }
++            const int o = ts_ptq_frag_pos(k * 32 + lane);
++            q[      o] = (int8_t)q0;
++            q[128 + o] = (int8_t)q1;
++            q[256 + o] = (int8_t)q2;
++            n0 += q0; n1 += q1; n2 += q2;
++        }
++        n0 = warp_reduce_sum(n0);
++        n1 = warp_reduce_sum(n1);
++        n2 = warp_reduce_sum(n2);
++        if (lane == 0) {
++            ts_ptq_frag_meta & m = oz_m[bg * 2 + half_idx];
++            *reinterpret_cast<float4 *>(m.s) = make_float4(s0, s1, s2, 0.0f);
++            *reinterpret_cast<int4   *>(m.n) = make_int4(n0, n1, n2, 0);
++        }
++    }
++}
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++static __device__ __forceinline__ void ts_mma_m16n8k32_u8s8(
++        int32_t (&d)[4], const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3, const uint32_t b0, const uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++// Next base-3 digit (0..2) of 4 packed bytes, split in even and odd bytes
++static __device__ __forceinline__ uint32_t ts_ptq_frag_digit(uint32_t & e, uint32_t & o) {
++    const uint32_t pe = e * 3u;
++    const uint32_t po = o * 3u;
++    e = pe & 0x00ff00ffu;
++    o = po & 0x00ff00ffu;
++    return ((pe >> 8) & 0x00030003u) | (po & 0x03000300u);
++}
++
++// The packed words of one row that thread t of 4 owns in a 128-weight block
++struct ts_ptq_frag_raw {
++    uint32_t w, h, tail;
++};
++
++static __device__ __forceinline__ ts_ptq_frag_raw ts_ptq_frag_load(const char * blk, const int t) {
++    ts_ptq_frag_raw r;
++    r.w    = *reinterpret_cast<const uint32_t *>(blk + 4 * t);
++    r.h    = *reinterpret_cast<const uint16_t *>(blk + 16 + 2 * t);
++    r.tail = *reinterpret_cast<const uint32_t *>(blk + 24);
++    return r;
++}
++
++// The 8 k words (32 trits) that thread t of 4 owns, returns the block scale
++static __device__ __forceinline__ float ts_ptq_frag_unpack(const ts_ptq_frag_raw & r, const int t, uint32_t (&k)[8]) {
++    const uint32_t w = r.w, h = r.h, tail = r.tail;
++
++    uint32_t e = w & 0x00ff00ffu;
++    uint32_t o = (w >> 8) & 0x00ff00ffu;
++#pragma unroll
++    for (int n = 0; n < 5; ++n) {
++        k[n] = ts_ptq_frag_digit(e, o);
++    }
++    e = (h & 0xffu) | ((h >> 8) << 16);
++    o = (e * 27u) & 0x00ff00ffu;
++    k[5] = ts_ptq_frag_digit(e, o);
++    k[6] = ts_ptq_frag_digit(e, o);
++    const uint32_t z = (((tail >> ((t >> 1) * 8)) & 0xffu) * ((t & 1) ? 9u : 1u)) & 0xffu;
++    o = z | (((z * 3u) & 0xffu) << 16);
++    k[7] = ts_ptq_frag_digit(e, o);
++
++    const uint16_t d = (uint16_t)(tail >> 16);
++    return __half2float(*reinterpret_cast<const half *>(&d));
++}
++
++// One warp: 16 rows x (8 * NG) tokens of one expert with NP planes
++template <int NG, int NP>
++static __device__ __forceinline__ void ts_ptq_frag_rows(
++        const char * w_rows, const size_t nb1, const int64_t nb128,
++        const int8_t * oz_q, const ts_ptq_frag_meta * oz_m,
++        const int32_t * tok, const int32_t * slot, const int m,
++        const int64_t x_per_tok, const int64_t x_per_slot,
++        float * dst, const size_t sd1, const size_t sd2) {
++    const int lane = (int)threadIdx.x;
++    const int g_id = lane >> 2;
++    const int t_id = lane & 3;
++
++    float   c[NG][4];
++    float   hold[NG][4]; // plane 1 of half 0, folded after plane 0 of half 1
++    float   hold_d[2] = { 0.0f, 0.0f };
++    int64_t vb[NG];    // x vector of this thread's B column, or -1
++    int64_t vs[NG][2]; // x vectors of this thread's two C columns, or -1
++#pragma unroll
++    for (int g = 0; g < NG; ++g) {
++        const int cb = g * 8 + g_id;
++        vb[g] = cb < m ? (int64_t)tok[cb] * x_per_tok + (int64_t)slot[cb] * x_per_slot : -1;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int cs = g * 8 + 2 * t_id + i;
++            vs[g][i] = cs < m ? (int64_t)tok[cs] * x_per_tok + (int64_t)slot[cs] * x_per_slot : -1;
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            c[g][i] = 0.0f;
++            hold[g][i] = 0.0f;
++        }
++    }
++
++    constexpr size_t blk_size = NP * sizeof(block_ts_ptq1_0);
++    const char * row0 = w_rows + (size_t)g_id * nb1;
++    const char * row1 = row0 + 8 * nb1;
++
++    ts_ptq_frag_raw raw[2][NP][2]; // both halves of a 256-block: more reads in flight per stall
++    for (int64_t ib = 0; ib < nb128; ib += 2) {
++#pragma unroll
++        for (int j = 0; j < 2 * NP; ++j) {
++            const size_t off = (size_t)ib * blk_size + (size_t)j * sizeof(block_ts_ptq1_0);
++            raw[j / NP][j % NP][0] = ts_ptq_frag_load(row0 + off, t_id);
++            raw[j / NP][j % NP][1] = ts_ptq_frag_load(row1 + off, t_id);
++        }
++#pragma unroll
++        for (int half_idx = 0; half_idx < 2; ++half_idx) {
++            uint4  b[NG][3][2];
++            float4 s[NG][2];
++            int4   n[NG][2];
++#pragma unroll
++            for (int g = 0; g < NG; ++g) {
++                const uint4 * q = reinterpret_cast<const uint4 *>(oz_q + (size_t)(vb[g] * nb128 + ib + half_idx) * 384 + 32 * t_id);
++#pragma unroll
++                for (int sl = 0; sl < 3; ++sl) {
++#pragma unroll
++                    for (int j = 0; j < 2; ++j) {
++                        b[g][sl][j] = vb[g] >= 0 ? q[sl * 8 + j] : make_uint4(0u, 0u, 0u, 0u);
++                    }
++                }
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    s[g][i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                    n[g][i] = make_int4(0, 0, 0, 0);
++                    if (vs[g][i] >= 0) {
++                        const ts_ptq_frag_meta * mt = oz_m + vs[g][i] * nb128 + ib + half_idx;
++                        s[g][i] = *reinterpret_cast<const float4 *>(mt->s);
++                        n[g][i] = *reinterpret_cast<const int4   *>(mt->n);
++                    }
++                }
++            }
++
++#pragma unroll
++            for (int pl = 0; pl < NP; ++pl) {
++                uint32_t k0[8], k1[8];
++                const float dr0 = ts_ptq_frag_unpack(raw[half_idx][pl][0], t_id, k0);
++                const float dr1 = ts_ptq_frag_unpack(raw[half_idx][pl][1], t_id, k1);
++                const bool  is_held = pl == 1 && half_idx == 0;
++
++#pragma unroll
++                for (int g = 0; g < NG; ++g) {
++                    float f[4]; // sum of the three slices, small to large
++#define TS_PTQ_FRAG_SLICE(SL, F, FOLD) do { \
++                        int32_t p[4] = { -n[g][0].F, -n[g][1].F, -n[g][0].F, -n[g][1].F }; \
++                        ts_mma_m16n8k32_u8s8(p, k0[0], k1[0], k0[1], k1[1], b[g][SL][0].x, b[g][SL][0].y); \
++                        ts_mma_m16n8k32_u8s8(p, k0[2], k1[2], k0[3], k1[3], b[g][SL][0].z, b[g][SL][0].w); \
++                        ts_mma_m16n8k32_u8s8(p, k0[4], k1[4], k0[5], k1[5], b[g][SL][1].x, b[g][SL][1].y); \
++                        ts_mma_m16n8k32_u8s8(p, k0[6], k1[6], k0[7], k1[7], b[g][SL][1].z, b[g][SL][1].w); \
++                        f[0] = FOLD((float)p[0], s[g][0].F, f[0]); \
++                        f[1] = FOLD((float)p[1], s[g][1].F, f[1]); \
++                        f[2] = FOLD((float)p[2], s[g][0].F, f[2]); \
++                        f[3] = FOLD((float)p[3], s[g][1].F, f[3]); \
++                    } while (0)
++#define TS_PTQ_FRAG_MUL(A, B, C) ((A) * (B))
++                    TS_PTQ_FRAG_SLICE(2, z, TS_PTQ_FRAG_MUL);
++                    TS_PTQ_FRAG_SLICE(1, y, fmaf);
++                    TS_PTQ_FRAG_SLICE(0, x, fmaf);
++#undef TS_PTQ_FRAG_MUL
++#undef TS_PTQ_FRAG_SLICE
++                    if (is_held) {
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            hold[g][i] = f[i];
++                        }
++                    } else {
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            c[g][i] = fmaf(f[i], i < 2 ? dr0 : dr1, c[g][i]);
++                        }
++                        if (NP == 2 && pl == 0 && half_idx == 1) {
++#pragma unroll
++                            for (int i = 0; i < 4; ++i) {
++                                c[g][i] = fmaf(hold[g][i], hold_d[i >> 1], c[g][i]);
++                            }
++                        }
++                    }
++                }
++                if (is_held) {
++                    hold_d[0] = dr0;
++                    hold_d[1] = dr1;
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int g = 0; g < NG; ++g) {
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int cs = g * 8 + 2 * t_id + i;
++            if (cs < m) {
++                float * d = dst + (size_t)slot[cs] * sd1 + (size_t)tok[cs] * sd2 + g_id;
++                d[0] = c[g][i];
++                d[8] = c[g][2 + i];
++            }
++        }
++    }
++}
++#endif
++
++// GATE_UP and DOWN share this kernel: x vector = tok * x_per_tok + slot * x_per_slot, out = dst + slot * sd1 + tok * sd2
++template <int NG_MAX>
++__launch_bounds__(128, 4)
++static __global__ void k_ts_moe_ptq_frag(
++        const char * __restrict__ w_ptq1,
++        const char * __restrict__ w_ptq2,
++        const int16_t * __restrict__ exp_map,
++        const int8_t * __restrict__ oz_q,
++        const ts_ptq_frag_meta * __restrict__ oz_m,
++        const int32_t * __restrict__ exp_offsets,
++        const int32_t * __restrict__ active_exps,
++        const int32_t * __restrict__ sorted_tok,
++        const int32_t * __restrict__ sorted_slot,
++        float * __restrict__ dst_base,
++        const int64_t k_in,
++        const int64_t slice_rows,
++        const int64_t map_off,
++        const int64_t n_exp,
++        const int64_t x_per_tok, const int64_t x_per_slot,
++        const int64_t ne_ptq1, const int64_t ne_ptq2,
++        const size_t  nb_ptq1_1, const size_t nb_ptq1_2,
++        const size_t  nb_ptq2_1, const size_t nb_ptq2_2,
++        const size_t  sd1, const size_t sd2,
++        const int32_t gid_ptq1, const int32_t gid_ptq2,
++        const int32_t present_mask) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++    const int64_t exp_id = active_exps ? (int64_t)active_exps[blockIdx.y] : (int64_t)blockIdx.y;
++    if (exp_id < 0) return;
++    const int32_t p0 = exp_offsets[exp_id];
++    const int32_t p1 = exp_offsets[exp_id + 1];
++    if (p0 >= p1) return;
++
++    const int     lane  = (int)threadIdx.x;
++    const int64_t slice = (int64_t)blockIdx.z;
++    const int64_t row   = ((int64_t)blockIdx.x * blockDim.y + threadIdx.y) * 16;
++    if (row >= slice_rows) return;
++    float * dst = dst_base + slice * slice_rows + row;
++
++    const int16_t code = exp_map[map_off + slice * n_exp + exp_id];
++    const int gid = (code >> 12) & 0x7;
++    const int loc = code & 0xFFF;
++    const char * w = nullptr;
++    size_t nb1 = 0;
++    int n_planes = 0;
++    if (code >= 0) {
++        if (gid == gid_ptq2) {
++            if ((present_mask & 2) && loc < ne_ptq2) {
++                w = w_ptq2 + (size_t)loc * nb_ptq2_2; nb1 = nb_ptq2_1; n_planes = 2;
++            }
++        } else if (gid == gid_ptq1 && (present_mask & 1) && loc < ne_ptq1) {
++            w = w_ptq1 + (size_t)loc * nb_ptq1_2; nb1 = nb_ptq1_1; n_planes = 1;
++        }
++    }
++    if (n_planes == 0) {
++        if (lane < 16) {
++            for (int32_t p = p0; p < p1; ++p) {
++                dst[(size_t)sorted_slot[p] * sd1 + (size_t)sorted_tok[p] * sd2 + lane] = 0.0f;
++            }
++        }
++        return;
++    }
++    w += (size_t)row * nb1;
++
++    const int64_t nb128 = k_in / QK_TS_PTQ1_0;
++    for (int32_t p = p0; p < p1; p += 8 * NG_MAX) {
++        const int m = p1 - p;
++        const bool one = NG_MAX == 1 || m <= 8;
++        if (n_planes == 2) {
++            if (one) {
++                ts_ptq_frag_rows<1, 2>(w, nb1, nb128, oz_q, oz_m, sorted_tok + p, sorted_slot + p, m, x_per_tok, x_per_slot, dst, sd1, sd2);
++            } else {
++                ts_ptq_frag_rows<NG_MAX, 2>(w, nb1, nb128, oz_q, oz_m, sorted_tok + p, sorted_slot + p, m, x_per_tok, x_per_slot, dst, sd1, sd2);
++            }
++        } else {
++            if (one) {
++                ts_ptq_frag_rows<1, 1>(w, nb1, nb128, oz_q, oz_m, sorted_tok + p, sorted_slot + p, m, x_per_tok, x_per_slot, dst, sd1, sd2);
++            } else {
++                ts_ptq_frag_rows<NG_MAX, 1>(w, nb1, nb128, oz_q, oz_m, sorted_tok + p, sorted_slot + p, m, x_per_tok, x_per_slot, dst, sd1, sd2);
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(w_ptq1, w_ptq2, exp_map, oz_q, oz_m, exp_offsets, active_exps, sorted_tok, sorted_slot, dst_base,
++                     k_in, slice_rows, map_off, n_exp, x_per_tok, x_per_slot, ne_ptq1, ne_ptq2, nb_ptq1_1, nb_ptq1_2, nb_ptq2_1, nb_ptq2_2,
++                     sd1, sd2, gid_ptq1, gid_ptq2, present_mask);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// TRITSPEED_CUDA_PTQ_FRAG=N: largest token batch on the register-only path (0 = off)
++static int ts_ptq_frag_max_t() {
++    static const int s_val = []() {
++        const char * e = std::getenv("TRITSPEED_CUDA_PTQ_FRAG");
++        return e ? std::atoi(e) : 32;
++    }();
++    return s_val;
++}
++
+ bool ggml_cuda_supports_ts_moe_3gear(int device, const ggml_tensor * op) {
+     if (!op || op->op != GGML_OP_TS_MOE_3GEAR || op->type != GGML_TYPE_F32) {
+         return false;
+@@ -10825,6 +11217,20 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             const int x_is_3d = (x_in->ne[2] == n_tok) ? 1 : 0;
+             const bool x_shared_per_tok = (!x_is_3d) || (x_in->ne[1] == 1);
+ 
++            auto launch_ptq_frag = [&](const int32_t * offsets, const int32_t * active, const int32_t * toks, const int32_t * slots, int64_t n_active,
++                                       int64_t total_blks, int64_t n_slots, size_t xs1, size_t xs2, float * out, int64_t rows, int64_t n_slices,
++                                       int64_t map_off, int64_t x_per_tok, int64_t x_per_slot, size_t od1, size_t od2) {
++                ggml_cuda_pool_alloc<int8_t>           buf_q(ctx.pool(), (size_t)total_blks * 3 * 256);
++                ggml_cuda_pool_alloc<ts_ptq_frag_meta> buf_m(ctx.pool(), (size_t)total_blks * 2);
++                k_ts_ptq_frag_quantize<<<(unsigned int)((total_blks + 3) / 4), dim3(32, 4, 1), 0, stream>>>(
++                    (const float *)x_in->data, buf_q.get(), buf_m.get(), k_in / 256, n_slots, total_blks, xs1, xs2);
++                auto * kernel = n_tok <= 8 ? k_ts_moe_ptq_frag<1> : k_ts_moe_ptq_frag<2>;
++                kernel<<<dim3((unsigned int)((rows + 63) / 64), (unsigned int)n_active, (unsigned int)n_slices), dim3(32, 4, 1), 0, stream>>>(
++                    w_tq1_ptr, w_lm9_ptr, (const int16_t *)exp_map->data, buf_q.get(), buf_m.get(), offsets, active, toks, slots, out,
++                    k_in, rows, map_off, n_exp, x_per_tok, x_per_slot, w_tq1->ne[2], w_lm9->ne[2],
++                    w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], od1, od2, gid_tq1, gid_lm9, present_mask);
++            };
++
+             if (mode == GGML_TS_MOE_3GEAR_GATE_UP && x_shared_per_tok) {
+                 ts_cuda_init_oz3_carveout_once(ctx.device, stream);
+                 const int64_t slice_rows  = (present_mask & 1) ? w_tq1->ne[1] : w_lm9->ne[1];
+@@ -10856,6 +11262,11 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ 
+                 const int64_t nb = k_in / 256;
+                 const int64_t total_blks = n_tok * nb;
++                if (use_fused_bkt && n_tok <= ts_ptq_frag_max_t() && slice_rows % 16 == 0) {
++                    launch_ptq_frag(buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), max_active,
++                                    total_blks, 1, 0, sx_tok, (float *)dst->data, slice_rows, n_gu_slices, 0, 1, 0, sd1, sd2);
++                    return;
++                }
+                 ggml_cuda_pool_alloc<int8_t> buf_oz_q(ctx.pool(), (size_t)total_blks * 3 * 256);
+                 ggml_cuda_pool_alloc<float>  buf_oz_s(ctx.pool(), (size_t)total_blks * 6);
+                 k_ts_quantize_ozaki3_linear_128<<<dim3((unsigned int)((total_blks + 3) / 4), 1, 1), dim3(32, 4, 1), 0, stream>>>(
+@@ -10906,20 +11317,26 @@ void ggml_cuda_op_ts_moe_3gear(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ 
+                 const int64_t nb = k_in / 256;
+                 const int64_t total_blks = n_pairs * nb;
+-                ggml_cuda_pool_alloc<int8_t> buf_oz_q(ctx.pool(), (size_t)total_blks * 3 * 256);
+-                ggml_cuda_pool_alloc<float>  buf_oz_s(ctx.pool(), (size_t)total_blks * 6);
+-                k_ts_quantize_ozaki3_linear_128<<<dim3((unsigned int)((total_blks + 3) / 4), 1, 1), dim3(32, 4, 1), 0, stream>>>(
+-                    (const float *)x_in->data, buf_oz_q.get(), buf_oz_s.get(), nb, k_used, total_blks, sx1, sx2);
++                if (use_fused_bkt && n_tok <= ts_ptq_frag_max_t() && n_out % 16 == 0) {
++                    launch_ptq_frag(buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), max_active,
++                                    total_blks, k_used, sx1, sx2, buf_ytmp.get(), n_out, 1, dn_map_off, k_used, 1,
++                                    (size_t)n_out, (size_t)k_used * (size_t)n_out);
++                } else {
++                    ggml_cuda_pool_alloc<int8_t> buf_oz_q(ctx.pool(), (size_t)total_blks * 3 * 256);
++                    ggml_cuda_pool_alloc<float>  buf_oz_s(ctx.pool(), (size_t)total_blks * 6);
++                    k_ts_quantize_ozaki3_linear_128<<<dim3((unsigned int)((total_blks + 3) / 4), 1, 1), dim3(32, 4, 1), 0, stream>>>(
++                        (const float *)x_in->data, buf_oz_q.get(), buf_oz_s.get(), nb, k_used, total_blks, sx1, sx2);
+ 
+-                k_ts_moe_tq2_down_mma_nb_oz3<true><<<
+-                    dim3((unsigned int)((n_out + 63) / 64), (unsigned int)max_active, 1),
+-                    dim3(32, 8, 1), 0, stream>>>(
+-                    w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
+-                    (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
+-                    buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
+-                    k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, np_tq1, np_lm9,
+-                    w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
+-                    gid_tq1, gid_lm9, present_mask, 0);
++                    k_ts_moe_tq2_down_mma_nb_oz3<true><<<
++                        dim3((unsigned int)((n_out + 63) / 64), (unsigned int)max_active, 1),
++                        dim3(32, 8, 1), 0, stream>>>(
++                        w_tq1_ptr, w_lm9_ptr, nullptr, nullptr,
++                        (const int16_t *)exp_map->data, buf_oz_q.get(), buf_oz_s.get(),
++                        buf_offsets.get(), active_ptr, buf_tok.get(), buf_slot.get(), buf_ytmp.get(),
++                        k_in, n_out, dn_map_off, n_exp, k_used, w_tq1->ne[2], w_lm9->ne[2], 0, 0, np_tq1, np_lm9,
++                        w_tq1->nb[1], w_tq1->nb[2], w_lm9->nb[1], w_lm9->nb[2], 0, 0, 0, 0,
++                        gid_tq1, gid_lm9, present_mask, 0);
++                }
+ 
+                 const int64_t red_elems = ((n_out & 3) == 0 && (sd1 & 3) == 0) ? (n_out / 4) : n_out;
+                 k_ts_moe_reduce_k_order<<<dim3((unsigned int)((red_elems + 255) / 256), (unsigned int)n_tok, 1), 256, 0, stream>>>(
+diff --git a/tests/test-tritspeed-v2-gpu.cpp b/tests/test-tritspeed-v2-gpu.cpp
+index 3c8d965a5..b83d574ec 100644
+--- a/tests/test-tritspeed-v2-gpu.cpp
++++ b/tests/test-tritspeed-v2-gpu.cpp
+@@ -2741,6 +2741,115 @@ static int test_ts_moe_3gear_dual_source_exactness() {
+     return 0;
+ }
+ 
++// Pure-PTQ fused MoE: a token's output must not depend on the batch size, bit for bit.
++// On CUDA the 33+ token batch takes the shared-memory Tensor Core kernel, 2..32 tokens take the register-only one.
++static int run_backend_ptq_moe_batch_case(ggml_backend_t backend, const char * dev_name) {
++    const int64_t D = 512, I = 256, n_p1 = 3, n_p2 = 7, n_exp = n_p1 + n_p2, K_used = 4, T_ref = 40;
++    const int32_t gid_p1 = 3, gid_p2 = 4;
++    std::mt19937 rng(4242);
++    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
++    auto random_floats = [&](int64_t n) {
++        std::vector<float> v((size_t) n);
++        for (float & x : v) x = dist(rng);
++        return v;
++    };
++
++    const auto gu1 = quantize_host(GGML_TYPE_TS_PTQ1_0, random_floats(n_p1 * 2 * I * D), n_p1 * 2 * I, D);
++    const auto gu2 = quantize_host(GGML_TYPE_TS_PTQ2_0, random_floats(n_p2 * 2 * I * D), n_p2 * 2 * I, D);
++    const auto dn1 = quantize_host(GGML_TYPE_TS_PTQ1_0, random_floats(n_p1 * D * I), n_p1 * D, I);
++    const auto dn2 = quantize_host(GGML_TYPE_TS_PTQ2_0, random_floats(n_p2 * D * I), n_p2 * D, I);
++    auto X = random_floats(D * T_ref);
++    std::fill(X.begin() + D, X.begin() + D + 256, 0.0f); // an all-zero block
++    const auto wgts = random_floats(K_used * T_ref);
++
++    std::vector<int16_t> exp_map((size_t) (2 * n_exp));
++    for (int64_t e = 0; e < n_exp; ++e) {
++        exp_map[e] = (int16_t) (e < n_p1 ? (gid_p1 << 12) | e : (gid_p2 << 12) | (e - n_p1));
++    }
++    for (int64_t e = 0; e < n_exp; ++e) {
++        exp_map[n_exp + e] = exp_map[(e + 1) % n_exp];
++    }
++    // Slot 0 is one shared expert, so its group grows with the batch: 8, 9, 16, 17 and 32 tokens hit every column split
++    std::vector<int32_t> sel((size_t) (K_used * T_ref));
++    for (int64_t t = 0; t < T_ref; ++t) {
++        for (int64_t k = 0; k < K_used; ++k) {
++            sel[t * K_used + k] = k == 0 ? 4 : (int32_t) ((t * 3 + k) % n_exp);
++        }
++    }
++    sel[1 * K_used + 2] = -1;
++
++    std::vector<float> ref_gu, ref_out;
++    for (const int64_t T : { T_ref, (int64_t) 2, (int64_t) 3, (int64_t) 8, (int64_t) 9, (int64_t) 16, (int64_t) 17, (int64_t) 32 }) {
++        ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * t_gu1 = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_PTQ1_0, D, 2 * I, n_p1);
++        ggml_tensor * t_gu2 = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_PTQ2_0, D, 2 * I, n_p2);
++        ggml_tensor * t_dn1 = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_PTQ1_0, I, D, n_p1);
++        ggml_tensor * t_dn2 = ggml_new_tensor_3d(ctx, GGML_TYPE_TS_PTQ2_0, I, D, n_p2);
++        ggml_tensor * t_map = ggml_new_tensor_2d(ctx, GGML_TYPE_I16, n_exp, 2);
++        ggml_tensor * t_x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, T);
++        ggml_tensor * t_sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K_used, T);
++        ggml_tensor * t_wgt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K_used, T);
++        ggml_tensor * t_gu  = ggml_ts_moe_3gear_gate_up(ctx, t_gu1, t_gu2, nullptr, t_map, t_x, t_sel, gid_p1, gid_p2, 5);
++        ggml_tensor * t_mid = ggml_ts_moe_3gear_swiglu_r256(ctx, t_gu, nullptr);
++        ggml_tensor * t_out = ggml_ts_moe_3gear_down_reduce(ctx, t_dn1, t_dn2, nullptr, t_map, t_mid, t_sel, t_wgt, gid_p1, gid_p2, 5);
++
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        if (!ggml_backend_dev_supports_op(dev, t_gu) || !ggml_backend_dev_supports_op(dev, t_mid) || !ggml_backend_dev_supports_op(dev, t_out)) {
++            ggml_free(ctx);
++            return 0;
++        }
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        CHECK(buf != nullptr, "[%s] alloc failed for the PTQ batch case", dev_name);
++        ggml_backend_tensor_set(t_gu1, gu1.data(), 0, gu1.size());
++        ggml_backend_tensor_set(t_gu2, gu2.data(), 0, gu2.size());
++        ggml_backend_tensor_set(t_dn1, dn1.data(), 0, dn1.size());
++        ggml_backend_tensor_set(t_dn2, dn2.data(), 0, dn2.size());
++        ggml_backend_tensor_set(t_map, exp_map.data(), 0, exp_map.size() * sizeof(int16_t));
++        ggml_backend_tensor_set(t_x,   X.data(),    0, ggml_nbytes(t_x));
++        ggml_backend_tensor_set(t_sel, sel.data(),  0, ggml_nbytes(t_sel));
++        ggml_backend_tensor_set(t_wgt, wgts.data(), 0, ggml_nbytes(t_wgt));
++
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, t_out);
++        CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "[%s] PTQ batch case compute failed", dev_name);
++        std::vector<float> got_gu((size_t) ggml_nelements(t_gu)), got_out((size_t) ggml_nelements(t_out));
++        ggml_backend_tensor_get(t_gu,  got_gu.data(),  0, ggml_nbytes(t_gu));
++        ggml_backend_tensor_get(t_out, got_out.data(), 0, ggml_nbytes(t_out));
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++
++        if (T == T_ref) {
++            ref_gu  = got_gu;
++            ref_out = got_out;
++            continue;
++        }
++        const size_t n_slot = got_gu.size() / (size_t) (K_used * T);
++        for (size_t p = 0; p < (size_t) (K_used * T); ++p) {
++            if (sel[p] < 0) continue; // no kernel writes gate_up of an empty slot
++            CHECK(std::memcmp(got_gu.data() + p * n_slot, ref_gu.data() + p * n_slot, n_slot * sizeof(float)) == 0,
++                "[%s] PTQ gate_up differs between T=%lld and T=%lld at token %zu slot %zu", dev_name, (long long) T, (long long) T_ref, p / K_used, p % K_used);
++        }
++        CHECK(std::memcmp(got_out.data(), ref_out.data(), got_out.size() * sizeof(float)) == 0, "[%s] PTQ down differs between T=%lld and T=%lld", dev_name, (long long) T, (long long) T_ref);
++    }
++    return 0;
++}
++
++static int test_ptq_moe_batch_invariance() {
++    ggml_backend_load_all();
++    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(di);
++        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++        if (!backend) continue;
++        const bool skip = ggml_backend_is_cpu(backend);
++        const int rc = skip ? 0 : run_backend_ptq_moe_batch_case(backend, ggml_backend_dev_name(dev));
++        ggml_backend_free(backend);
++        if (rc != 0) return 1;
++    }
++    printf("[PASS] Test 11: pure-PTQ fused MoE is bit-identical at 2, 3, 8, 9, 16, 17, 32 and 40 tokens\n");
++    return 0;
++}
++
+ int main() {
+     printf("=== TritSpeed v2 PR 4 GPU Kernel & Cross-Backend Parity Suite ===\n");
+     if (test_tq1_0_lut27_exhaustive() != 0)           return 1;
+@@ -2751,6 +2860,7 @@ int main() {
+     if (test_v2_14_lut_tables_exhaustive() != 0)      return 1;
+     if (test_live_multibackend_parity() != 0)         return 1;
+     if (test_ts_moe_3gear_dual_source_exactness() != 0) return 1;
++    if (test_ptq_moe_batch_invariance() != 0)         return 1;
+     printf("=== ALL PR 4 GPU PARITY & SHADER MATH TESTS PASSED ===\n");
+     return 0;
+ }
+-- 
+2.56.0
+
