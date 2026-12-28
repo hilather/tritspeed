@@ -1,0 +1,266 @@
+From 52d740adfbb70c71669f1f0d15bf230e79928478 Mon Sep 17 00:00:00 2001
+From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:06:07 -0500
+Subject: [PATCH] V2-51: in-budget reasoning reserve
+ (--reasoning-budget-reserve N / reasoning_budget_reserve)
+
+While inside the reasoning block, force the end-of-thinking tag once the tokens left in the request limit
+reach min(N, max(1, n_predict/4)), so the answer gets the rest of the same budget. Port of the budget-reserve
+rule of fiale-plus/qwen4-m3pro-turbo ThinkLoopGuard (Apache-2.0); its loop trigger is not ported.
+Raw /completion prompts fall back to the vocab single-token <think>/</think> pair and prime the budget
+sampler from the last <think> in the prompt. Off by default; the final response reports reasoning_reserve_forced.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/arg.cpp                  |  9 ++++
+ common/common.h                 |  1 +
+ common/sampling.cpp             | 15 ++++++-
+ common/sampling.h               |  5 +++
+ tools/server/server-context.cpp | 73 +++++++++++++++++++++++++++++++++
+ tools/server/server-schema.cpp  |  4 ++
+ tools/server/server-task.cpp    |  1 +
+ tools/server/server-task.h      |  1 +
+ 8 files changed, 108 insertions(+), 1 deletion(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7e7bac2..48defec 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4161,6 +4161,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.sampling.reasoning_budget_tokens = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
++    add_opt(common_arg(
++        {"--reasoning-budget-reserve"}, "N",
++        "tritspeed: keep N tokens of the generation limit for the answer: while thinking, force the end-of-thinking tag "
++        "once n_predict - generated <= min(N, max(1, n_predict/4)); needs a request n_predict/max_tokens > 1 (default: 0 = off)",
++        [](common_params & params, int value) {
++            if (value < 0) { throw std::invalid_argument("invalid value"); }
++            params.sampling.reasoning_budget_reserve = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THINK_BUDGET_RESERVE"));
+     add_opt(common_arg(
+         {"--reasoning-budget-message"}, "MESSAGE",
+         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
+diff --git a/common/common.h b/common/common.h
+index 2302cf0..9a677bb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -300,6 +300,7 @@ struct common_params_sampling {
+     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
+     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
+     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
++    int32_t                   reasoning_budget_reserve = 0;    // tritspeed V2-51: force the end tag while reasoning once n_predict - n_gen <= min(N, max(1, n_predict/4)); 0 = off
+ 
+     bool backend_sampling = false;
+ 
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..36966ed 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -320,7 +320,7 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
+-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
++    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_budget_reserve > 0)) {
+         rbudget = common_reasoning_budget_init(
+             vocab,
+             {params.reasoning_budget_start},
+@@ -868,6 +868,19 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++bool common_sampler_has_reasoning_budget(const struct common_sampler * gsmpl) {
++    return gsmpl && gsmpl->rbudget;
++}
++
++void common_sampler_reasoning_budget_prime(struct common_sampler * gsmpl, const llama_tokens & tokens) {
++    if (!gsmpl || !gsmpl->rbudget) {
++        return;
++    }
++    for (const llama_token t : tokens) {
++        llama_sampler_accept(gsmpl->rbudget, t);
++    }
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..8403121 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -96,6 +96,11 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// tritspeed V2-51: whether a reasoning budget sampler exists, and feed prompt tokens to it only (not to the other
++// samplers), so a raw /completion prompt that already opened the reasoning block starts the sampler counting.
++bool common_sampler_has_reasoning_budget(const struct common_sampler * gsmpl);
++void common_sampler_reasoning_budget_prime(struct common_sampler * gsmpl, const llama_tokens & tokens);
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e6d4fb6..b8d6f26 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -439,6 +439,8 @@ struct server_slot {
+     bool has_next_token = true;
+     bool has_new_line   = false;
+     bool truncated      = false;
++    int32_t reasoning_reserve_eff    = 0;      // tritspeed V2-51: effective in-budget answer reserve (0 = off)
++    bool    reasoning_reserve_forced = false;  // the reserve forced the end-of-thinking tag in this completion
+ 
+     stop_type stop;
+ 
+@@ -544,6 +546,8 @@ struct server_slot {
+         generated      = {};
+         has_new_line   = false;
+         truncated      = false;
++        reasoning_reserve_eff    = 0;
++        reasoning_reserve_forced = false;
+         stop           = STOP_TYPE_NONE;
+         stopping_word  = "";
+         n_sent_text    = 0;
+@@ -2159,6 +2163,32 @@ private:
+             }
+         }
+ 
++        // tritspeed V2-51: in-budget reasoning reserve. A raw /completion request carries no reasoning tags, so fall
++        // back to the vocab's single-token <think> / </think> pair; the forced sequence is the end tag alone unless a
++        // reasoning_budget_message was given.
++        if (task.need_sampling() && task.params.sampling.reasoning_budget_reserve > 0) {
++            auto & sp = task.params.sampling;
++            if (sp.reasoning_budget_start.empty() || sp.reasoning_budget_end.empty()) {
++                const llama_tokens t_open  = common_tokenize(vocab, "<think>",  false, true);
++                const llama_tokens t_close = common_tokenize(vocab, "</think>", false, true);
++                if (t_open.size() == 1 && t_close.size() == 1) {
++                    sp.reasoning_budget_start = t_open;
++                    sp.reasoning_budget_end   = { t_close };
++                } else {
++                    SLT_WRN(slot, "%s", "reasoning_budget_reserve: no single-token <think>/</think> in this vocab and no tags given, reserve off\n");
++                    sp.reasoning_budget_reserve = 0;
++                }
++            }
++            if (sp.reasoning_budget_reserve > 0 && sp.reasoning_budget_forced.empty()) {
++                llama_tokens forced = sp.reasoning_budget_end.front();
++                if (!sp.reasoning_budget_message.empty()) {
++                    const llama_tokens msg = common_tokenize(vocab, sp.reasoning_budget_message, false, true);
++                    forced.insert(forced.begin(), msg.begin(), msg.end());
++                }
++                sp.reasoning_budget_forced = std::move(forced);
++            }
++        }
++
+         // initialize samplers
+         if (task.need_sampling()) {
+             try {
+@@ -2202,6 +2232,37 @@ private:
+         // the per-request limit takes priority over the global one
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+ 
++        // tritspeed V2-51: effective reserve = min(N, max(1, n_predict/4)); off without a finite n_predict > 1 or a
++        // budget sampler. When the template did not prefill the reasoning opener (raw /completion), feed the prompt
++        // tail from its last <think> or </think> to the budget sampler, so a prompt ending inside <think> starts counting.
++        slot.reasoning_reserve_eff    = 0;
++        slot.reasoning_reserve_forced = false;
++        if (slot.smpl && task.params.sampling.reasoning_budget_reserve > 0 && slot.n_predict_max > 1
++                && common_sampler_has_reasoning_budget(slot.smpl.get())) {
++            slot.reasoning_reserve_eff = std::min<int32_t>(task.params.sampling.reasoning_budget_reserve,
++                                                           std::max<int32_t>(1, slot.n_predict_max / 4));
++            if (task.params.sampling.generation_prompt.empty()) {
++                const llama_tokens & t_start = task.params.sampling.reasoning_budget_start;
++                const llama_token    t_open  = t_start.back();
++                const llama_token    t_close = task.params.sampling.reasoning_budget_end.front().back();
++                const llama_tokens   prompt  = task.tokens.get_text_tokens();
++                size_t from = prompt.size();
++                for (size_t i = prompt.size(); i-- > 0; ) {
++                    if (prompt[i] == t_open) {
++                        from = i + 1 >= t_start.size() ? i + 1 - t_start.size() : 0;
++                        break;
++                    }
++                    if (prompt[i] == t_close) {
++                        break;  // the last reasoning block in the prompt is closed: the sampler stays idle
++                    }
++                }
++                if (from < prompt.size()) {
++                    common_sampler_reasoning_budget_prime(slot.smpl.get(),
++                        llama_tokens(prompt.begin() + (std::ptrdiff_t) from, prompt.end()));
++                }
++            }
++        }
++
+         slot.task = std::make_unique<const server_task>(std::move(task));
+ 
+         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
+@@ -2309,6 +2370,17 @@ private:
+             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
+         }
+ 
++        // tritspeed V2-51: in-budget reasoning reserve - once the tokens left reach the reserve, force the end tag
++        // (a no-op unless the budget sampler is still counting inside the reasoning block)
++        if (slot.reasoning_reserve_eff > 0 && slot.has_next_token && !slot.reasoning_reserve_forced
++                && slot.n_remaining() <= slot.reasoning_reserve_eff) {
++            if (common_sampler_reasoning_budget_force(slot.smpl.get())) {
++                slot.reasoning_reserve_forced = true;
++                SLT_DBG(slot, "reasoning reserve: forcing the end tag, n_gen = %d, n_remaining = %d\n",
++                        (int) slot.stats.n_gen, slot.n_remaining());
++            }
++        }
++
+         if (slot.has_new_line) {
+             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
+             if (slot.task->params.n_indent > 0) {
+@@ -2533,6 +2605,7 @@ private:
+         res->response_fields = std::move(slot.task->params.response_fields);
+ 
+         res->truncated             = slot.truncated;
++        res->reasoning_reserve_forced = slot.reasoning_reserve_forced;
+         res->n_decoded             = slot.stats.n_gen;
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..871b597 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -352,6 +352,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     add((new field_bool("reasoning_control", params.sampling.reasoning_control))
+         ->set_desc("Create the budget sampler on demand so reasoning can be ended at runtime"));
+ 
++    add((new field_num("reasoning_budget_reserve", params.sampling.reasoning_budget_reserve))
++        ->set_hard_limits(0, INT32_MAX)
++        ->set_desc("tritspeed: tokens of n_predict kept for the answer; while reasoning, the end tag is forced once the tokens left reach min(reserve, max(1, n_predict/4)) (0 = off)"));
++
+     add((new field_num("reasoning_budget_tokens", params.sampling.reasoning_budget_tokens))
+         ->set_hard_limits(-1, INT32_MAX)
+         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 54c4ae5..a077686 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -343,6 +343,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+         {"prompt",              prompt},
+         {"has_new_line",        has_new_line},
+         {"truncated",           truncated},
++        {"reasoning_reserve_forced", reasoning_reserve_forced},
+         {"stop_type",           stop_type_to_str(stop)},
+         {"stopping_word",       stopping_word},
+         {"tokens_cached",       n_tokens_cached},
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c9..29c4f0b 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -419,6 +419,7 @@ struct server_task_result_cmpl_final : server_task_result {
+     std::string prompt;
+ 
+     bool truncated;
++    bool reasoning_reserve_forced = false; // tritspeed V2-51
+     int32_t n_decoded;
+     int32_t n_prompt_tokens;
+     int32_t n_prompt_tokens_cache;
+-- 
+2.43.0
+
