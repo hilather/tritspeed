@@ -519,8 +519,9 @@ def run_cpp_check(
     gguf_path: Path,
     cb_dir: Path,
     tsv5_path: Path | None = None,
+    extra_args: list[str] | None = None,
 ) -> tuple[int, float, float]:
-    cmd = [str(test_bin), "--gguf", str(gguf_path), "--dump-cb", str(cb_dir)]
+    cmd = [str(test_bin), "--gguf", str(gguf_path), "--dump-cb", str(cb_dir), *(extra_args or [])]
     if tsv5_path is not None:
         cmd.extend(["--tsv5", str(tsv5_path)])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
