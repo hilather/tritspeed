@@ -8,7 +8,11 @@ Verifies:
   3. Active rules (fixed_k renorm & raw, top_p, ratio drop & add, elbow, damage_drop, and
      non-trivial per-layer affine scale+bias) pass no_alloc sizing, B=5 prefill + B=1 decode,
      exact 0.000000 determinism, and Python FP32 reference parity (max |diff| <= 1e-3).
-  4. `--override-kv` on an unmodified GGUF with `llama-cli` (raising `expert_used_count` to k_max
+  4. `--override-kv` for every per-layer rule key (`k`, `k_min`, `k_max`, `tau`, `tau_add`) gives
+     bit-identical output to a GGUF that carries the same value, and different output from a run
+     without that override. Covers keys that are absent from the GGUF, keys stored as an array,
+     and overrides of the wrong type (ignored).
+  5. `--override-kv` on an unmodified GGUF with `llama-cli` (raising `expert_used_count` to k_max
      and enabling rule masking at runtime).
 """
 from __future__ import annotations
@@ -326,13 +330,17 @@ def python_ref_moe_weights_layer0(
     return w_eff
 
 
-def _run_cpp_isolated(test_bin: Path, gguf_path: Path, cb_dir: Path) -> tuple[int, float, float]:
+def _run_cpp_isolated(
+    test_bin: Path, gguf_path: Path, cb_dir: Path, overrides: tuple[str, ...] = ()
+) -> tuple[int, float, float]:
     """Run test-tritspeed-v2 ensuring LD_LIBRARY_PATH resolves libllama.so from test_bin.parent."""
     prev = os.environ.get("LD_LIBRARY_PATH")
     bin_dir = str(test_bin.parent)
     os.environ["LD_LIBRARY_PATH"] = f"{bin_dir}:{prev}" if prev else bin_dir
     try:
-        return run_cpp_check(test_bin, gguf_path, cb_dir=cb_dir)
+        return run_cpp_check(
+            test_bin, gguf_path, cb_dir=cb_dir, extra_args=[a for o in overrides for a in ("--override-kv", o)]
+        )
     finally:
         if prev is None:
             os.environ.pop("LD_LIBRARY_PATH", None)
@@ -539,7 +547,63 @@ def main() -> int:
         assert abs(res_aff[2] - res_noaff[2]) > 1e-4, "Expected non-trivial blk.0.ffn_moe_affine to change model output!"
         print(f"[PASS] Non-trivial blk.0.ffn_moe_affine + fixed_k=2: affine max|diff|={err_aff:.2e} <= 1e-5, L2 {res_noaff[2]:.6f} -> {res_aff[2]:.6f}")
 
-        # 4. Verify `--override-kv` with `llama-cli` on the UNMODIFIED GGUF!
+        # 4. `--override-kv` of the per-layer rule keys must act exactly like the same value stored in the GGUF
+        def run_case(cname: str, gpath: Path, overrides: tuple[str, ...] = ()) -> tuple[Any, dict[str, str]]:
+            cbd = root / f"cb_{cname}"
+            cbd.mkdir()
+            res = _run_cpp_isolated(test_bin, gpath, cb_dir=cbd, overrides=overrides)
+            return res, _sha256_dir(cbd)
+
+        U32, F32 = GGUF_TYPE_UINT32, GGUF_TYPE_FLOAT32
+        pfx = "qwen4exp.moe_rule"
+        # (key, value type, override value, value in the array GGUF, rule, other rule keys)
+        ovr_cases: list[tuple[str, int, Any, Any, str, dict[str, tuple[int, Any]]]] = [
+            ("tau",     F32, 0.9, 0.0, "ratio",   {"base_k": (U32, 3)}),
+            ("tau_add", F32, 0.1, 2.0, "ratio",   {"base_k": (U32, 2)}),
+            ("k",       U32, 2,   4,   "fixed_k", {}),
+            ("k_min",   U32, 3,   1,   "top_p",   {}),
+            ("k_max",   U32, 2,   4,   "top_p",   {"tau": (F32, 1.0)}),
+        ]
+
+        def as_override(key: str, vt: int, v: Any) -> str:
+            return f"{key}={'float' if vt == F32 else 'int'}:{v}"
+
+        n_layer_all = int(read_gguf_tensors(shard1, PACK)[0]["qwen4exp.block_count"])
+        for key, vt, val, arr_val, rule, others in ovr_cases:
+            full = f"{pfx}.{key}"
+            base_kv = {pfx: (GGUF_TYPE_STRING, rule), **{f"{pfx}.{k}": tv for k, tv in others.items()}}
+            base_ovr = (
+                "qwen4exp.expert_used_count=int:4", f"{pfx}=str:{rule}",
+                *(as_override(f"{pfx}.{k}", *tv) for k, tv in others.items()),
+            )
+            ovr = as_override(full, vt, val)
+            bad_ovr = f"{full}=str:{val}"
+
+            want = run_case(f"{key}_in_gguf", make_case_gguf(k4_gguf, f"{key}_in_gguf", kv_updates={**base_kv, full: (vt, val)}))
+            default = run_case(f"{key}_default", shard1, base_ovr)
+            assert want != default, f"{full}={val} does not change the output, so the override check would prove nothing"
+
+            # Key absent from the GGUF: the override must reach every layer
+            got = run_case(f"{key}_ovr_absent", shard1, (*base_ovr, ovr))
+            assert got == want, f"--override-kv {ovr} (key absent) differs from the same value in the GGUF: {got[0]} vs {want[0]}"
+            if key in ("tau", "k"):  # one float and one integer key
+                got = run_case(f"{key}_ovr_absent_bad", shard1, (*base_ovr, bad_ovr))
+                assert got == default, f"wrong-type override {bad_ovr} (key absent) must be ignored"
+
+            # Key stored as a per-layer array: a scalar override replaces every element
+            arr_gguf = make_case_gguf(
+                k4_gguf, f"{key}_arr", kv_updates={**base_kv, full: (GGUF_TYPE_ARRAY, (vt, [arr_val] * n_layer_all))}
+            )
+            arr = run_case(f"{key}_arr", arr_gguf)
+            assert arr != want, f"{full} array must not already give the overridden output"
+            got = run_case(f"{key}_ovr_arr", arr_gguf, (ovr,))
+            assert got == want, f"--override-kv {ovr} (key is an array) differs from the same value in the GGUF: {got[0]} vs {want[0]}"
+            if key in ("tau", "k"):
+                got = run_case(f"{key}_ovr_arr_bad", arr_gguf, (bad_ovr,))
+                assert got == arr, f"wrong-type override {bad_ovr} (key is an array) must be ignored"
+            print(f"[PASS] --override-kv {ovr}: absent and array keys match the GGUF value bit-for-bit, L2 {default[0][2]:.4f} -> {want[0][2]:.4f}")
+
+        # 5. Verify `--override-kv` with `llama-cli` on the UNMODIFIED GGUF!
         if cli_bin.is_file():
             cmd = [
                 str(cli_bin), "-m", str(shard1),
@@ -559,6 +623,8 @@ def main() -> int:
                 print(proc.stdout + "\n" + proc.stderr, file=sys.stderr)
                 raise RuntimeError(f"llama-cli --override-kv failed (rc={proc.returncode})")
             print(f"[PASS] llama-cli --override-kv dynamic MoE rule on unmodified GGUF OK")
+        else:
+            print(f"[SKIP] llama-cli --override-kv check: {cli_bin} not built")
 
     print("\nALL_TRITSPEED_MOE_RULE_MASK_TESTS_PASSED!")
     return 0

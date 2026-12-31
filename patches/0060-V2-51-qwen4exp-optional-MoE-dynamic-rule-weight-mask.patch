@@ -1,20 +1,27 @@
-From 4561276eb6b211dace1dbe889f0940b9567ec6bd Mon Sep 17 00:00:00 2001
+From e80fd47a8944fbaf75c4f6368e142fe729dcd4bc Mon Sep 17 00:00:00 2001
 From: "Matt.Brewer" <3254484+hilather@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 21:08:51 -0500
 Subject: [PATCH] V2-51: qwen4exp: optional MoE dynamic rule weight mask and
  output affine
 
+get_key_or_arr now applies a scalar --override-kv when the key is absent or is an
+array, using it for all n elements. Before, it returned early and the overrides of
+moe_rule.k_min/.k_max/.k/.tau/.tau_add were dropped without a message. This covers
+every per-layer key of every arch; without an override nothing changes.
+test-tritspeed-v2 --gguf takes --override-kv.
 ---
  src/llama-arch.cpp          |  17 ++++
  src/llama-arch.h            |  13 +++
  src/llama-graph.cpp         | 161 ++++++++++++++++++++++++++++++++++++
  src/llama-graph.h           |   6 ++
  src/llama-hparams.h         |  20 +++++
+ src/llama-model-loader.cpp  |  22 +++--
  src/llama-model.cpp         |  35 ++++++++
  src/llama-model.h           |   6 ++
- src/models/qwen4exp.cpp     | 107 ++++++++++++++++++++----
- tests/test-tritspeed-v2.cpp |   4 +-
- 9 files changed, 353 insertions(+), 16 deletions(-)
+ src/models/qwen4exp.cpp     | 109 ++++++++++++++++++++----
+ tests/CMakeLists.txt        |   2 +-
+ tests/test-tritspeed-v2.cpp |  20 ++++-
+ 11 files changed, 386 insertions(+), 25 deletions(-)
 
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index 3b86ff3..9ea1590 100644
@@ -330,6 +337,46 @@ index bc93fe5..103d7ba 100644
      // qwen3vl deepstack
      // When parsed from GGUF, this implies the first N layers consume the first
      // N deepstack embeddings. Use deepstack_mapping_arr if you need a more
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 5b0d3af..4bfc70b 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -463,6 +463,22 @@ namespace GGUFMeta {
+     template<typename T, size_t N_MAX>
+     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
+         const int kid = gguf_find_key(metadata, key.c_str());
++        const bool is_arr = kid >= 0 && gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY;
++
++        if (n > N_MAX) {
++            throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
++        }
++
++        // a scalar --override-kv also applies when the key is absent or an array: use it for all n elements
++        // (when the key is a scalar, get_key below handles the override)
++        if (kid < 0 || is_arr) {
++            const auto it = kv_overrides.find(key);
++            T value = {};
++            if (it != kv_overrides.end() && GGUFMeta::GKV<T>::template try_override<T>(value, &it->second)) {
++                std::fill_n(result.begin(), n, value);
++                return true;
++            }
++        }
+ 
+         if (kid < 0) {
+             if (required) {
+@@ -471,11 +487,7 @@ namespace GGUFMeta {
+             return false;
+         }
+ 
+-        if (n > N_MAX) {
+-            throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
+-        }
+-
+-        if (gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
++        if (is_arr) {
+             struct GGUFMeta::ArrayInfo arr_info =
+                 GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 53153a5..de7e511 100644
 --- a/src/llama-model.cpp
@@ -501,6 +548,9 @@ index 2e993ab..674a49d 100644
 -            w_k = ggml_reshape_2d(ctx0, w_k, k_norm_eff, n_tokens_cur);
 -            weights_sum = ggml_sum_rows(ctx0, w_k);
 -            cb(weights_sum, "ffn_moe_weights_sum_topk_norm", il);
+-        }
+-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
+-        weights = ggml_div(ctx0, weights, weights_sum);
 +        if (hparams.moe_rule != LLAMA_MOE_RULE_NONE) {
 +            weights = build_moe_rule_mask(weights, selected_experts, il);
 +        } else {
@@ -519,9 +569,7 @@ index 2e993ab..674a49d 100644
 +            }
 +            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
 +            weights = ggml_div(ctx0, weights, weights_sum);
-         }
--        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5f, INFINITY);
--        weights = ggml_div(ctx0, weights, weights_sum);
++        }
          weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens_cur);
          if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
              weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
@@ -541,11 +589,32 @@ index 2e993ab..674a49d 100644
      // shared experts, as in the Qwen3Next reference
      if (model.layers[il].ffn_up_shexp != nullptr) {
          ggml_tensor * ffn_shexp =
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6c82a20..6c8996e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -410,7 +410,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-openset-opt.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     llama_test(test-openset-opt NAME test-openset-opt-fast6 LABEL "main behavior backend")
+     set_tests_properties(test-openset-opt-fast6 PROPERTIES ENVIRONMENT "TRITSPEED_FAST=6")
+-    llama_build_and_test(test-tritspeed-v2.cpp  LABEL "main behavior backend"  LINK llama ggml)
++    llama_build_and_test(test-tritspeed-v2.cpp  LABEL "main behavior backend"  LINK llama-common llama ggml)
+     target_include_directories(test-tritspeed-v2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+     llama_build_and_test(test-tritspeed-v2-simd.cpp  LABEL "main behavior backend"  LINK llama ggml)
+     target_include_directories(test-tritspeed-v2-simd PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
 diff --git a/tests/test-tritspeed-v2.cpp b/tests/test-tritspeed-v2.cpp
-index 4896271..a2707c2 100644
+index 4896271..8d4d30a 100644
 --- a/tests/test-tritspeed-v2.cpp
 +++ b/tests/test-tritspeed-v2.cpp
-@@ -827,7 +827,9 @@ static bool ts_cb_eval_dump(struct ggml_tensor * t, bool ask, void * user_data)
+@@ -3,6 +3,7 @@
+ #include "ggml-cpu.h"
+ #include "gguf.h"
+ #include "llama.h"
++#include "common.h"
+ 
+ #include "ggml-common.h"
+ #include "ggml-quants.h"
+@@ -827,7 +828,9 @@ static bool ts_cb_eval_dump(struct ggml_tensor * t, bool ask, void * user_data)
          name == "ffn_moe_swiglu-0" ||
          name == "ffn_moe_rot_mid-0" ||
          name == "ffn_moe_down-0" ||
@@ -556,6 +625,56 @@ index 4896271..a2707c2 100644
      auto save_tensor = [&](const std::string & fname, struct ggml_tensor * src) {
          if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) return;
          const size_t nb = ggml_nbytes(src);
+@@ -861,7 +864,8 @@ static bool ts_cb_eval_dump(struct ggml_tensor * t, bool ask, void * user_data)
+ }
+ 
+ static int run_gguf_e2e(const std::string & model_path, const std::string & tsv5_path,
+-                        const std::string & dump_cb_dir, bool test_quant_kv) {
++                        const std::string & dump_cb_dir, bool test_quant_kv,
++                        const std::vector<llama_model_kv_override> & kv_overrides) {
+     llama_backend_init();
+ 
+     llama_model_params mparams = llama_model_default_params();
+@@ -870,6 +874,9 @@ static int run_gguf_e2e(const std::string & model_path, const std::string & tsv5
+     if (!tsv5_path.empty()) {
+         mparams.ts_ple_tsv5_path = tsv5_path.c_str();
+     }
++    if (!kv_overrides.empty()) {
++        mparams.kv_overrides = kv_overrides.data(); // terminated by an entry with an empty key
++    }
+ 
+     // P0-3 test: verify no_alloc == true graph sizing (used by llama_params_fit) does not crash!
+     {
+@@ -1553,6 +1560,7 @@ int main(int argc, char ** argv) {
+     std::string tsv5_path;
+     std::string dump_cb_dir;
+     bool test_qkv = true;
++    std::vector<llama_model_kv_override> kv_overrides;
+     std::string l1_gguf, l1_x, l1_ids, l1_w, l1_out;
+     int l1_layer = 1;
+     int l1_bench = 0;
+@@ -1564,6 +1572,8 @@ int main(int argc, char ** argv) {
+             tsv5_path = argv[++i];
+         } else if (strcmp(argv[i], "--dump-cb") == 0 && i + 1 < argc) {
+             dump_cb_dir = argv[++i];
++        } else if (strcmp(argv[i], "--override-kv") == 0 && i + 1 < argc) {
++            CHECK(string_parse_kv_override(argv[++i], kv_overrides), "bad --override-kv '%s'", argv[i]);
+         } else if (strcmp(argv[i], "--no-qkv") == 0) {
+             test_qkv = false;
+         } else if (strcmp(argv[i], "--minicpm5-layer1") == 0 && i + 1 < argc) {
+@@ -1590,7 +1600,11 @@ int main(int argc, char ** argv) {
+     }
+ 
+     if (!gguf_path.empty()) {
+-        return run_gguf_e2e(gguf_path, tsv5_path, dump_cb_dir, test_qkv);
++        if (!kv_overrides.empty()) {
++            kv_overrides.emplace_back();
++            kv_overrides.back().key[0] = 0;
++        }
++        return run_gguf_e2e(gguf_path, tsv5_path, dump_cb_dir, test_qkv, kv_overrides);
+     }
+ 
+     if (test_type_traits_and_gaps())           return 1;
 -- 
-2.56.0
+2.43.0
 
